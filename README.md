@@ -91,6 +91,10 @@ pnpm --filter @engine/server run test:integration
 pnpm test:e2e
 ```
 
+## Docker and deployment
+
+The repo ships a `Dockerfile` and a compose `app` profile. Full instructions - topologies, configuration, TLS, backups, scaling, data residency - are in [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md).
+
 ## Operations
 
 - Backups: `scripts/backup-postgres.ps1` (pg_dump, custom format, retention pruning)

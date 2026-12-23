@@ -16,5 +16,22 @@ services:
     volumes:
       - action_crm_pgdata:/var/lib/postgresql/data
 
+  # Full app stack: `docker compose --profile app up -d`
+  app:
+    build: .
+    container_name: action-crm-app
+    profiles: ["app"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/action_crm
+      APP_DATABASE_URL: postgres://engine_app:engine_app@postgres:5432/action_crm
+      JWT_SECRET: ${JWT_SECRET:-dev-only-change-me}
+      PORT: 3000
+      NODE_ENV: production
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   action_crm_pgdata:
