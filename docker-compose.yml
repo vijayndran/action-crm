@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: action-crm-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: action_crm
+    ports:
+      - "55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d action_crm"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - action_crm_pgdata:/var/lib/postgresql/data
+
+volumes:
+  action_crm_pgdata:

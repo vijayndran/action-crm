@@ -1,0 +1,22 @@
+name: eval
+on:
+  push:
+  pull_request:
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm turbo run build
+      # AI eval gates are blocking: a regression in F1/F2/F3/F4/F6/F7 fails the build.
+      # (F5/pgvector recall runs locally with DATABASE_URL set; needs a Postgres service.)
+      - run: pnpm --filter @engine/intelligence eval
+      - run: pnpm turbo run test

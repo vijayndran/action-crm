@@ -1,0 +1,29 @@
+{
+  "name": "@engine/server",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --passWithNoTests",
+    "lint": "oxlint src",
+    "dev": "node --watch src/index.ts",
+    "test:e2e": "vitest run --passWithNoTests --dir ../../tests/e2e",
+    "test:integration": "vitest run --passWithNoTests --dir ../../tests/integration"
+  },
+  "dependencies": {
+    "@engine/action-runtime": "workspace:*",
+    "@engine/connectors": "workspace:*",
+    "@engine/contracts": "workspace:*",
+    "@engine/db": "workspace:*",
+    "@engine/intelligence": "workspace:*",
+    "@engine/platform-core": "workspace:*",
+    "@engine/policy": "workspace:*",
+    "@engine/record-graph": "workspace:*",
+    "@engine/vertical-packs": "workspace:*",
+    "fastify": "^5.12.10"
+  }
+}

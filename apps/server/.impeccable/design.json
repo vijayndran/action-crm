@@ -1,0 +1,133 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-21T08:43:42Z",
+  "title": "Design System: Action CRM",
+  "extensions": {
+    "colorMeta": {
+      "ink": { "role": "neutral", "displayName": "Ink", "canonical": "#0f1b2d", "tonalRamp": ["#05080e", "#0a1018", "#0f1b2d", "#22374f", "#46586e", "#7c8ca3", "#b9c4d4", "#eef2f8"] },
+      "ink-soft": { "role": "neutral", "displayName": "Ink Soft", "canonical": "#22374f", "tonalRamp": ["#0a1420", "#122136", "#22374f", "#31465e", "#54687f", "#8296ad", "#b4c2d4", "#e6edf5"] },
+      "paper": { "role": "neutral", "displayName": "Paper", "canonical": "#f6f7f9", "tonalRamp": ["#9aa1ab", "#b7bdc6", "#d3d8de", "#e4e8ec", "#eef1f3", "#f6f7f9", "#fafbfc", "#ffffff"] },
+      "card": { "role": "neutral", "displayName": "Card", "canonical": "#ffffff", "tonalRamp": ["#a8adb4", "#c3c8cd", "#d8dce0", "#e8ebed", "#f2f3f4", "#f9fafa", "#ffffff", "#ffffff"] },
+      "line": { "role": "neutral", "displayName": "Line", "canonical": "#d9dee6", "tonalRamp": ["#6d7480", "#8f97a3", "#b3bac4", "#d9dee6", "#e6eaf0", "#eef1f5", "#f7f9fb", "#ffffff"] },
+      "ledger-blue": { "role": "primary", "displayName": "Ledger Blue", "canonical": "#2456a6", "tonalRamp": ["#0d2242", "#16345f", "#1d467c", "#2456a6", "#4a74bd", "#7496cc", "#a3bade", "#cfdef1"] },
+      "ledger-blue-deep": { "role": "primary", "displayName": "Ledger Blue Deep", "canonical": "#1c4587", "tonalRamp": ["#0b1e3d", "#132c54", "#1c4587", "#2c5ca8", "#527ec0", "#7ea0d2", "#adc4e6", "#dce8f6"] },
+      "signal-amber": { "role": "secondary", "displayName": "Signal Amber", "canonical": "#e8a33d", "tonalRamp": ["#5a3c0d", "#7d5514", "#a06d1d", "#e8a33d", "#f0b65e", "#f6c97f", "#fadca4", "#fdeed2"] },
+      "muted": { "role": "neutral", "displayName": "Muted", "canonical": "#5b6b82", "tonalRamp": ["#232b38", "#39445a", "#5b6b82", "#7d8ca3", "#a3b0c2", "#c6cfdd", "#e0e6ef", "#f2f5f9"] },
+      "error": { "role": "neutral", "displayName": "Error", "canonical": "#b42318", "tonalRamp": ["#470d08", "#6b150e", "#b42318", "#cf4438", "#df6f64", "#ee9c93", "#f7c6c1", "#fceae8"] },
+      "ok": { "role": "neutral", "displayName": "Ok", "canonical": "#157347", "tonalRamp": ["#07301e", "#0d4a2d", "#157347", "#2b8a5f", "#52a67e", "#82c2a4", "#b2dcc8", "#e0f2e9"] }
+    },
+    "typographyMeta": {
+      "display": { "displayName": "Display", "purpose": "Sign-in headline only." },
+      "headline": { "displayName": "Headline", "purpose": "View titles." },
+      "title": { "displayName": "Title", "purpose": "Section heads inside views." },
+      "body": { "displayName": "Body", "purpose": "Default text and form inputs." },
+      "label": { "displayName": "Label", "purpose": "Form labels, buttons, navigation." }
+    },
+    "shadows": [
+      { "name": "drawer", "value": "0 0 40px rgba(15,27,45,.4)", "purpose": "Mobile off-canvas sidebar when open." },
+      { "name": "knob", "value": "0 1px 3px rgba(15,27,45,.35)", "purpose": "Switch thumb grip shadow." }
+    ],
+    "motion": [
+      { "name": "state-ease", "value": "0.15s ease", "purpose": "Switch track/thumb and sidebar transitions." }
+    ],
+    "breakpoints": [
+      { "name": "md", "value": "860px" },
+      { "name": "sm", "value": "640px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The one decision per view: send, confirm, approve.",
+      "html": "<button class=\"ds-btn-primary\">Confirm send</button>",
+      "css": ".ds-btn-primary { background: #2456a6; color: #fff; padding: 9px 16px; border: 1px solid #2456a6; border-radius: 8px; font: 600 14px system-ui, sans-serif; cursor: pointer; transition: background 0.15s; } .ds-btn-primary:hover { background: #1c4587; } .ds-btn-primary:focus-visible { outline: 3px solid #e8a33d; outline-offset: 2px; } .ds-btn-primary:disabled { opacity: .55; cursor: wait; }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Quiet alternative beside every primary action.",
+      "html": "<button class=\"ds-btn-secondary\">Cancel</button>",
+      "css": ".ds-btn-secondary { background: #ffffff; color: #0f1b2d; padding: 9px 16px; border: 1px solid #d9dee6; border-radius: 8px; font: 600 14px system-ui, sans-serif; cursor: pointer; } .ds-btn-secondary:hover { background: #f6f7f9; } .ds-btn-secondary:focus-visible { outline: 3px solid #e8a33d; outline-offset: 2px; }"
+    },
+    {
+      "name": "Chip",
+      "kind": "chip",
+      "refersTo": "chip",
+      "description": "Status label: action type and state, never colour alone.",
+      "html": "<span class=\"ds-chip\">Send email · executed</span>",
+      "css": ".ds-chip { display: inline-block; background: #e8eef7; color: #1c4587; padding: 3px 10px; border-radius: 999px; font: 700 12px system-ui, sans-serif; }"
+    },
+    {
+      "name": "Text Input",
+      "kind": "input",
+      "refersTo": "input-text",
+      "description": "Form fields with labels above; amber focus ring.",
+      "html": "<label class=\"ds-label\">Email <input class=\"ds-input\" type=\"email\" placeholder=\"you@company.com\" /></label>",
+      "css": ".ds-label { display: block; font: 600 14px system-ui, sans-serif; color: #0f1b2d; } .ds-input { display: block; width: 100%; margin-top: 6px; background: #ffffff; color: #0f1b2d; border: 1px solid #d9dee6; border-radius: 8px; padding: 10px 12px; font: 400 15px system-ui, sans-serif; } .ds-input:focus-visible { outline: 3px solid #e8a33d; outline-offset: 2px; }"
+    },
+    {
+      "name": "Sidebar Nav Item",
+      "kind": "nav",
+      "refersTo": "nav-item",
+      "description": "Primary navigation row in the ink sidebar.",
+      "html": "<button class=\"ds-nav-item\">Action inbox <span class=\"ds-badge\">3</span></button>",
+      "css": ".ds-nav-item { display: flex; justify-content: space-between; align-items: center; width: 100%; background: #0f1b2d; color: #aebfd6; border: 0; border-radius: 8px; padding: 10px 12px; font: 600 14px system-ui, sans-serif; cursor: pointer; text-align: left; } .ds-nav-item:hover { background: #22374f; color: #fff; } .ds-nav-item:focus-visible { outline: 3px solid #e8a33d; outline-offset: 2px; } .ds-badge { background: #e8a33d; color: #231a05; font-size: 11px; font-weight: 700; border-radius: 999px; padding: 1px 8px; }"
+    },
+    {
+      "name": "Sidebar Nav Active",
+      "kind": "nav",
+      "refersTo": "nav-item-active",
+      "description": "Current section in Ledger Blue.",
+      "html": "<button class=\"ds-nav-active\">Approvals</button>",
+      "css": ".ds-nav-active { display: flex; justify-content: space-between; align-items: center; width: 100%; background: #2456a6; color: #ffffff; border: 0; border-radius: 8px; padding: 10px 12px; font: 600 14px system-ui, sans-serif; cursor: pointer; text-align: left; } .ds-nav-active:focus-visible { outline: 3px solid #e8a33d; outline-offset: 2px; }"
+    },
+    {
+      "name": "Card",
+      "kind": "card",
+      "refersTo": "card",
+      "description": "One idea per card: a suggestion, an approval, an applet.",
+      "html": "<div class=\"ds-card\"><strong>Acme expansion</strong><p>No reply in 9 days — follow up with pricing.</p></div>",
+      "css": ".ds-card { background: #ffffff; color: #0f1b2d; border: 1px solid #d9dee6; border-radius: 12px; padding: 16px 18px; font: 400 15px system-ui, sans-serif; } .ds-card p { color: #5b6b82; margin: 6px 0 0; }"
+    },
+    {
+      "name": "Switch",
+      "kind": "custom",
+      "refersTo": "input-text",
+      "description": "Workspace toggles such as the brute-force lockout.",
+      "html": "<label class=\"ds-switch\"><input type=\"checkbox\" role=\"switch\" aria-label=\"Brute-force lockout\" checked /><span class=\"ds-track\"></span></label>",
+      "css": ".ds-switch { position: relative; display: inline-block; } .ds-switch input { position: absolute; opacity: 0; width: 52px; height: 30px; margin: 0; cursor: pointer; } .ds-track { display: block; width: 52px; height: 30px; border-radius: 999px; background: #c3ccd9; pointer-events: none; transition: background 0.15s; } .ds-track::after { content: ''; display: block; width: 24px; height: 24px; border-radius: 50%; background: #fff; margin: 3px; box-shadow: 0 1px 3px rgba(15,27,45,.35); transition: transform 0.15s; } .ds-switch input:checked + .ds-track { background: #2456a6; } .ds-switch input:checked + .ds-track::after { transform: translateX(22px); } .ds-switch input:focus-visible + .ds-track { outline: 3px solid #e8a33d; outline-offset: 2px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Glass Ledger",
+    "overview": "Action CRM is a glass ledger: every entry can be traced to its source, and every consequential action waits for a human signature before it posts. Warm, editorial, and confident — the interface reads like a well-kept book rather than a dashboard of dials.\n\nThe serif login headline is the one expressive moment; inside the product, sans-serif clarity takes over and layout does the talking. Colour is rationed: ledger blue for decisions, signal amber only where attention is earned (focus, counts, the brand tick).",
+    "keyCharacteristics": [
+      "Provenance visible by default — source, confidence, and lineage beside every AI-written value",
+      "Approval before action — consequence is staged, reviewed, and confirmed, never one stray click",
+      "Quiet surfaces, loud only at decision points — one primary action per view",
+      "Plain words over system codes — labels a seller would say out loud"
+    ],
+    "rules": [
+      { "name": "The Signal Rule", "body": "Signal Amber marks attention, never action: focus rings, badges, and brand ticks only. If amber fills a button, the hierarchy is wrong.", "section": "colors" },
+      { "name": "The One Blue Rule", "body": "Ledger Blue means \"the next decision.\" Links, primary buttons, and the active nav item share it; nothing else competes with it.", "section": "colors" },
+      { "name": "The Border Rule", "body": "Borders separate; shadows only move. If an element doesn't float or slide, it doesn't cast.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do show source and confidence beside every AI-written value.",
+      "Do reserve Signal Amber for focus rings, count badges, and brand ticks.",
+      "Do name actions plainly in buttons (\"Confirm send\", \"Sign out\", \"Review email\").",
+      "Do keep one primary action per view; everything else steps back.",
+      "Do separate surfaces with 1px Line borders on Paper/Card tints."
+    ],
+    "donts": [
+      "Don't render raw engine codes (multi_thread, UUIDs, ISO timestamps) as user-facing labels.",
+      "Don't give cards shadows — borders separate; shadows only move or float.",
+      "Don't send, approve, or close anything without a review/confirm step.",
+      "Don't fill large surfaces with Signal Amber or Ledger Blue.",
+      "Don't hide errors behind generic text — name the problem and the fix, with a way to retry."
+    ]
+  }
+}

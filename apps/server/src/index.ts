@@ -1,0 +1,6411 @@
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { TenantId } from "@engine/contracts";
+import {
+  createAppPool,
+  createAction,
+  countEntities,
+  createEntity,
+  createPool,
+  createUser,
+  findUserByEmail,
+  getActionByIdempotencyKey,
+  getDashboard,
+  getEntity,
+  findEntityIdByFieldValue,
+  countActions,
+  latestSuggestionAt,
+  listActions,
+  listAudit,
+  listCurrentFields,
+  addCampaignRecipient,
+  createCall,
+  createCampaign,
+  getCall,
+  getCallByProviderRef,
+  getCampaign,
+  listCalls,
+  listCampaignRecipients,
+  listCampaigns,
+  createSavedReport,
+  listSavedReports,
+  deleteSavedReport,
+  listSuggestions,
+  replaceSuggestions,
+  replaceSuggestionsForDeals,
+  setActionStatus,
+  setCampaignStatus,
+  updateCallProgress,
+  listEntities,
+  saveDashboard,
+  setField,
+  canTransition,
+  createInvoice,
+  createOrder,
+  createShipment,
+  createPayment,
+  createProduct,
+  createRefund,
+  getInvoice,
+  getOrder,
+  getPayment,
+  getPaymentByGatewayRef,
+  getShipment,
+  latestSucceededPaymentForInvoice,
+  listShipmentsForOrder,
+  listInvoices,
+  listOrders,
+  listProducts,
+  setInvoiceStatus,
+  setOrderStatus,
+  setShipmentStatus,
+  setPaymentStatus,
+  sumRefundsForPayment,
+  verifyPassword,
+  hashPassword,
+  withTenant,
+  type ActionStatus,
+  type PaymentRecord,
+  type ShipmentStatus,
+  type CallStatus,
+  type SuggestionRow,
+  type EntityRecord,
+  type Queryable,
+  type ReportDefinition,
+} from "@engine/db";
+import {
+  AuthError,
+  EventBus,
+  LlmGateway,
+  RateLimiter,
+  bearerToken,
+  resolveContext,
+  signAccessToken,
+  verifyAccessToken,
+  type RequestContext,
+} from "@engine/platform-core";
+import {
+  MockCpqProvider,
+  MockPaymentGateway,
+  MockTelephonyProvider,
+  StripePaymentGateway,
+  TwilioTelephonyProvider,
+  type PaymentGateway,
+  type TelephonyProvider,
+} from "@engine/connectors";
+import {
+  executeAction,
+  generateDraft,
+  type DraftContext,
+} from "@engine/action-runtime";
+import { rankActions, scoreDeal, RENEWAL_WATCH_DAYS, type DealContext } from "@engine/intelligence";
+import { B2B_SAAS_PACK, evaluatePackRules, getPack, seedPackFields } from "@engine/vertical-packs";
+import { authorize, decideApproval, guardText, DISCOUNT_APPROVAL_THRESHOLD_PCT, QUOTE_APPROVAL_THRESHOLD_USD, type Actor } from "@engine/policy";
+import { explainEntity } from "@engine/record-graph";
+import { APP_PAGE_HTML, LOGIN_PAGE_HTML } from "./pages.js";
+import Fastify from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+
+type Pool = ReturnType<typeof createAppPool>;
+
+declare module "fastify" {
+  interface FastifyRequest {
+    ctx: RequestContext;
+  }
+}
+
+export const SERVER_MODULE = "@engine/server";
+
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_LOCK_MS = 15 * 60 * 1000;
+
+const SECURITY_HEADERS: Record<string, string> = {
+  "x-content-type-options": "nosniff",
+  "content-security-policy":
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+  "referrer-policy": "no-referrer",
+  "x-frame-options": "DENY",
+  "permissions-policy": "camera=(), microphone=(), geolocation=()",
+};
+
+export interface BuildAppOptions {
+  pool?: Pool;
+  adminPool?: Pool;
+}
+
+const ASEAN_LOCALES = [
+  { country: "MY", name: "Malaysia", language: "en-MY", currency: "MYR", currencySymbol: "RM", timeZone: "Asia/Kuala_Lumpur", phoneCode: "+60" },
+  { country: "SG", name: "Singapore", language: "en-SG", currency: "SGD", currencySymbol: "S$", timeZone: "Asia/Singapore", phoneCode: "+65" },
+  { country: "ID", name: "Indonesia", language: "id-ID", currency: "IDR", currencySymbol: "Rp", timeZone: "Asia/Jakarta", phoneCode: "+62" },
+  { country: "TH", name: "Thailand", language: "th-TH", currency: "THB", currencySymbol: "฿", timeZone: "Asia/Bangkok", phoneCode: "+66" },
+  { country: "PH", name: "Philippines", language: "en-PH", currency: "PHP", currencySymbol: "₱", timeZone: "Asia/Manila", phoneCode: "+63" },
+  { country: "VN", name: "Vietnam", language: "vi-VN", currency: "VND", currencySymbol: "₫", timeZone: "Asia/Ho_Chi_Minh", phoneCode: "+84" },
+  { country: "BN", name: "Brunei", language: "ms-BN", currency: "BND", currencySymbol: "B$", timeZone: "Asia/Brunei", phoneCode: "+673" },
+  { country: "KH", name: "Cambodia", language: "km-KH", currency: "KHR", currencySymbol: "៛", timeZone: "Asia/Phnom_Penh", phoneCode: "+855" },
+  { country: "LA", name: "Laos", language: "lo-LA", currency: "LAK", currencySymbol: "₭", timeZone: "Asia/Vientiane", phoneCode: "+856" },
+  { country: "MM", name: "Myanmar", language: "my-MM", currency: "MMK", currencySymbol: "K", timeZone: "Asia/Yangon", phoneCode: "+95" },
+];
+const PIPELINE_STAGES = [
+  "discovery",
+  "evaluation",
+  "proposal",
+  "negotiation",
+  "closed",
+];
+
+const STAGE_CYCLE_DAYS: Record<string, number> = {
+  discovery: 75,
+  evaluation: 60,
+  proposal: 45,
+  negotiation: 21,
+};
+
+/** Expected close date: explicit field, else creation + stage cycle; never in the past. */
+function expectedCloseDate(
+  deal: EntityRecord,
+  fields: Map<string, unknown>,
+  now: Date,
+): Date {
+  const stage = String(fields.get("stage") ?? "");
+  const cycle = (STAGE_CYCLE_DAYS[stage] ?? 45) * 86_400_000;
+  const expectedRaw = fields.get("expectedCloseDate");
+  let closeDate = expectedRaw
+    ? new Date(String(expectedRaw))
+    : new Date(new Date(deal.createdAt).getTime() + cycle);
+  if (Number.isNaN(closeDate.getTime())) {
+    closeDate = new Date(new Date(deal.createdAt).getTime() + cycle);
+  }
+  if (closeDate < now) closeDate = new Date(now);
+  return closeDate;
+}
+
+const ACCOUNT_STALE_MS = 30 * 24 * 60 * 60 * 1000;
+
+function auditCategory(action: string, entityType: string | null): string {
+  if (/^(auth|user|admin)\./.test(action)) return "Security & Access";
+  if (entityType === "action" || /^(action|approval)\./.test(action)) return "Pricing & Deals";
+  if (/^report\./.test(action)) return "Data & Exports";
+  return "System";
+}
+
+function auditSeverity(action: string): "Info" | "Elevated" | "Critical" {
+  if (/reject|denied|rollback/.test(action)) return "Critical";
+  if (/executed/.test(action)) return "Elevated";
+  return "Info";
+}
+
+/** At risk = open deals and no activity for 30 days (or none ever). */
+function accountHealth(
+  openDeals: number,
+  lastActivityAt: number | null,
+): "healthy" | "at_risk" {
+  if (openDeals === 0) return "healthy";
+  if (lastActivityAt === null) return "at_risk";
+  return Date.now() - lastActivityAt > ACCOUNT_STALE_MS
+    ? "at_risk"
+    : "healthy";
+}
+
+/** Buying-committee group derived from a contact's job title. */
+function buyingGroup(
+  title: string | null,
+): "buyer" | "champion" | "legal" | "other" {
+  const t = (title ?? "").toLowerCase();
+  if (/cto|security|legal|counsel|compliance/.test(t)) return "legal";
+  if (/operations|ops|lead|manager|head|director/.test(t)) return "champion";
+  if (/owner|procurement|ceo|cfo|vp|chief/.test(t)) return "buyer";
+  return "other";
+}
+
+/** Minimal RFC 4180 CSV parser: quoted cells, escaped quotes, CRLF or LF. */
+function parseCsv(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quoted) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else {
+          quoted = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      quoted = true;
+    } else if (ch === ",") {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      row.push(cell);
+      cell = "";
+      if (row.some((c) => c.trim() !== "")) rows.push(row);
+      row = [];
+    } else {
+      cell += ch;
+    }
+  }
+  row.push(cell);
+  if (row.some((c) => c.trim() !== "")) rows.push(row);
+  return rows;
+}
+
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function base32Encode(buf: Buffer): string {
+  let bits = 0;
+  let value = 0;
+  let out = "";
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  return out;
+}
+
+function base32Decode(input: string): Buffer {
+  let bits = 0;
+  let value = 0;
+  const out: number[] = [];
+  for (const ch of input.replace(/=+$/, "").toUpperCase()) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+
+function totpCode(secret: string, counter: number): string {
+  const key = base32Decode(secret);
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64BE(BigInt(counter));
+  const hmac = createHmac("sha1", key).update(buf).digest();
+  const offset = (hmac[hmac.length - 1] ?? 0) & 0x0f;
+  const code =
+    (((hmac[offset] ?? 0) & 0x7f) << 24) |
+    (((hmac[offset + 1] ?? 0) & 0xff) << 16) |
+    (((hmac[offset + 2] ?? 0) & 0xff) << 8) |
+    ((hmac[offset + 3] ?? 0) & 0xff);
+  return String(code % 1_000_000).padStart(6, "0");
+}
+
+function verifyTotp(secret: string, code: string): boolean {
+  const clean = String(code || "").replace(/\s+/g, "");
+  if (!/^\d{6}$/.test(clean)) return false;
+  const step = Math.floor(Date.now() / 30_000);
+  for (let delta = -1; delta <= 1; delta++) {
+    if (totpCode(secret, step + delta) === clean) return true;
+  }
+  return false;
+}
+
+interface AppletDef {
+  id: string;
+  title: string;
+  description: string;
+  span: number;
+  roles: string[];
+}
+
+const ALL_ROLES = ["admin", "approver", "seller", "viewer"];
+
+const APPLET_CATALOG: AppletDef[] = [
+  { id: "inbox-preview", title: "Action inbox", description: "Top suggested next actions across your deals.", span: 2, roles: ALL_ROLES },
+  { id: "approvals-pending", title: "Pending approvals", description: "Actions waiting for a decision.", span: 1, roles: ALL_ROLES },
+  { id: "pipeline-snapshot", title: "Pipeline", description: "Deals by stage and total value.", span: 2, roles: ALL_ROLES },
+  { id: "top-deals", title: "Largest deals", description: "Your biggest open deals by value.", span: 1, roles: ALL_ROLES },
+  { id: "recent-actions", title: "Recent actions", description: "Latest executed, approved, and rejected actions.", span: 2, roles: ALL_ROLES },
+  { id: "model-usage", title: "Model usage", description: "AI calls and cost in the last 7 days.", span: 1, roles: ALL_ROLES },
+  { id: "pipeline-chart", title: "Pipeline chart", description: "Open pipeline value by stage as bars.", span: 2, roles: ALL_ROLES },
+  { id: "actions-chart", title: "Actions by status", description: "Proposed, approved, and executed actions at a glance.", span: 1, roles: ALL_ROLES },
+  { id: "lockout-status", title: "Sign-in security", description: "Brute-force lockout state for this workspace.", span: 1, roles: ["admin"] },
+];
+
+function defaultLayout(roles: string[]): { applets: { id: string; span: number }[] } {
+  const ids = [
+    "inbox-preview",
+    "pipeline-snapshot",
+    "approvals-pending",
+    "top-deals",
+    "recent-actions",
+    "model-usage",
+    "pipeline-chart",
+    "actions-chart",
+  ];
+  if (roles.includes("admin")) ids.push("lockout-status");
+  return {
+    applets: ids.map((id) => ({
+      id,
+      span: APPLET_CATALOG.find((a) => a.id === id)?.span ?? 1,
+    })),
+  };
+}
+
+export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
+  const pool = options.pool ?? createAppPool();
+  const adminPool = options.adminPool ?? createPool();
+  const gateway = new LlmGateway({ appPool: pool });
+  const cpq = new MockCpqProvider();
+  const executorDeps = {
+    email: {
+      async send(to: string, subject: string, bodyText: string) {
+        const endpoint = process.env.EMAIL_API_URL;
+        if (endpoint) {
+          const res = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...(process.env.EMAIL_API_KEY
+                ? { authorization: "Bearer " + process.env.EMAIL_API_KEY }
+                : {}),
+            },
+            body: JSON.stringify({
+              to,
+              subject,
+              text: bodyText,
+              from: process.env.EMAIL_FROM ?? "crm@localhost",
+            }),
+          });
+          if (!res.ok) {
+            throw new Error(
+              `email provider rejected the message (${res.status})`,
+            );
+          }
+          const data = (await res.json().catch(() => ({}))) as { id?: string };
+          return { messageId: data.id ?? `http-${Date.now()}` };
+        }
+        const messageId = `dev-msg-${Date.now()}`;
+        console.log(`[dev-email] to=${to} subject=${subject}`);
+        return { messageId };
+      },
+    },
+    cpq,
+  };
+  const app = Fastify({
+    logger:
+      process.env.NODE_ENV === "test"
+        ? false
+        : { level: process.env.LOG_LEVEL ?? "info" },
+  });
+
+
+  // API rate limiting: fixed window per tenant+IP. Disabled in tests.
+  const apiRateLimiter = new RateLimiter({
+    windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS ?? 60_000) || 60_000,
+    max: Number(process.env.RATE_LIMIT_MAX ?? 600) || 600,
+  });
+  app.addHook("preHandler", async (req, reply) => {
+    if (process.env.NODE_ENV === "test" || process.env.RATE_LIMIT_DISABLED === "true") return;
+    if (!req.url.startsWith("/api/v1/")) return;
+    const key = (req.ctx?.tenantId ?? "anon") + "|" + (req.ip ?? "unknown");
+    const result = apiRateLimiter.take(key);
+    reply.header("x-ratelimit-remaining", String(result.remaining));
+    if (!result.allowed) {
+      return reply
+        .header("Retry-After", String(Math.ceil(result.retryAfterMs / 1000)))
+        .status(429)
+        .send({ error: "too_many_requests", message: "rate limit exceeded; try again shortly" });
+    }
+  });
+  // Keep raw bodies for webhook signature verification (Stripe HMAC).
+  app.addContentTypeParser(
+    "application/json",
+    { parseAs: "string" },
+    (req, body, done) => {
+      const raw = Buffer.isBuffer(body) ? body.toString("utf8") : body;
+      (req as FastifyRequest & { rawBody?: string }).rawBody = raw;
+      if (!raw) {
+        done(null, {});
+        return;
+      }
+      try {
+        done(null, JSON.parse(raw) as unknown);
+      } catch (err) {
+        done(err as Error, undefined);
+      }
+    },
+  );
+
+  const gateways: Record<string, PaymentGateway> = {
+    mock: new MockPaymentGateway(),
+    stripe: new StripePaymentGateway(),
+  };
+
+  const telephonyProviders: Record<string, TelephonyProvider> = {
+    mock: new MockTelephonyProvider(),
+    twilio: new TwilioTelephonyProvider(),
+  };
+
+  const requireWriter = (ctx: RequestContext): void => {
+    if (!ctx.roles.some((r) => ["seller", "approver", "admin"].includes(r))) {
+      throw Object.assign(new Error("seller role required"), {
+        statusCode: 403,
+      });
+    }
+  };
+  const requireApprover = (ctx: RequestContext): void => {
+    if (!ctx.roles.some((r) => r === "approver" || r === "admin")) {
+      throw Object.assign(new Error("approver or admin role required"), {
+        statusCode: 403,
+      });
+    }
+  };
+
+  async function applyPaymentSucceeded(
+    db: Queryable,
+    tenantId: string,
+    payment: PaymentRecord,
+  ): Promise<PaymentRecord> {
+    if (payment.status === "succeeded" || payment.status === "refunded") {
+      return payment;
+    }
+    const updated = await setPaymentStatus(db, tenantId, payment.id, "succeeded");
+    if (payment.invoiceId) {
+      await setInvoiceStatus(db, tenantId, payment.invoiceId, "paid");
+    }
+    if (payment.orderId) {
+      await setOrderStatus(db, tenantId, payment.orderId, "paid");
+    }
+    return updated ?? payment;
+  }
+
+  const actorOf = (req: FastifyRequest): Actor => ({
+    userId: req.ctx.userId,
+    roles: req.ctx.roles,
+    ip: req.ip,
+  });
+
+  async function currentFieldsForType(
+    db: Queryable,
+    tenantId: string,
+    type: string,
+    wantedFields?: string[],
+  ): Promise<Map<string, Map<string, unknown>>> {
+    const params: unknown[] = [tenantId, type];
+    let fieldFilter = "";
+    if (wantedFields && wantedFields.length) {
+      params.push(wantedFields);
+      fieldFilter = ` AND ef.field = ANY($${params.length}::text[])`;
+    }
+    const res = await db.query<{
+      entity_id: string;
+      field: string;
+      value: unknown;
+    }>(
+      `SELECT ef.entity_id, ef.field, ef.value
+       FROM entity_fields ef
+       JOIN entities e ON e.id = ef.entity_id
+       WHERE ef.tenant_id = $1 AND e.entity_type = $2${fieldFilter}
+         AND NOT EXISTS (
+           SELECT 1 FROM entity_fields newer
+           WHERE newer.tenant_id = ef.tenant_id
+             AND newer.entity_id = ef.entity_id
+             AND newer.field = ef.field
+             AND newer.supersedes = ef.id
+         )`,
+      params,
+    );
+    const map = new Map<string, Map<string, unknown>>();
+    for (const row of res.rows) {
+      const inner = map.get(row.entity_id) ?? new Map<string, unknown>();
+      inner.set(row.field, row.value);
+      map.set(row.entity_id, inner);
+    }
+    return map;
+  }
+
+  async function activityStatsByAccount(
+    db: Queryable,
+    tenantId: string,
+  ): Promise<Map<string, { lastAt: number; last14d: number }>> {
+    const res = await db.query<{
+      account_id: string;
+      last_at: string;
+      n14: string;
+    }>(
+      `SELECT a.value #>> '{}' AS account_id,
+              max((r.value #>> '{}')::timestamptz)::text AS last_at,
+              count(*) FILTER (
+                WHERE (r.value #>> '{}')::timestamptz > now() - interval '14 days'
+              )::text AS n14
+       FROM entity_fields a
+       JOIN entity_fields r
+         ON r.entity_id = a.entity_id
+        AND r.field = 'receivedAt'
+        AND r.tenant_id = a.tenant_id
+       JOIN entities e ON e.id = a.entity_id AND e.entity_type = 'activity'
+       WHERE a.tenant_id = $1 AND a.field = 'accountId'
+         AND NOT EXISTS (
+           SELECT 1 FROM entity_fields n
+           WHERE n.tenant_id = a.tenant_id AND n.entity_id = a.entity_id
+             AND n.field = a.field AND n.supersedes = a.id
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM entity_fields n
+           WHERE n.tenant_id = r.tenant_id AND n.entity_id = r.entity_id
+             AND n.field = r.field AND n.supersedes = r.id
+         )
+       GROUP BY 1`,
+      [tenantId],
+    );
+    const map = new Map<string, { lastAt: number; last14d: number }>();
+    for (const row of res.rows) {
+      map.set(row.account_id, {
+        lastAt: new Date(row.last_at).getTime(),
+        last14d: Number(row.n14) || 0,
+      });
+    }
+    return map;
+  }
+
+  function dealContextFromFields(
+    deal: EntityRecord,
+    fields: Map<string, unknown>,
+  ): { ctx: DealContext; contactEmail: string | null } {
+    const num = (v: unknown): number | null =>
+      typeof v === "number" ? v : null;
+    const ageDays = Math.max(
+      0,
+      Math.floor((Date.now() - new Date(deal.createdAt).getTime()) / 86_400_000),
+    );
+    const stageValue = fields.get("stage");
+    const contactValue = fields.get("contactEmail");
+    const renewalValue = fields.get("renewalDate");
+    const renewalDaysUntil =
+      typeof renewalValue === "string" && !Number.isNaN(new Date(renewalValue).getTime())
+        ? Math.ceil((new Date(renewalValue).getTime() - Date.now()) / 86_400_000)
+        : null;
+    const churnValue = fields.get("churnRisk");
+    return {
+      ctx: {
+        stage: typeof stageValue === "string" ? stageValue : "discovery",
+        amountUsd: num(fields.get("amountUsd")),
+        daysSinceReply: num(fields.get("daysSinceReply")) ?? ageDays,
+        competitorMentioned: fields.get("competitorMentioned") === true,
+        hasChampion: fields.get("hasChampion") === true,
+        quoteSent: fields.get("quoteSent") === true,
+        renewalDaysUntil,
+        churnRisk: typeof churnValue === "string" ? churnValue : null,
+      },
+      contactEmail: typeof contactValue === "string" ? contactValue : null,
+    };
+  }
+
+  const INBOX_TTL_MS = 60_000;
+
+  async function ensureInboxFresh(
+    db: Queryable,
+    tenantId: string,
+  ): Promise<void> {
+    const latest = await latestSuggestionAt(db, tenantId);
+    if (latest && Date.now() - latest.getTime() < INBOX_TTL_MS) return;
+    const policyRes = await adminPool.query<{
+      renewal_watch_days: number;
+      churn_save_enabled: boolean;
+      pack_id: string;
+    }>(
+      `SELECT renewal_watch_days, churn_save_enabled, pack_id FROM tenants WHERE id = $1`,
+      [tenantId],
+    );
+    const policy = policyRes.rows[0];
+    const tenantPack = policy?.pack_id ? getPack(policy.pack_id) : B2B_SAAS_PACK;
+    const deals = await listEntities(db, tenantId, "deal");
+    const fieldsByDeal = await currentFieldsForType(db, tenantId, "deal");
+    // Incremental: after the first pass only recompute deals whose fields
+    // changed (or that are new) since the last refresh.
+    let changedIds: Set<string> | null = null;
+    if (latest) {
+      const changedRes = await db.query<{ id: string }>(
+        `SELECT DISTINCT e.id FROM entities e
+         WHERE e.tenant_id = $1 AND e.entity_type = 'deal'
+           AND (
+             e.created_at > $2
+             OR EXISTS (
+               SELECT 1 FROM entity_fields ef
+               WHERE ef.tenant_id = e.tenant_id
+                 AND ef.entity_id = e.id
+                 AND ef.observed_at > $2
+             )
+           )`,
+        [tenantId, latest],
+      );
+      changedIds = new Set(changedRes.rows.map((r) => r.id));
+    }
+    const rows: SuggestionRow[] = [];
+    for (const deal of deals) {
+      if (changedIds && !changedIds.has(deal.id)) continue;
+      const { ctx, contactEmail } = dealContextFromFields(
+        deal,
+        fieldsByDeal.get(deal.id) ?? new Map(),
+      );
+      ctx.renewalWatchDays = policy?.renewal_watch_days ?? null;
+      ctx.churnSaveEnabled = policy?.churn_save_enabled ?? null;
+      for (const r of rankActions(ctx)) {
+        rows.push({
+          dealId: deal.id,
+          actionType: r.type,
+          reason: r.reason,
+          score: r.score,
+          stage: ctx.stage,
+          amountUsd: ctx.amountUsd ?? null,
+          contactEmail,
+        });
+      }
+      for (const r of evaluatePackRules(
+        fieldsByDeal.get(deal.id) ?? new Map(),
+        tenantPack.suggestionRules,
+      )) {
+        rows.push({
+          dealId: deal.id,
+          actionType: r.type,
+          reason: r.reason,
+          score: r.weight,
+          stage: ctx.stage,
+          amountUsd: ctx.amountUsd ?? null,
+          contactEmail,
+        });
+      }
+    }
+    if (changedIds) {
+      await replaceSuggestionsForDeals(db, tenantId, [...changedIds], rows);
+    } else {
+      await replaceSuggestions(db, tenantId, rows);
+    }
+  }
+
+  const uiField = (
+    tenantId: string,
+    entityId: string,
+    field: string,
+    value: unknown,
+  ) => ({
+    tenantId,
+    entityId,
+    field,
+    value,
+    sourceId: `ui:${entityId}`,
+    confidence: 1,
+    model: "ui/create",
+    promptVersion: "v1",
+  });
+
+  // Token revocation: a user's token_version invalidates older JWTs (15s cache).
+  const tokenVersionCache = new Map<string, { version: number; at: number }>();
+  async function currentTokenVersion(userId: string): Promise<number | null> {
+    const hit = tokenVersionCache.get(userId);
+    if (hit && Date.now() - hit.at < 15_000) return hit.version;
+    const res = await adminPool.query<{ token_version: number }>(
+      `SELECT token_version FROM users WHERE id = $1`,
+      [userId],
+    );
+    const version = res.rows[0]?.token_version ?? null;
+    if (version !== null) tokenVersionCache.set(userId, { version, at: Date.now() });
+    return version;
+  }
+
+  app.addHook("preHandler", async (req) => {
+    const routePath = req.url.split("?")[0] ?? req.url;
+    if (
+      routePath === "/health" ||
+      routePath === "/metrics" ||
+      routePath === "/" ||
+      routePath === "/login" ||
+      routePath === "/app" ||
+      routePath === "/api/v1/auth/login" ||
+      routePath === "/api/v1/auth/request-reset" ||
+      routePath === "/api/v1/auth/reset" ||
+      routePath === "/api/v1/auth/signup" ||
+      routePath.startsWith("/api/v1/webhooks/")
+    ) {
+      return;
+    }
+    const token = bearerToken(req.headers.authorization);
+    if (token) {
+      const ctx = await verifyAccessToken(token);
+      if (ctx.userId) {
+        const current = await currentTokenVersion(ctx.userId);
+        if (current !== null && (ctx.tokenVersion ?? 0) < current) {
+          throw new AuthError("session revoked; sign in again");
+        }
+      }
+      req.ctx = ctx;
+      return;
+    }
+    // Dev fallback: identity headers. Off in production unless explicitly enabled.
+    const devHeadersEnabled =
+      process.env.AUTH_DEV_HEADERS === "true" ||
+      (process.env.AUTH_DEV_HEADERS !== "false" &&
+        process.env.NODE_ENV !== "production");
+    if (devHeadersEnabled) {
+      req.ctx = resolveContext(req.headers);
+      return;
+    }
+    throw new AuthError("unauthorized");
+  });
+
+  // Small per-process read cache: repeated GETs within the TTL skip the DB
+  // aggregation entirely. Any write request clears it, so a read that follows
+  // a write is always fresh; only idle re-reads are served from memory.
+  const READ_CACHE_TTL_MS = 3000;
+  const READ_CACHE_MAX = 500;
+  const readCache = new Map<string, { at: number; payload: string }>();
+  const readCacheKey = (req: FastifyRequest): string | null => {
+    const ctx = req.ctx;
+    if (!ctx?.tenantId) return null;
+    return ctx.tenantId + ":" + (ctx.userId ?? "") + ":" + req.url;
+  };
+  app.addHook("preHandler", async (req, reply) => {
+    if (req.method !== "GET") {
+      readCache.clear();
+      return;
+    }
+    if (!req.url.startsWith("/api/v1/")) return;
+    const key = readCacheKey(req);
+    if (!key) return;
+    const hit = readCache.get(key);
+    if (hit && Date.now() - hit.at < READ_CACHE_TTL_MS) {
+      (req as FastifyRequest & { readCacheHit?: boolean }).readCacheHit = true;
+      reply.header("x-cache", "hit").type("application/json").send(hit.payload);
+    }
+  });
+  app.addHook("onSend", async (req, reply, payload) => {
+    if (
+      req.method === "GET" &&
+      reply.statusCode === 200 &&
+      req.url.startsWith("/api/v1/") &&
+      !(req as FastifyRequest & { readCacheHit?: boolean }).readCacheHit &&
+      typeof payload === "string"
+    ) {
+      const key = readCacheKey(req);
+      if (key) {
+        if (readCache.size >= READ_CACHE_MAX) {
+          const oldest = readCache.keys().next().value;
+          if (oldest !== undefined) readCache.delete(oldest);
+        }
+        readCache.set(key, { at: Date.now(), payload });
+      }
+    }
+    return payload;
+  });
+  app.setErrorHandler((error, req, reply) => {
+    const statusCode =
+      (error as { statusCode?: number }).statusCode ?? 500;
+    const message = error instanceof Error ? error.message : "internal error";
+    if (statusCode >= 500) req.log.error(error);
+    reply.status(statusCode).send({
+      error:
+        statusCode === 401
+          ? "unauthorized"
+          : statusCode === 403
+            ? "forbidden"
+            : "internal_error",
+      message,
+    });
+  });
+
+  app.addHook("onSend", async (_req, reply, payload) => {
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+      reply.header(name, value);
+    }
+    return payload;
+  });
+
+  // Per-process login throttling: lock an email+IP key after repeated failures.
+  // Toggle: LOGIN_LOCKOUT_ENABLED env (default on) + admin endpoint flips at runtime.
+  let loginLockoutEnabled = process.env.LOGIN_LOCKOUT_ENABLED !== "false";
+  const requireAdmin = (ctx: RequestContext): void => {
+    if (!ctx.roles.includes("admin")) {
+      throw Object.assign(new Error("admin role required"), {
+        statusCode: 403,
+      });
+    }
+  };
+
+  app.get("/api/v1/admin/settings/login-lockout", async (req) => {
+    requireAdmin(req.ctx);
+    return { enabled: loginLockoutEnabled };
+  });
+
+  app.put("/api/v1/admin/settings/login-lockout", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { enabled?: unknown };
+    if (typeof body.enabled !== "boolean") {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "enabled (boolean) is required",
+      });
+    }
+    loginLockoutEnabled = body.enabled;
+    if (!loginLockoutEnabled) {
+      await adminPool.query("DELETE FROM login_attempts");
+    }
+    return { enabled: loginLockoutEnabled };
+  });
+
+  app.get("/api/v1/war-room", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    return withTenant(pool, tenantId, async (db) => {
+      const [deals, dealFields, accounts, accountFields, usersRes, actionRes] =
+        await Promise.all([
+          listEntities(db, tenantId, "deal"),
+          currentFieldsForType(db, tenantId, "deal", ["stage", "amountUsd", "accountId", "renewalDate", "churnRisk", "mrrUsd", "planTier", "daysSinceReply", "hasChampion"]),
+          listEntities(db, tenantId, "account"),
+          currentFieldsForType(db, tenantId, "account", ["ownerId"]),
+          db.query<{ id: string; email: string }>(
+            `SELECT id, email FROM users WHERE tenant_id = $1`,
+            [tenantId],
+          ),
+          db.query<{ target_entity_id: string }>(
+            `SELECT DISTINCT target_entity_id FROM actions
+             WHERE tenant_id = $1 AND status = 'proposed'
+               AND target_entity_id IS NOT NULL`,
+            [tenantId],
+          ),
+        ]);
+      const userEmail = new Map(usersRes.rows.map((r) => [r.id, r.email]));
+      const accountNames = new Map(accounts.map((a) => [a.id, a.name]));
+      const awaiting = new Set(actionRes.rows.map((r) => r.target_entity_id));
+      const now = Date.now();
+      interface Renewal {
+        dealId: string;
+        dealName: string | null;
+        accountId: string | null;
+        accountName: string | null;
+        ownerEmail: string | null;
+        stage: string;
+        renewalDate: string;
+        daysUntil: number;
+        arrUsd: number;
+        churnRisk: string | null;
+        planTier: string | null;
+        daysSinceReply: number | null;
+        pendingApproval: boolean;
+        blocker: string | null;
+        status: string;
+      }
+      const renewals: Renewal[] = [];
+      for (const deal of deals) {
+        const f = dealFields.get(deal.id);
+        if (!f) continue;
+        const stage =
+          typeof f.get("stage") === "string"
+            ? (f.get("stage") as string)
+            : "discovery";
+        if (stage === "closed") continue;
+        const renewalRaw = f.get("renewalDate");
+        const renewalMs =
+          typeof renewalRaw === "string" ? new Date(renewalRaw).getTime() : NaN;
+        if (Number.isNaN(renewalMs)) continue;
+        const daysUntil = Math.ceil((renewalMs - now) / 86_400_000);
+        if (daysUntil < -30 || daysUntil > 90) continue;
+        const accountId =
+          typeof f.get("accountId") === "string"
+            ? (f.get("accountId") as string)
+            : null;
+        const ownerId = accountId
+          ? accountFields.get(accountId)?.get("ownerId")
+          : undefined;
+        const amount = Number(f.get("amountUsd") ?? 0) || 0;
+        const mrr =
+          typeof f.get("mrrUsd") === "number"
+            ? (f.get("mrrUsd") as number)
+            : null;
+        const churnRisk =
+          typeof f.get("churnRisk") === "string"
+            ? (f.get("churnRisk") as string)
+            : null;
+        const daysSinceReply =
+          typeof f.get("daysSinceReply") === "number"
+            ? (f.get("daysSinceReply") as number)
+            : null;
+        const pendingApproval =
+          awaiting.has(deal.id) ||
+          (accountId !== null && awaiting.has(accountId));
+        const blocker = pendingApproval
+          ? "Approval pending in Deal Desk"
+          : churnRisk === "high"
+            ? "High churn risk flagged"
+            : daysSinceReply !== null && daysSinceReply > 14
+              ? "No reply for " + daysSinceReply + " days"
+              : f.get("hasChampion") !== true
+                ? "No champion identified"
+                : null;
+        const atRisk =
+          churnRisk === "high" ||
+          pendingApproval ||
+          (daysSinceReply !== null && daysSinceReply > 14) ||
+          blocker === "No champion identified";
+        renewals.push({
+          dealId: deal.id,
+          dealName: deal.name,
+          accountId,
+          accountName: accountId ? (accountNames.get(accountId) ?? null) : null,
+          ownerEmail:
+            typeof ownerId === "string" ? (userEmail.get(ownerId) ?? null) : null,
+          stage,
+          renewalDate: new Date(renewalMs).toISOString(),
+          daysUntil,
+          arrUsd: Math.round(mrr !== null ? mrr * 12 : amount),
+          churnRisk,
+          planTier:
+            typeof f.get("planTier") === "string"
+              ? (f.get("planTier") as string)
+              : null,
+          daysSinceReply,
+          pendingApproval,
+          blocker,
+          status: atRisk ? "At Risk" : "On Track",
+        });
+      }
+      renewals.sort((a, b) => a.daysUntil - b.daysUntil);
+      const windowUsd = renewals.reduce((s, r) => s + r.arrUsd, 0);
+      const onTrackUsd = renewals
+        .filter((r) => r.status === "On Track")
+        .reduce((s, r) => s + r.arrUsd, 0);
+      const atRiskUsd = renewals
+        .filter((r) => r.status === "At Risk")
+        .reduce((s, r) => s + r.arrUsd, 0);
+      const openBlockers = renewals.filter((r) => r.blocker !== null).length;
+      const nowDate = new Date();
+      const quarterEnd = new Date(
+        Date.UTC(
+          nowDate.getUTCFullYear(),
+          Math.floor(nowDate.getUTCMonth() / 3) * 3 + 3,
+          1,
+        ),
+      );
+      const daysLeftInQuarter = Math.max(
+        0,
+        Math.ceil((quarterEnd.getTime() - now) / 86_400_000),
+      );
+      return {
+        windowDays: 90,
+        daysLeftInQuarter,
+        quarterEnd: quarterEnd.toISOString(),
+        renewals,
+        kpis: { windowUsd, onTrackUsd, atRiskUsd, openBlockers },
+      };
+    });
+  });
+
+  app.get("/api/v1/meta/deal-desk", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const res = await adminPool.query<{
+      renewal_watch_days: number;
+      churn_save_enabled: boolean;
+    }>(
+      `SELECT renewal_watch_days, churn_save_enabled FROM tenants WHERE id = $1`,
+      [tenantId],
+    );
+    const policy = res.rows[0];
+    return {
+      pack: { id: B2B_SAAS_PACK.id, name: B2B_SAAS_PACK.name },
+      discountMatrix: B2B_SAAS_PACK.discountMatrix ?? [],
+      quoteThresholdUsd: QUOTE_APPROVAL_THRESHOLD_USD,
+      discountThresholdPct: DISCOUNT_APPROVAL_THRESHOLD_PCT,
+      renewalWatchDays: policy?.renewal_watch_days ?? RENEWAL_WATCH_DAYS,
+      churnSaveEnabled: policy?.churn_save_enabled ?? true,
+    };
+  });
+
+  app.put("/api/v1/admin/policy", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as {
+      renewalWatchDays?: unknown;
+      churnSaveEnabled?: unknown;
+    };
+    const days =
+      typeof body.renewalWatchDays === "number" &&
+      Number.isFinite(body.renewalWatchDays)
+        ? Math.min(365, Math.max(1, Math.round(body.renewalWatchDays)))
+        : undefined;
+    const churn =
+      typeof body.churnSaveEnabled === "boolean"
+        ? body.churnSaveEnabled
+        : undefined;
+    if (days === undefined && churn === undefined) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "nothing to update" });
+    }
+    await adminPool.query(
+      `UPDATE tenants SET renewal_watch_days = COALESCE($1, renewal_watch_days),
+         churn_save_enabled = COALESCE($2, churn_save_enabled)
+       WHERE id = $3`,
+      [days ?? null, churn ?? null, req.ctx.tenantId],
+    );
+    return {
+      renewalWatchDays: days,
+      churnSaveEnabled: churn,
+    };
+  });
+  app.get("/api/v1/localization", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const res = await adminPool.query<{ locale: string }>(
+      `SELECT locale FROM tenants WHERE id = $1`,
+      [tenantId],
+    );
+    const current = res.rows[0]?.locale ?? "MY";
+    return {
+      current,
+      profile: ASEAN_LOCALES.find((l) => l.country === current) ?? ASEAN_LOCALES[0],
+      locales: ASEAN_LOCALES,
+      currencyNote:
+        "Amounts are stored in USD; the locale controls number, date, and time formatting.",
+    };
+  });
+
+  app.put("/api/v1/admin/locale", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { country?: unknown };
+    const country =
+      typeof body.country === "string" ? body.country.toUpperCase() : "";
+    const profile = ASEAN_LOCALES.find((l) => l.country === country);
+    if (!profile) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message:
+          "country must be one of: " + ASEAN_LOCALES.map((l) => l.country).join(", "),
+      });
+    }
+    await adminPool.query(`UPDATE tenants SET locale = $1 WHERE id = $2`, [
+      profile.country,
+      req.ctx.tenantId,
+    ]);
+    return { current: profile.country, profile };
+  });
+
+  app.get("/api/v1/admin/quotas", async (req) => {
+    requireAdmin(req.ctx);
+    const tenantId = req.ctx.tenantId;
+    const res = await withTenant(pool, tenantId, (db) =>
+      db.query<{ id: string; email: string; quota_usd: string | null }>(
+        `SELECT id, email, quota_usd FROM users WHERE tenant_id = $1 ORDER BY email`,
+        [tenantId],
+      ),
+    );
+    return {
+      quotas: res.rows.map((r) => ({
+        userId: r.id,
+        email: r.email,
+        quotaUsd: r.quota_usd === null ? null : Number(r.quota_usd),
+      })),
+    };
+  });
+
+  app.put("/api/v1/admin/quotas", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { userId?: unknown; quotaUsd?: unknown };
+    if (typeof body.userId !== "string" || !TenantId.safeParse(body.userId).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "valid userId is required" });
+    }
+    const quotaUsd =
+      body.quotaUsd === null
+        ? null
+        : typeof body.quotaUsd === "number" &&
+            Number.isFinite(body.quotaUsd) &&
+            body.quotaUsd >= 0
+          ? body.quotaUsd
+          : undefined;
+    if (quotaUsd === undefined) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "quotaUsd must be a non-negative number or null",
+      });
+    }
+    const tenantId = req.ctx.tenantId;
+    const updated = await withTenant(pool, tenantId, (db) =>
+      db.query(
+        `UPDATE users SET quota_usd = $1 WHERE tenant_id = $2 AND id = $3`,
+        [quotaUsd, tenantId, body.userId],
+      ),
+    );
+    if (updated.rowCount === 0) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: "user not found" });
+    }
+    return { userId: body.userId, quotaUsd };
+  });
+
+  app.get("/api/v1/reports/digest", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const userId = req.ctx.userId;
+    if (!userId) return { schedule: null };
+    const res = await withTenant(pool, tenantId, (db) =>
+      db.query<{ frequency: string; last_sent_at: string | null }>(
+        `SELECT frequency, last_sent_at::text FROM digest_schedules
+         WHERE tenant_id = $1 AND user_id = $2`,
+        [tenantId, userId],
+      ),
+    );
+    const row = res.rows[0];
+    return {
+      schedule: row
+        ? { frequency: row.frequency, lastSentAt: row.last_sent_at }
+        : null,
+    };
+  });
+
+  app.put("/api/v1/reports/digest", async (req, reply) => {
+    const body = (req.body ?? {}) as { frequency?: unknown };
+    if (body.frequency !== "daily" && body.frequency !== "weekly") {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "frequency must be daily or weekly",
+      });
+    }
+    const tenantId = req.ctx.tenantId;
+    const userId = req.ctx.userId;
+    if (!userId) {
+      return reply
+        .status(401)
+        .send({ error: "unauthorized", message: "user required" });
+    }
+    await withTenant(pool, tenantId, (db) =>
+      db.query(
+        `INSERT INTO digest_schedules (tenant_id, user_id, frequency, last_sent_at)
+         VALUES ($1, $2, $3, now())
+         ON CONFLICT (tenant_id, user_id)
+         DO UPDATE SET frequency = EXCLUDED.frequency`,
+        [tenantId, userId, body.frequency],
+      ),
+    );
+    return { schedule: { frequency: body.frequency } };
+  });
+
+  app.delete("/api/v1/reports/digest", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const userId = req.ctx.userId;
+    if (!userId) return { deleted: false };
+    const res = await withTenant(pool, tenantId, (db) =>
+      db.query(
+        `DELETE FROM digest_schedules WHERE tenant_id = $1 AND user_id = $2`,
+        [tenantId, userId],
+      ),
+    );
+    return { deleted: (res.rowCount ?? 0) > 0 };
+  });
+
+  // Process-level request metrics (no tenant data): counts, errors, latency.
+  const metrics = {
+    requests: 0,
+    errors: 0,
+    totalMs: 0,
+    byRoute: new Map<string, { count: number; errors: number; ms: number }>(),
+  };
+  app.addHook("onResponse", async (req, reply) => {
+    const route = req.routeOptions?.url ?? req.url.split("?")[0] ?? req.url;
+    const ms = reply.elapsedTime;
+    metrics.requests += 1;
+    metrics.totalMs += ms;
+    if (reply.statusCode >= 500) metrics.errors += 1;
+    const agg = metrics.byRoute.get(route) ?? { count: 0, errors: 0, ms: 0 };
+    agg.count += 1;
+    agg.ms += ms;
+    if (reply.statusCode >= 500) agg.errors += 1;
+    metrics.byRoute.set(route, agg);
+  });
+  app.get("/metrics", async () => {
+    const lines = [
+      "# Action CRM process metrics",
+      "requests_total " + metrics.requests,
+      "errors_total " + metrics.errors,
+      "response_ms_avg " + (metrics.requests ? Math.round(metrics.totalMs / metrics.requests) : 0),
+    ];
+    for (const [route, m] of metrics.byRoute) {
+      const label = route.replace(/"/g, "'");
+      lines.push(
+        'route_requests{route="' + label + '"} ' + m.count +
+        ' ' + Math.round(m.ms / Math.max(1, m.count)) +
+        ' ' + m.errors,
+      );
+    }
+    return lines.join("\n");
+  });
+
+  app.get("/health", async () => ({ ok: true }));
+
+  app.get("/", async (_req, reply) => reply.redirect("/login"));
+  app.get("/login", async (_req, reply) =>
+    reply.type("text/html").send(LOGIN_PAGE_HTML),
+  );
+  app.get("/app", async (_req, reply) =>
+    reply.type("text/html").send(APP_PAGE_HTML),
+  );
+
+  app.post("/api/v1/auth/login", async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      email?: unknown;
+      password?: unknown;
+      mfaCode?: unknown;
+    };
+    const email =
+      typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    const password = typeof body.password === "string" ? body.password : "";
+    const mfaCode = typeof body.mfaCode === "string" ? body.mfaCode : "";
+    const now = Date.now();
+    const attemptRes = email
+      ? await adminPool.query<{ failed: number; locked_until: string | null }>(
+          `SELECT failed, locked_until::text FROM login_attempts WHERE email = $1`,
+          [email],
+        )
+      : null;
+    const lockedUntil = attemptRes?.rows[0]?.locked_until
+      ? new Date(attemptRes.rows[0].locked_until).getTime()
+      : 0;
+    if (loginLockoutEnabled && lockedUntil > now) {
+      const retryAfter = Math.ceil((lockedUntil - now) / 1000);
+      return reply
+        .status(429)
+        .header("Retry-After", String(retryAfter))
+        .send({
+          error: "too_many_requests",
+          message: "too many failed attempts; try again later",
+        });
+    }
+    const recordFailure = async () => {
+      if (!email || !loginLockoutEnabled) return;
+      await adminPool.query(
+        `INSERT INTO login_attempts (email, failed, locked_until, updated_at)
+         VALUES ($1, 1, NULL, now())
+         ON CONFLICT (email) DO UPDATE
+         SET failed = login_attempts.failed + 1,
+             locked_until = CASE WHEN login_attempts.failed + 1 >= $2
+               THEN now() + make_interval(secs => $3) ELSE login_attempts.locked_until END,
+             updated_at = now()`,
+        [email, LOGIN_MAX_FAILURES, LOGIN_LOCK_MS / 1000],
+      );
+    };
+    const invalid = async () => {
+      await recordFailure();
+      return reply
+        .status(401)
+        .send({ error: "unauthorized", message: "invalid credentials" });
+    };
+    if (!email || !password) return invalid();
+    const user = await findUserByEmail(adminPool, email);
+    if (!user) return invalid();
+    const ok = await verifyPassword(password, user.passwordHash);
+    if (!ok) return invalid();
+    const mfaRes = await adminPool.query<{
+      mfa_secret: string | null;
+      mfa_enabled: boolean;
+    }>(`SELECT mfa_secret, mfa_enabled FROM users WHERE id = $1`, [user.id]);
+    const mfa = mfaRes.rows[0];
+    if (mfa?.mfa_enabled && mfa.mfa_secret) {
+      if (!mfaCode) {
+        return reply.status(401).send({
+          error: "mfa_required",
+          mfaRequired: true,
+          message: "enter the 6-digit code from your authenticator app",
+        });
+      }
+      if (!verifyTotp(mfa.mfa_secret, mfaCode)) {
+        await recordFailure();
+        return reply.status(401).send({
+          error: "mfa_invalid",
+          mfaRequired: true,
+          message: "that code is not valid; enter the current code",
+        });
+      }
+    }
+    await adminPool.query(`DELETE FROM login_attempts WHERE email = $1`, [email]);
+    const localeRes = await adminPool.query<{ locale: string }>(
+      `SELECT locale FROM tenants WHERE id = $1`,
+      [user.tenantId],
+    );
+    const locale = localeRes.rows[0]?.locale ?? "MY";
+    const localeProfile =
+      ASEAN_LOCALES.find((l) => l.country === locale) ?? ASEAN_LOCALES[0];
+    const token = await signAccessToken({
+      tenantId: user.tenantId,
+      userId: user.id,
+      roles: user.roles,
+      tokenVersion: user.tokenVersion,
+    });
+    return {
+      token,
+      tenantId: user.tenantId,
+      locale,
+      localeProfile,
+      user: { id: user.id, email: user.email, roles: user.roles },
+    };
+  });
+
+  app.post("/api/v1/auth/signup", async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      tenantName?: unknown;
+      email?: unknown;
+      password?: unknown;
+    };
+    const tenantName =
+      typeof body.tenantName === "string" ? body.tenantName.trim() : "";
+    const email =
+      typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    const password = typeof body.password === "string" ? body.password : "";
+    if (!tenantName || !email.includes("@") || password.length < 8) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message:
+          "workspace name, a valid email, and a password of at least 8 characters are required",
+      });
+    }
+    const existing = await adminPool.query(
+      `SELECT 1 FROM users WHERE lower(email) = $1 LIMIT 1`,
+      [email],
+    );
+    if (existing.rows.length) {
+      return reply.status(409).send({
+        error: "conflict",
+        message: "an account with this email already exists; sign in instead",
+      });
+    }
+    const tenantId = randomUUID();
+    const passwordHash = await hashPassword(password);
+    await adminPool.query(
+      `INSERT INTO tenants (id, name, locale, plan) VALUES ($1, $2, 'MY', 'trial')`,
+      [tenantId, tenantName],
+    );
+    let user;
+    try {
+      user = await createUser(adminPool, {
+        tenantId,
+        email,
+        passwordHash,
+        roles: ["admin"],
+      });
+    } catch (err) {
+      await adminPool.query(`DELETE FROM tenants WHERE id = $1`, [tenantId]);
+      throw err;
+    }
+    await withTenant(pool, tenantId, (db) =>
+      seedPackFields(db, tenantId, B2B_SAAS_PACK),
+    ).catch(() => undefined);
+    const localeProfile =
+      ASEAN_LOCALES.find((l) => l.country === "MY") ?? ASEAN_LOCALES[0];
+    const token = await signAccessToken({
+      tenantId,
+      userId: user.id,
+      roles: user.roles,
+      tokenVersion: user.tokenVersion,
+    });
+    return reply.status(201).send({
+      token,
+      tenantId,
+      locale: "MY",
+      localeProfile,
+      user: { id: user.id, email: user.email, roles: user.roles },
+    });
+  });
+  app.post("/api/v1/auth/request-reset", async (req) => {
+    const body = (req.body ?? {}) as { email?: unknown };
+    const email =
+      typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    if (email) {
+      const user = await findUserByEmail(adminPool, email);
+      if (user) {
+        const token = randomBytes(32).toString("hex");
+        const tokenHash = createHash("sha256").update(token).digest("hex");
+        await adminPool.query(
+          `INSERT INTO password_reset_tokens (token_hash, user_id, tenant_id, expires_at)
+           VALUES ($1, $2, $3, now() + interval '1 hour')`,
+          [tokenHash, user.id, user.tenantId],
+        );
+        console.log(
+          `[dev-email] password reset for ${email}: open /login and paste this token: ${token}`,
+        );
+      }
+    }
+    return {
+      ok: true,
+      message: "If that email exists, a reset link has been sent.",
+    };
+  });
+
+  app.post("/api/v1/auth/reset", async (req, reply) => {
+    const body = (req.body ?? {}) as { token?: unknown; newPassword?: unknown };
+    const token = typeof body.token === "string" ? body.token : "";
+    const newPassword =
+      typeof body.newPassword === "string" ? body.newPassword : "";
+    if (!token || newPassword.length < 8) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "token and a password of at least 8 characters are required",
+      });
+    }
+    const tokenHash = createHash("sha256").update(token).digest("hex");
+    const res = await adminPool.query<{ user_id: string }>(
+      `UPDATE password_reset_tokens SET used_at = now()
+       WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()
+       RETURNING user_id`,
+      [tokenHash],
+    );
+    const row = res.rows[0];
+    if (!row) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "this reset token is invalid or expired; request a new one",
+      });
+    }
+    const passwordHash = await hashPassword(newPassword);
+    await adminPool.query(
+      `UPDATE users SET password_hash = $1, token_version = token_version + 1 WHERE id = $2`,
+      [passwordHash, row.user_id],
+    );
+    await adminPool.query(
+      `DELETE FROM login_attempts WHERE email = (SELECT lower(email) FROM users WHERE id = $1)`,
+      [row.user_id],
+    );
+    return { ok: true };
+  });
+
+  app.get("/api/v1/me/mfa", async (req) => {
+    const userId = req.ctx.userId;
+    if (!userId) return { enabled: false };
+    const res = await withTenant(pool, req.ctx.tenantId, (db) =>
+      db.query<{ mfa_enabled: boolean }>(
+        `SELECT mfa_enabled FROM users WHERE id = $1`,
+        [userId],
+      ),
+    );
+    return { enabled: !!res.rows[0]?.mfa_enabled };
+  });
+
+  app.post("/api/v1/me/mfa/enroll", async (req, reply) => {
+    const userId = req.ctx.userId;
+    if (!userId) {
+      return reply
+        .status(401)
+        .send({ error: "unauthorized", message: "sign in first" });
+    }
+    const secret = base32Encode(randomBytes(20));
+    const res = await withTenant(pool, req.ctx.tenantId, async (db) => {
+      await db.query(
+        `UPDATE users SET mfa_secret = $1, mfa_enabled = false WHERE id = $2`,
+        [secret, userId],
+      );
+      return db.query<{ email: string }>(
+        `SELECT email FROM users WHERE id = $1`,
+        [userId],
+      );
+    });
+    const email = res.rows[0]?.email ?? "user";
+    return {
+      secret,
+      otpauthUrl:
+        "otpauth://totp/Action%20CRM:" +
+        encodeURIComponent(email) +
+        "?secret=" +
+        secret +
+        "&issuer=Action%20CRM",
+    };
+  });
+
+  app.post("/api/v1/me/mfa/activate", async (req, reply) => {
+    const userId = req.ctx.userId;
+    if (!userId) {
+      return reply
+        .status(401)
+        .send({ error: "unauthorized", message: "sign in first" });
+    }
+    const body = (req.body ?? {}) as { code?: unknown };
+    const code = typeof body.code === "string" ? body.code : "";
+    const res = await withTenant(pool, req.ctx.tenantId, (db) =>
+      db.query<{ mfa_secret: string | null }>(
+        `SELECT mfa_secret FROM users WHERE id = $1`,
+        [userId],
+      ),
+    );
+    const secret = res.rows[0]?.mfa_secret;
+    if (!secret) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "start enrollment first" });
+    }
+    if (!verifyTotp(secret, code)) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "that code is not valid; check your authenticator app and try again",
+      });
+    }
+    await withTenant(pool, req.ctx.tenantId, (db) =>
+      db.query(`UPDATE users SET mfa_enabled = true WHERE id = $1`, [userId]),
+    );
+    return { enabled: true };
+  });
+
+  app.post("/api/v1/me/mfa/disable", async (req, reply) => {
+    const userId = req.ctx.userId;
+    if (!userId) {
+      return reply
+        .status(401)
+        .send({ error: "unauthorized", message: "sign in first" });
+    }
+    const body = (req.body ?? {}) as { password?: unknown };
+    const password = typeof body.password === "string" ? body.password : "";
+    const res = await withTenant(pool, req.ctx.tenantId, (db) =>
+      db.query<{ password_hash: string }>(
+        `SELECT password_hash FROM users WHERE id = $1`,
+        [userId],
+      ),
+    );
+    const ok = await verifyPassword(password, res.rows[0]?.password_hash ?? "");
+    if (!ok) {
+      return reply
+        .status(401)
+        .send({ error: "unauthorized", message: "password is incorrect" });
+    }
+    await withTenant(pool, req.ctx.tenantId, (db) =>
+      db.query(
+        `UPDATE users SET mfa_enabled = false, mfa_secret = NULL WHERE id = $1`,
+        [userId],
+      ),
+    );
+    return { enabled: false };
+  });
+
+  app.post("/api/v1/me/password", async (req, reply) => {
+    const userId = req.ctx.userId;
+    if (!userId) {
+      return reply
+        .status(401)
+        .send({ error: "unauthorized", message: "sign in first" });
+    }
+    const body = (req.body ?? {}) as {
+      currentPassword?: unknown;
+      newPassword?: unknown;
+    };
+    const currentPassword =
+      typeof body.currentPassword === "string" ? body.currentPassword : "";
+    const newPassword =
+      typeof body.newPassword === "string" ? body.newPassword : "";
+    if (newPassword.length < 8) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "the new password must be at least 8 characters",
+      });
+    }
+    const currentHash = await withTenant(pool, req.ctx.tenantId, (db) =>
+      db
+        .query<{ password_hash: string }>(
+          `SELECT password_hash FROM users WHERE id = $1`,
+          [userId],
+        )
+        .then((r) => r.rows[0]?.password_hash ?? ""),
+    );
+    const ok = await verifyPassword(currentPassword, currentHash);
+    if (!ok) {
+      return reply.status(401).send({
+        error: "unauthorized",
+        message: "the current password is incorrect",
+      });
+    }
+    const passwordHash = await hashPassword(newPassword);
+    await withTenant(pool, req.ctx.tenantId, (db) =>
+      db.query(
+        `UPDATE users SET password_hash = $1, token_version = token_version + 1 WHERE id = $2`,
+        [passwordHash, userId],
+      ),
+    );
+    return { ok: true };
+  });
+
+  app.get("/api/v1/accounts", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const q = req.query as {
+      limit?: string;
+      offset?: string;
+      q?: string;
+      segment?: string;
+      owner?: string;
+      health?: string;
+    };
+    const limit = Math.min(200, Math.max(1, Number(q.limit ?? 50) || 50));
+    const offset = Math.max(0, Number(q.offset ?? 0) || 0);
+    const search =
+      typeof q.q === "string" && q.q.trim()
+        ? q.q.trim().toLowerCase()
+        : undefined;
+    const segment =
+      typeof q.segment === "string" && q.segment.trim()
+        ? q.segment.trim()
+        : undefined;
+    const owner =
+      typeof q.owner === "string" && q.owner.trim() ? q.owner.trim() : undefined;
+    const health =
+      q.health === "healthy" || q.health === "at_risk" ? q.health : undefined;
+    return withTenant(pool, tenantId, async (db) => {
+      const [allAccounts, accountFields, deals, dealFields] = await Promise.all([
+        listEntities(db, tenantId, "account"),
+        currentFieldsForType(db, tenantId, "account", ["segment", "region", "ownerId"]),
+        listEntities(db, tenantId, "deal"),
+        currentFieldsForType(db, tenantId, "deal", ["accountId", "stage", "amountUsd"]),
+      ]);
+      const stageRank: Record<string, number> = {
+        discovery: 0,
+        evaluation: 1,
+        proposal: 2,
+        negotiation: 3,
+        closed: 4,
+      };
+      const dealAgg = new Map<
+        string,
+        {
+          count: number;
+          openCount: number;
+          pipelineValueUsd: number;
+          topStage: string | null;
+        }
+      >();
+      for (const deal of deals) {
+        const fields = dealFields.get(deal.id);
+        if (!fields) continue;
+        const accountId = fields.get("accountId");
+        if (typeof accountId !== "string") continue;
+        const stage =
+          typeof fields.get("stage") === "string"
+            ? (fields.get("stage") as string)
+            : "";
+        const amount = Number(fields.get("amountUsd") ?? 0) || 0;
+        const agg = dealAgg.get(accountId) ?? {
+          count: 0,
+          openCount: 0,
+          pipelineValueUsd: 0,
+          topStage: null,
+        };
+        agg.count += 1;
+        if (stage !== "closed") {
+          agg.openCount += 1;
+          agg.pipelineValueUsd += amount;
+        }
+        if (
+          stage &&
+          (agg.topStage === null ||
+            (stageRank[stage] ?? 0) > (stageRank[agg.topStage] ?? 0))
+        ) {
+          agg.topStage = stage;
+        }
+        dealAgg.set(accountId, agg);
+      }
+      const activityStats = await activityStatsByAccount(db, tenantId);
+      const usersRes = await db.query<{ id: string; email: string }>(
+        `SELECT id, email FROM users WHERE tenant_id = $1`,
+        [tenantId],
+      );
+      const userEmail = new Map(usersRes.rows.map((r) => [r.id, r.email]));
+      const healthOf = (accountId: string): "healthy" | "at_risk" =>
+        accountHealth(
+          dealAgg.get(accountId)?.openCount ?? 0,
+          activityStats.get(accountId)?.lastAt ?? null,
+        );
+      const ownerFacet = new Map<string, number>();
+      const filtered = [];
+      for (const account of allAccounts) {
+        const fields = accountFields.get(account.id);
+        const acctSegment = fields?.get("segment");
+        const ownerId = fields?.get("ownerId");
+        if (typeof ownerId === "string") {
+          ownerFacet.set(ownerId, (ownerFacet.get(ownerId) ?? 0) + 1);
+        }
+        if (search && !(account.name ?? "").toLowerCase().includes(search)) continue;
+        if (segment && acctSegment !== segment) continue;
+        if (owner && ownerId !== owner) continue;
+        if (health && healthOf(account.id) !== health) continue;
+        filtered.push(account);
+      }
+      const healthSummary = { healthy: 0, atRisk: 0 };
+      for (const account of allAccounts) {
+        if (healthOf(account.id) === "at_risk") healthSummary.atRisk += 1;
+        else healthSummary.healthy += 1;
+      }
+      const page = filtered.slice(offset, offset + limit);
+      const enriched = page.map((account) => {
+        const fields = accountFields.get(account.id);
+        const get = (f: string) => fields?.get(f);
+        const agg = dealAgg.get(account.id);
+        const ownerId = get("ownerId");
+        const last = activityStats.get(account.id)?.lastAt;
+        return {
+          ...account,
+          region: typeof get("region") === "string" ? get("region") : null,
+          segment: typeof get("segment") === "string" ? get("segment") : null,
+          dealCount: agg?.count ?? 0,
+          openDealCount: agg?.openCount ?? 0,
+          pipelineValueUsd: agg?.pipelineValueUsd ?? 0,
+          topStage: agg?.topStage ?? null,
+          owner:
+            typeof ownerId === "string"
+              ? { id: ownerId, email: userEmail.get(ownerId) ?? null }
+              : null,
+          lastActivityAt: last ? new Date(last).toISOString() : null,
+          health: healthOf(account.id),
+        };
+      });
+      const owners = [...ownerFacet.entries()]
+        .map(([id, count]) => ({ id, email: userEmail.get(id) ?? null, count }))
+        .sort((a, b) => b.count - a.count);
+      return {
+        accounts: enriched,
+        total: filtered.length,
+        limit,
+        offset,
+        owners,
+        healthSummary,
+      };
+    });
+  });
+
+  app.get("/api/v1/accounts/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid account id" });
+    }
+    const account = await withTenant(pool, req.ctx.tenantId, (db) =>
+      getEntity(db, req.ctx.tenantId, id),
+    );
+    if (!account) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: "account not found" });
+    }
+    return { account };
+  });
+
+  app.get("/api/v1/accounts/:id/record", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid account id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const record = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, id);
+      if (!entity) return null;
+      const fields = await explainEntity(db, tenantId, id);
+
+      async function linkedOfType(type: "person" | "deal" | "activity") {
+        const all = await listEntities(db, tenantId, type);
+        const byId = await currentFieldsForType(db, tenantId, type);
+        const out: {
+          id: string;
+          name: string | null;
+          email?: string | null;
+          stage?: string | null;
+          amountUsd?: number | null;
+          title?: string;
+          at?: string;
+        }[] = [];
+        for (const e of all) {
+          const fmap = byId.get(e.id);
+          if (!fmap || fmap.get("accountId") !== id) continue;
+          if (type === "activity") {
+            const subj = fmap.get("subject") ?? fmap.get("summary");
+            const when = fmap.get("receivedAt") ?? fmap.get("startAt");
+            out.push({
+              id: e.id,
+              name: e.name,
+              title: typeof subj === "string" ? subj : (e.name ?? "Activity"),
+              at: typeof when === "string" ? when : e.createdAt,
+            });
+          } else if (type === "person") {
+            const email = fmap.get("email");
+            const title = fmap.get("title");
+            out.push({
+              id: e.id,
+              name: e.name,
+              email: typeof email === "string" ? email : null,
+              title: typeof title === "string" ? title : undefined,
+            });
+          } else {
+            const stage = fmap.get("stage");
+            const amount = fmap.get("amountUsd");
+            out.push({
+              id: e.id,
+              name: e.name,
+              stage: typeof stage === "string" ? stage : null,
+              amountUsd: typeof amount === "number" ? amount : null,
+            });
+          }
+        }
+        return out;
+      }
+
+      const ownerIds = [
+        ...new Set(
+          fields
+            .filter((f) => f.field === "ownerId")
+            .map((f) => String(f.value)),
+        ),
+      ];
+      const accountIds = [
+        ...new Set(
+          fields
+            .filter((f) => f.field === "accountId")
+            .map((f) => String(f.value)),
+        ),
+      ];
+      const emails = new Map<string, string>();
+      if (ownerIds.length) {
+        const res = await db.query<{ id: string; email: string }>(
+          "SELECT id, email FROM users WHERE tenant_id = $1 AND id = ANY($2::uuid[])",
+          [tenantId, ownerIds],
+        );
+        for (const r of res.rows) emails.set(r.id, r.email);
+      }
+      const accountNames = new Map<string, string>();
+      if (accountIds.length) {
+        const res = await db.query<{ id: string; name: string | null }>(
+          "SELECT id, name FROM entities WHERE tenant_id = $1 AND id = ANY($2::uuid[])",
+          [tenantId, accountIds],
+        );
+        for (const r of res.rows) accountNames.set(r.id, r.name ?? r.id);
+      }
+      const enrichedFields = fields.map((f) => {
+        if (f.field === "ownerId") {
+          return { ...f, value: emails.get(String(f.value)) ?? f.value };
+        }
+        if (f.field === "accountId") {
+          return {
+            ...f,
+            value: accountNames.get(String(f.value)) ?? f.value,
+          };
+        }
+        return f;
+      });
+
+      const isAccount = entity.entityType === "account";
+      const people = isAccount ? await linkedOfType("person") : [];
+      const deals = isAccount ? await linkedOfType("deal") : [];
+      const activities = isAccount
+        ? (await linkedOfType("activity")).sort((a, b) =>
+            (b.at ?? "").localeCompare(a.at ?? ""),
+          )
+        : [];
+      const openDeals = deals.filter((d) => d.stage !== "closed");
+      const lastActivityMs = activities.length
+        ? new Date(activities[0]?.at ?? "").getTime()
+        : null;
+      const health = isAccount
+        ? accountHealth(
+            openDeals.length,
+            lastActivityMs !== null && !Number.isNaN(lastActivityMs)
+              ? lastActivityMs
+              : null,
+          )
+        : null;
+      const targetIds = [id, ...deals.map((d) => d.id)];
+      const pendingRes = await db.query<{
+        id: string;
+        type: string;
+        payload: unknown;
+      }>(
+        `SELECT id, type, payload FROM actions
+         WHERE tenant_id = $1 AND status = 'proposed'
+           AND target_entity_id = ANY($2::uuid[])`,
+        [tenantId, targetIds],
+      );
+      const pendingApprovals = pendingRes.rows.map((r) => {
+        const payload = (r.payload ?? {}) as { amountUsd?: unknown };
+        return {
+          id: r.id,
+          type: r.type,
+          amountUsd:
+            typeof payload.amountUsd === "number" ? payload.amountUsd : null,
+        };
+      });
+      return {
+        entity,
+        fields: enrichedFields,
+        linked: { people, deals },
+        activities,
+        health,
+        pendingApprovals,
+      };
+    });
+    if (!record) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: "account not found" });
+    }
+    return record;
+  });
+
+  app.get("/api/v1/inbox", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const q = req.query as { limit?: string; offset?: string; dealId?: string };
+    const limit = Math.min(200, Math.max(1, Number(q.limit ?? 25) || 25));
+    const offset = Math.max(0, Number(q.offset ?? 0) || 0);
+    const dealId =
+      typeof q.dealId === "string" && q.dealId ? q.dealId : undefined;
+    return withTenant(pool, tenantId, async (db) => {
+      await ensureInboxFresh(db, tenantId);
+      const [deals, dealFields, accounts, accountFields, usersRes] =
+        await Promise.all([
+          listEntities(db, tenantId, "deal"),
+          currentFieldsForType(db, tenantId, "deal", ["stage", "amountUsd", "accountId", "daysSinceReply", "hasChampion", "competitorMentioned", "contactEmail", "quoteSent"]),
+          listEntities(db, tenantId, "account"),
+          currentFieldsForType(db, tenantId, "account", ["ownerId"]),
+          db.query<{ id: string; email: string }>(
+            `SELECT id, email FROM users WHERE tenant_id = $1`,
+            [tenantId],
+          ),
+        ]);
+      const names = new Map(deals.map((d) => [d.id, d.name]));
+      const accountNames = new Map(accounts.map((a) => [a.id, a.name]));
+      const userEmail = new Map(usersRes.rows.map((r) => [r.id, r.email]));
+      const { items, total } = await listSuggestions(db, tenantId, {
+        limit,
+        offset,
+        dealId,
+      });
+      return {
+        items: items.map((i) => {
+          const dealFieldMap = dealFields.get(i.dealId);
+          const accountIdValue = dealFieldMap?.get("accountId");
+          const accountId =
+            typeof accountIdValue === "string" ? accountIdValue : null;
+          const ownerId = accountId
+            ? accountFields.get(accountId)?.get("ownerId")
+            : undefined;
+          return {
+            ...i,
+            dealName: names.get(i.dealId) ?? i.dealId,
+            accountId,
+            accountName: accountId ? (accountNames.get(accountId) ?? null) : null,
+            ownerEmail:
+              typeof ownerId === "string" ? (userEmail.get(ownerId) ?? null) : null,
+          };
+        }),
+        total,
+        limit,
+        offset,
+      };
+    });
+  });
+
+  app.post("/api/v1/drafts", async (req) => {
+    const body = (req.body ?? {}) as { context?: Record<string, unknown> };
+    const c = body.context ?? {};
+    const contactEmail =
+      typeof c.contactEmail === "string"
+        ? c.contactEmail.trim().toLowerCase()
+        : "";
+    let recipientName =
+      typeof c.recipientName === "string" ? c.recipientName : undefined;
+    if (!recipientName && contactEmail) {
+      recipientName = await withTenant(pool, req.ctx.tenantId, async (db) => {
+        const personId = await findEntityIdByFieldValue(
+          db,
+          req.ctx.tenantId,
+          "person",
+          "email",
+          contactEmail,
+        );
+        if (!personId) return undefined;
+        const person = await getEntity(db, req.ctx.tenantId, personId);
+        return person?.name ?? undefined;
+      });
+      if (!recipientName) {
+        const first = (contactEmail.split("@")[0] ?? "").split(/[._-]/)[0];
+        if (first) {
+          recipientName = first.charAt(0).toUpperCase() + first.slice(1);
+        }
+      }
+    }
+    const context: DraftContext = {
+      recipientName,
+      company: typeof c.company === "string" ? c.company : undefined,
+      stage: typeof c.stage === "string" ? c.stage : undefined,
+      amountUsd: typeof c.amountUsd === "number" ? c.amountUsd : null,
+      lastTouch:
+        typeof c.lastTouch === "string" ? c.lastTouch : undefined,
+      goal: typeof c.goal === "string" ? c.goal : undefined,
+    };
+    return generateDraft(gateway, { tenantId: req.ctx.tenantId, context });
+  });
+
+  app.post("/api/v1/actions", async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      type?: unknown;
+      payload?: unknown;
+      targetEntityId?: unknown;
+    };
+    if (typeof body.type !== "string" || body.type.length === 0) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "type (string) is required",
+      });
+    }
+    const tenantId = req.ctx.tenantId;
+    const action = await withTenant(pool, tenantId, (db) =>
+      createAction(db, {
+        tenantId,
+        type: body.type as string,
+        targetEntityId:
+          typeof body.targetEntityId === "string"
+            ? body.targetEntityId
+            : null,
+        payload: body.payload ?? {},
+      }),
+    );
+    return reply.status(201).send({ action });
+  });
+
+  app.post("/api/v1/actions/:id/execute", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid action id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const result = await withTenant(pool, tenantId, (db) =>
+      executeAction(db, actorOf(req), tenantId, id, executorDeps),
+    );
+    return result;
+  });
+
+  app.get("/api/v1/approvals", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const q = req.query as { limit?: string; offset?: string; status?: string };
+    const limit = Math.min(200, Math.max(1, Number(q.limit ?? 25) || 25));
+    const offset = Math.max(0, Number(q.offset ?? 0) || 0);
+    const status = (
+      ["proposed", "approved", "executed", "rejected", "failed"].includes(
+        q.status ?? "",
+      )
+        ? q.status
+        : undefined
+    ) as ActionStatus | undefined;
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const [page, total] = await Promise.all([
+        listActions(db, tenantId, { status, limit, offset }),
+        countActions(db, tenantId, status),
+      ]);
+      const all = page;
+      const deals = await listEntities(db, tenantId, "deal");
+      const accounts = await listEntities(db, tenantId, "account");
+      const dealFields = await currentFieldsForType(db, tenantId, "deal");
+      const dealNames = new Map(deals.map((d) => [d.id, d.name ?? d.id]));
+      const accountNames = new Map(
+        accounts.map((a) => [a.id, a.name ?? a.id]),
+      );
+      const enriched = all.map((a) => {
+        const payload = (a.payload ?? {}) as {
+          dealId?: string;
+          quoteId?: string;
+        };
+        const dealId =
+          payload.dealId ??
+          (a.targetEntityId && dealNames.has(a.targetEntityId)
+            ? a.targetEntityId
+            : null);
+        const accountId = dealId
+          ? (dealFields.get(dealId)?.get("accountId") as string | undefined)
+          : undefined;
+        return {
+          ...a,
+          dealName: dealId ? (dealNames.get(dealId) ?? null) : null,
+          accountName: accountId
+            ? (accountNames.get(accountId) ?? null)
+            : null,
+        };
+      });
+      return { actions: enriched, total, limit, offset };
+    });
+    return result;
+  });
+
+  const decide = async (
+    req: FastifyRequest,
+    reply: { status: (code: number) => { send: (body: unknown) => unknown } },
+    decision: "approved" | "rejected",
+  ) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid action id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const action = await withTenant(pool, tenantId, (db) =>
+      decideApproval(db, actorOf(req), tenantId, id, decision),
+    );
+    return { action };
+  };
+
+  app.post("/api/v1/actions/:id/approve", async (req, reply) =>
+    decide(req, reply, "approved"),
+  );
+  app.post("/api/v1/actions/:id/reject", async (req, reply) =>
+    decide(req, reply, "rejected"),
+  );
+
+  const STAGE_WEIGHTS: Record<string, number> = {
+    discovery: 0.2,
+    evaluation: 0.4,
+    proposal: 0.7,
+    negotiation: 0.9,
+    closed: 1,
+  };
+
+  app.get("/api/v1/pipeline", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    type PipelineDeal = {
+      id: string;
+      name: string | null;
+      amountUsd: number | null;
+      accountId: string | null;
+      accountName: string | null;
+      owner: { id: string; email: string | null } | null;
+      stage: string;
+      daysSinceReply: number | null;
+      winProbability: number;
+      risk: number;
+      confidence: number;
+      pendingApproval: boolean;
+      nextAction: string | null;
+      nextStep: string | null;
+    };
+    return withTenant(pool, tenantId, async (db) => {
+      const [
+        deals,
+        dealFields,
+        accounts,
+        accountFields,
+        activityStats,
+        usersRes,
+        suggestionRes,
+        actionRes,
+      ] = await Promise.all([
+        listEntities(db, tenantId, "deal"),
+        currentFieldsForType(db, tenantId, "deal", ["accountId", "stage", "amountUsd", "daysSinceReply", "hasChampion", "competitorMentioned"]),
+        listEntities(db, tenantId, "account"),
+        currentFieldsForType(db, tenantId, "account", ["ownerId"]),
+        activityStatsByAccount(db, tenantId),
+        db.query<{ id: string; email: string }>(
+          `SELECT id, email FROM users WHERE tenant_id = $1`,
+          [tenantId],
+        ),
+        db.query<{ deal_id: string; action_type: string; reason: string }>(
+          `SELECT DISTINCT ON (deal_id) deal_id, action_type, reason
+           FROM inbox_suggestions
+           WHERE tenant_id = $1
+           ORDER BY deal_id, score DESC`,
+          [tenantId],
+        ),
+        db.query<{ target_entity_id: string }>(
+          `SELECT DISTINCT target_entity_id FROM actions
+           WHERE tenant_id = $1 AND status = 'proposed'
+             AND target_entity_id IS NOT NULL`,
+          [tenantId],
+        ),
+      ]);
+      const userEmail = new Map(usersRes.rows.map((r) => [r.id, r.email]));
+      const accountName = new Map(accounts.map((a) => [a.id, a.name]));
+      const accountOwner = new Map<string, string>();
+      for (const [accountId, fields] of accountFields) {
+        const ownerId = fields.get("ownerId");
+        if (typeof ownerId === "string") accountOwner.set(accountId, ownerId);
+      }
+      const nextStep = new Map(
+        suggestionRes.rows.map((r) => [
+          r.deal_id,
+          { actionType: r.action_type, reason: r.reason },
+        ]),
+      );
+      const awaitingIds = new Set(
+        actionRes.rows.map((r) => r.target_entity_id),
+      );
+      const byStage = new Map<string, PipelineDeal[]>();
+      for (const stage of PIPELINE_STAGES) byStage.set(stage, []);
+      const summary = {
+        openValueUsd: 0,
+        openDeals: 0,
+        weightedValueUsd: 0,
+        stalledDeals: 0,
+        awaitingApproval: 0,
+      };
+      const ownerFacet = new Map<string, number>();
+      const now = Date.now();
+      for (const deal of deals) {
+        const fields = dealFields.get(deal.id) ?? new Map<string, unknown>();
+        const stageValue = fields.get("stage");
+        const stage = typeof stageValue === "string" ? stageValue : "discovery";
+        const amountValue = fields.get("amountUsd");
+        const amountUsd = typeof amountValue === "number" ? amountValue : null;
+        const accountIdValue = fields.get("accountId");
+        const accountId =
+          typeof accountIdValue === "string" ? accountIdValue : null;
+        const ownerId = accountId ? (accountOwner.get(accountId) ?? null) : null;
+        if (ownerId) {
+          ownerFacet.set(ownerId, (ownerFacet.get(ownerId) ?? 0) + 1);
+        }
+        const replyValue = fields.get("daysSinceReply");
+        const daysSinceReply =
+          typeof replyValue === "number" ? replyValue : null;
+        const stats = accountId ? activityStats.get(accountId) : undefined;
+        const daysSinceActivity =
+          daysSinceReply ??
+          (stats
+            ? Math.max(0, Math.floor((now - stats.lastAt) / 86_400_000))
+            : 30);
+        const score = scoreDeal({
+          stage,
+          amountUsd,
+          daysSinceActivity,
+          activitiesLast14d: stats?.last14d ?? 0,
+          hasChampion: fields.get("hasChampion") === true,
+          competitorMentioned: fields.get("competitorMentioned") === true,
+        });
+        const pendingApproval = awaitingIds.has(deal.id);
+        const step = nextStep.get(deal.id) ?? null;
+        const entry: PipelineDeal = {
+          id: deal.id,
+          name: deal.name,
+          amountUsd,
+          accountId,
+          accountName: accountId ? (accountName.get(accountId) ?? null) : null,
+          owner: ownerId
+            ? { id: ownerId, email: userEmail.get(ownerId) ?? null }
+            : null,
+          stage,
+          daysSinceReply,
+          winProbability: score.winProbability,
+          risk: score.risk,
+          confidence: score.confidence,
+          pendingApproval,
+          nextAction: step ? step.actionType : null,
+          nextStep: step ? step.reason : null,
+        };
+        (byStage.get(stage) ?? []).push(entry);
+        if (stage !== "closed") {
+          summary.openDeals += 1;
+          if (amountUsd) {
+            summary.openValueUsd += amountUsd;
+            summary.weightedValueUsd +=
+              amountUsd * (STAGE_WEIGHTS[stage] ?? 0);
+          }
+          if (daysSinceReply !== null && daysSinceReply >= 7) {
+            summary.stalledDeals += 1;
+          }
+          if (pendingApproval) summary.awaitingApproval += 1;
+        }
+      }
+      const owners = [...ownerFacet.entries()]
+        .map(([id, count]) => ({ id, email: userEmail.get(id) ?? null, count }))
+        .sort((a, b) => b.count - a.count);
+      const columns = [...byStage.entries()].map(([stage, stageDeals]) => ({
+        stage,
+        weight: STAGE_WEIGHTS[stage] ?? 0,
+        deals: stageDeals.sort((a, b) => (b.amountUsd ?? 0) - (a.amountUsd ?? 0)),
+      }));
+      return { columns, summary, owners };
+    });
+  });
+
+  app.post("/api/v1/deals/:id/stage", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as { stage?: unknown };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid deal id" });
+    }
+    if (
+      typeof body.stage !== "string" ||
+      !PIPELINE_STAGES.includes(body.stage)
+    ) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: `stage must be one of: ${PIPELINE_STAGES.join(", ")}`,
+      });
+    }
+    const tenantId = req.ctx.tenantId;
+    const stage = body.stage;
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const action = await createAction(db, {
+        tenantId,
+        type: "update_stage",
+        targetEntityId: id,
+        payload: { entityId: id, field: "stage", value: stage },
+      });
+      return executeAction(db, actorOf(req), tenantId, action.id, executorDeps);
+    });
+    return result;
+  });
+
+  app.get("/api/v1/deals/:id/detail", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid deal id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const detail = await withTenant(pool, tenantId, async (db) => {
+      const deal = await getEntity(db, tenantId, id);
+      if (!deal || deal.entityType !== "deal") return null;
+      const fields = await explainEntity(db, tenantId, id);
+      const fieldValue = (name: string) =>
+        fields.find((f) => f.field === name)?.value;
+      const stage =
+        typeof fieldValue("stage") === "string"
+          ? (fieldValue("stage") as string)
+          : "discovery";
+      const amountValue = fieldValue("amountUsd");
+      const amountUsd = typeof amountValue === "number" ? amountValue : null;
+      const accountIdValue = fieldValue("accountId");
+      const accountId =
+        typeof accountIdValue === "string" ? accountIdValue : null;
+      const replyValue = fieldValue("daysSinceReply");
+      const daysSinceReply =
+        typeof replyValue === "number" ? replyValue : null;
+      const [activityStats, account] = await Promise.all([
+        activityStatsByAccount(db, tenantId),
+        accountId ? getEntity(db, tenantId, accountId) : Promise.resolve(null),
+      ]);
+      const stats = accountId ? activityStats.get(accountId) : undefined;
+      const daysSinceActivity =
+        daysSinceReply ??
+        (stats
+          ? Math.max(0, Math.floor((Date.now() - stats.lastAt) / 86_400_000))
+          : 30);
+      const score = scoreDeal({
+        stage,
+        amountUsd,
+        daysSinceActivity,
+        activitiesLast14d: stats?.last14d ?? 0,
+        hasChampion: fieldValue("hasChampion") === true,
+        competitorMentioned: fieldValue("competitorMentioned") === true,
+      });
+      let accountInfo = null;
+      if (account) {
+        const accountFieldList = await listCurrentFields(db, tenantId, account.id);
+        const accField = (name: string) =>
+          accountFieldList.find((f) => f.field === name)?.value;
+        const ownerId = accField("ownerId");
+        let ownerEmail: string | null = null;
+        if (typeof ownerId === "string") {
+          const ownerRes = await db.query<{ email: string }>(
+            `SELECT email FROM users WHERE tenant_id = $1 AND id = $2`,
+            [tenantId, ownerId],
+          );
+          ownerEmail = ownerRes.rows[0]?.email ?? null;
+        }
+        const allDeals = await listEntities(db, tenantId, "deal");
+        const allDealFields = await currentFieldsForType(db, tenantId, "deal");
+        let openDeals = 0;
+        for (const d of allDeals) {
+          const f = allDealFields.get(d.id);
+          if (!f || f.get("accountId") !== account.id) continue;
+          if (f.get("stage") !== "closed") openDeals += 1;
+        }
+        accountInfo = {
+          id: account.id,
+          name: account.name,
+          segment: typeof accField("segment") === "string" ? accField("segment") : null,
+          region: typeof accField("region") === "string" ? accField("region") : null,
+          ownerEmail,
+          health: accountHealth(openDeals, stats?.lastAt ?? null),
+        };
+      }
+      const suggRes = await db.query<{
+        action_type: string;
+        reason: string;
+        score: string;
+      }>(
+        `SELECT action_type, reason, score::text FROM inbox_suggestions
+         WHERE tenant_id = $1 AND deal_id = $2
+         ORDER BY score DESC LIMIT 1`,
+        [tenantId, id],
+      );
+      const suggRow = suggRes.rows[0];
+      const pendingRes = await db.query<{
+        id: string;
+        type: string;
+        payload: unknown;
+        created_at: string;
+      }>(
+        `SELECT id, type, payload, created_at::text FROM actions
+         WHERE tenant_id = $1 AND target_entity_id = $2 AND status = 'proposed'
+         ORDER BY created_at DESC`,
+        [tenantId, id],
+      );
+      const pendingApprovals = pendingRes.rows.map((r) => {
+        const payload = (r.payload ?? {}) as {
+          amountUsd?: unknown;
+          totalUsd?: unknown;
+        };
+        const amount =
+          typeof payload.totalUsd === "number"
+            ? payload.totalUsd
+            : typeof payload.amountUsd === "number"
+              ? payload.amountUsd
+              : null;
+        return {
+          id: r.id,
+          type: r.type,
+          amountUsd: amount,
+          createdAt: r.created_at,
+        };
+      });
+      const people = await listEntities(db, tenantId, "person");
+      const personFields = await currentFieldsForType(db, tenantId, "person");
+      const contacts = [];
+      for (const p of people) {
+        const f = personFields.get(p.id);
+        if (!f || f.get("accountId") !== accountId) continue;
+        const email = f.get("email");
+        contacts.push({
+          id: p.id,
+          name: p.name,
+          email: typeof email === "string" ? email : null,
+        });
+      }
+      const activityEntities = await listEntities(db, tenantId, "activity");
+      const activityFields = await currentFieldsForType(db, tenantId, "activity");
+      const activities = [];
+      for (const a of activityEntities) {
+        const f = activityFields.get(a.id);
+        if (!f || f.get("accountId") !== accountId) continue;
+        const subj = f.get("subject") ?? f.get("summary");
+        const when = f.get("receivedAt") ?? f.get("startAt");
+        activities.push({
+          id: a.id,
+          title: typeof subj === "string" ? subj : (a.name ?? "Activity"),
+          at: typeof when === "string" ? when : a.createdAt,
+        });
+      }
+      activities.sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""));
+      return {
+        deal: {
+          id: deal.id,
+          name: deal.name,
+          stage,
+          amountUsd,
+          contactEmail:
+            typeof fieldValue("contactEmail") === "string"
+              ? fieldValue("contactEmail")
+              : null,
+          daysSinceReply,
+          hasChampion: fieldValue("hasChampion") === true,
+          competitorMentioned: fieldValue("competitorMentioned") === true,
+          quoteSent: fieldValue("quoteSent") === true,
+        },
+        fields,
+        score,
+        account: accountInfo,
+        suggestion: suggRow
+          ? {
+              actionType: suggRow.action_type,
+              reason: suggRow.reason,
+              score: Number(suggRow.score),
+            }
+          : null,
+        pendingApprovals,
+        contacts,
+        activities: activities.slice(0, 10),
+      };
+    });
+    if (!detail) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: "deal not found" });
+    }
+    return detail;
+  });
+
+  app.patch("/api/v1/deals/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid deal id" });
+    }
+    const body = (req.body ?? {}) as { name?: unknown; fields?: unknown };
+    const name = typeof body.name === "string" ? body.name.trim() : undefined;
+    if (name !== undefined && !name) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "name cannot be empty" });
+    }
+    const rawFields =
+      body.fields && typeof body.fields === "object" && !Array.isArray(body.fields)
+        ? (body.fields as Record<string, unknown>)
+        : {};
+    const updates: [string, string | number][] = [];
+    for (const [key, value] of Object.entries(rawFields)) {
+      if (key !== "amountUsd" && key !== "contactEmail") {
+        return reply.status(400).send({
+          error: "bad_request",
+          message: `field ${key} is not editable`,
+        });
+      }
+      if (key === "amountUsd") {
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+          return reply.status(400).send({
+            error: "bad_request",
+            message: "amountUsd must be a non-negative number",
+          });
+        }
+        updates.push([key, value]);
+      } else {
+        if (typeof value !== "string") {
+          return reply.status(400).send({
+            error: "bad_request",
+            message: "contactEmail must be a string",
+          });
+        }
+        if (!value.trim()) continue;
+        updates.push([key, value.trim()]);
+      }
+    }
+    if (name === undefined && updates.length === 0) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "nothing to update" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const deal = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, id);
+      if (!entity || entity.entityType !== "deal") return null;
+      if (name) {
+        await db.query(
+          `UPDATE entities SET name = $1, updated_at = now() WHERE tenant_id = $2 AND id = $3`,
+          [name, tenantId, id],
+        );
+        await setField(db, {
+          ...uiField(tenantId, id, "name", name),
+          model: "ui/update",
+        });
+      }
+      for (const [field, value] of updates) {
+        await setField(db, {
+          ...uiField(tenantId, id, field, value),
+          model: "ui/update",
+        });
+      }
+      return getEntity(db, tenantId, id);
+    });
+    if (!deal) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: "deal not found" });
+    }
+    return { deal };
+  });
+
+  app.post("/api/v1/deal-desk/simulate", async (req) => {
+    const body = (req.body ?? {}) as {
+      listUsd?: unknown;
+      discountPct?: unknown;
+      termMonths?: unknown;
+    };
+    const listUsd =
+      typeof body.listUsd === "number" &&
+      Number.isFinite(body.listUsd) &&
+      body.listUsd >= 0
+        ? body.listUsd
+        : 0;
+    const discountPct =
+      typeof body.discountPct === "number" && Number.isFinite(body.discountPct)
+        ? Math.min(100, Math.max(0, body.discountPct))
+        : 0;
+    const termMonths =
+      typeof body.termMonths === "number" && body.termMonths >= 1
+        ? Math.min(120, Math.round(body.termMonths))
+        : 12;
+    const tenantId = req.ctx.tenantId;
+    const netArrUsd = Math.round(listUsd * (1 - discountPct / 100));
+    const tcvUsd = Math.round(netArrUsd * (termMonths / 12));
+    const actor: Actor = { userId: req.ctx.userId, roles: req.ctx.roles };
+    const quoteDecision = authorize(actor, {
+      type: "generate_quote",
+      tenantId,
+      amountUsd: netArrUsd,
+    });
+    const discountDecision = authorize(actor, {
+      type: "apply_discount",
+      tenantId,
+      discountPct,
+    });
+    return {
+      netArrUsd,
+      tcvUsd,
+      quoteDecision,
+      discountDecision,
+      thresholds: {
+        quoteUsd: QUOTE_APPROVAL_THRESHOLD_USD,
+        discountPct: DISCOUNT_APPROVAL_THRESHOLD_PCT,
+      },
+    };
+  });
+
+  app.get("/api/v1/applets", async (req) => {
+    const roles = req.ctx.roles;
+    return {
+      applets: APPLET_CATALOG.filter((a) =>
+        a.roles.some((r) => roles.includes(r)),
+      ),
+    };
+  });
+
+  app.get("/api/v1/me/dashboard", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const userId = req.ctx.userId;
+    if (!userId) return { layout: defaultLayout(req.ctx.roles) };
+    const saved = await withTenant(pool, tenantId, (db) =>
+      getDashboard(db, tenantId, userId),
+    );
+    return { layout: saved?.layout ?? defaultLayout(req.ctx.roles) };
+  });
+
+  app.put("/api/v1/me/dashboard", async (req, reply) => {
+    const body = (req.body ?? {}) as { layout?: { applets?: unknown } };
+    const raw = body.layout?.applets;
+    if (!Array.isArray(raw) || raw.length > 12) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "layout.applets must be an array of at most 12 entries",
+      });
+    }
+    const applets: { id: string; span: number }[] = [];
+    for (const entry of raw) {
+      const e = entry as { id?: unknown; span?: unknown };
+      const def = APPLET_CATALOG.find((a) => a.id === e.id);
+      if (!def) {
+        return reply.status(400).send({
+          error: "bad_request",
+          message: `unknown applet: ${String(e.id)}`,
+        });
+      }
+      if (!def.roles.some((r) => req.ctx.roles.includes(r))) {
+        return reply.status(400).send({
+          error: "bad_request",
+          message: `applet not available for your role: ${def.id}`,
+        });
+      }
+      applets.push({ id: def.id, span: e.span === 2 ? 2 : 1 });
+    }
+    const userId = req.ctx.userId;
+    if (!userId) {
+      return reply
+        .status(401)
+        .send({ error: "unauthorized", message: "sign in to save a dashboard" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const saved = await withTenant(pool, tenantId, (db) =>
+      saveDashboard(db, tenantId, userId, { applets }),
+    );
+    return { layout: saved.layout };
+  });
+
+  app.get("/api/v1/me/model-usage", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    return withTenant(pool, tenantId, async (db) => {
+      const res = await db.query<{ calls: string; cost: string }>(
+        `SELECT count(*)::text AS calls,
+                COALESCE(sum(cost_usd), 0)::text AS cost
+         FROM model_calls
+         WHERE tenant_id = $1 AND created_at > now() - interval '7 days'`,
+        [tenantId],
+      );
+      const row = res.rows[0];
+      return {
+        calls: Number(row?.calls ?? 0),
+        costUsd: Number(row?.cost ?? 0),
+      };
+    });
+  });
+
+  // Idempotent send: one clientRequestId -> at most one action + one execution.
+  app.post("/api/v1/actions/send", async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      clientRequestId?: unknown;
+      to?: unknown;
+      subject?: unknown;
+      bodyText?: unknown;
+      targetEntityId?: unknown;
+    };
+    const clientRequestId =
+      typeof body.clientRequestId === "string" ? body.clientRequestId : "";
+    const to = typeof body.to === "string" ? body.to : "";
+    const subject = typeof body.subject === "string" ? body.subject : "";
+    const bodyText = typeof body.bodyText === "string" ? body.bodyText : "";
+    if (!clientRequestId || !to || !subject || !bodyText) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "clientRequestId, to, subject, and bodyText are required",
+      });
+    }
+    const tenantId = req.ctx.tenantId;
+    const targetEntityId =
+      typeof body.targetEntityId === "string" ? body.targetEntityId : null;
+    const result = await withTenant(pool, tenantId, async (db) => {
+      let action = await getActionByIdempotencyKey(
+        db,
+        tenantId,
+        `send:${clientRequestId}`,
+      );
+      if (!action) {
+        action = await createAction(db, {
+          tenantId,
+          type: "send_email",
+          targetEntityId,
+          payload: { to, subject, bodyText },
+          idempotencyKey: `send:${clientRequestId}`,
+        });
+      }
+      const executed = await executeAction(
+        db,
+        actorOf(req),
+        tenantId,
+        action.id,
+        executorDeps,
+      );
+      return executed;
+    });
+    return result;
+  });
+
+  app.get("/api/v1/people", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const q = req.query as {
+      limit?: string;
+      offset?: string;
+      q?: string;
+      role?: string;
+    };
+    const limit = Math.min(200, Math.max(1, Number(q.limit ?? 50) || 50));
+    const offset = Math.max(0, Number(q.offset ?? 0) || 0);
+    const search =
+      typeof q.q === "string" && q.q.trim()
+        ? q.q.trim().toLowerCase()
+        : undefined;
+    const roleFilter =
+      q.role === "buyer" || q.role === "champion" || q.role === "legal" || q.role === "other"
+        ? q.role
+        : undefined;
+    return withTenant(pool, tenantId, async (db) => {
+      const [allPeople, personFields, accounts, activityStats, deals, dealFields] =
+        await Promise.all([
+          listEntities(db, tenantId, "person"),
+          currentFieldsForType(db, tenantId, "person", ["email", "title", "accountId", "name"]),
+          listEntities(db, tenantId, "account"),
+          activityStatsByAccount(db, tenantId),
+          listEntities(db, tenantId, "deal"),
+          currentFieldsForType(db, tenantId, "deal", ["accountId", "stage", "amountUsd"]),
+        ]);
+      const accountNames = new Map(accounts.map((a) => [a.id, a.name]));
+      const topDeal = new Map<
+        string,
+        { id: string; name: string | null; amountUsd: number | null; stage: string }
+      >();
+      for (const deal of deals) {
+        const f = dealFields.get(deal.id);
+        if (!f) continue;
+        const accountId = f.get("accountId");
+        if (typeof accountId !== "string") continue;
+        const stage =
+          typeof f.get("stage") === "string"
+            ? (f.get("stage") as string)
+            : "discovery";
+        if (stage === "closed") continue;
+        const amount =
+          typeof f.get("amountUsd") === "number"
+            ? (f.get("amountUsd") as number)
+            : null;
+        const cur = topDeal.get(accountId);
+        if (!cur || (amount ?? 0) > (cur.amountUsd ?? 0)) {
+          topDeal.set(accountId, {
+            id: deal.id,
+            name: deal.name,
+            amountUsd: amount,
+            stage,
+          });
+        }
+      }
+      const pendingRes = await db.query<{ target_entity_id: string }>(
+        `SELECT DISTINCT target_entity_id FROM actions
+         WHERE tenant_id = $1 AND status = 'proposed'
+           AND target_entity_id IS NOT NULL`,
+        [tenantId],
+      );
+      const pendingTargets = new Set(
+        pendingRes.rows.map((r) => r.target_entity_id),
+      );
+      const now = Date.now();
+      const DAY = 86_400_000;
+      const personInfo = (personId: string, name: string | null) => {
+        const f = personFields.get(personId);
+        const str = (k: string) =>
+          typeof f?.get(k) === "string" ? (f.get(k) as string) : null;
+        const title = str("title");
+        const email = str("email");
+        const accountId = str("accountId");
+        const stats = accountId ? activityStats.get(accountId) : undefined;
+        const lastTouch = stats ? stats.lastAt : null;
+        const daysSince =
+          lastTouch === null ? null : Math.floor((now - lastTouch) / DAY);
+        const role = buyingGroup(title);
+        const deal = accountId ? topDeal.get(accountId) : undefined;
+        let status: string;
+        if (
+          accountId &&
+          (pendingTargets.has(accountId) || (deal && pendingTargets.has(deal.id)))
+        ) {
+          status = "Action due";
+        } else if (daysSince === null) {
+          status = "No touch yet";
+        } else if (daysSince > 14) {
+          status = "Stalled " + daysSince + "d";
+        } else {
+          status = "Engaged";
+        }
+        return {
+          id: personId,
+          name: name ?? str("name"),
+          email,
+          title,
+          role,
+          accountId,
+          accountName: accountId ? (accountNames.get(accountId) ?? null) : null,
+          activeDeal: deal
+            ? {
+                id: deal.id,
+                name: deal.name,
+                amountUsd: deal.amountUsd,
+                stage: deal.stage,
+              }
+            : null,
+          lastTouchAt: lastTouch === null ? null : new Date(lastTouch).toISOString(),
+          status,
+        };
+      };
+      const all = allPeople.map((p) => personInfo(p.id, p.name));
+      const roles = { buyer: 0, champion: 0, legal: 0, other: 0 };
+      const accountSet = new Set<string>();
+      let engagedThisWeek = 0;
+      let staleThreads = 0;
+      for (const p of all) {
+        roles[p.role] += 1;
+        if (p.accountId) accountSet.add(p.accountId);
+        var touch = p.lastTouchAt ? new Date(p.lastTouchAt).getTime() : null;
+        if (touch !== null && now - touch < 7 * DAY) engagedThisWeek += 1;
+        if (touch === null || now - touch > 14 * DAY) staleThreads += 1;
+      }
+      const filtered = all.filter((p) => {
+        if (roleFilter && p.role !== roleFilter) return false;
+        if (!search) return true;
+        return [p.name, p.email, p.title, p.accountName]
+          .join(" ")
+          .toLowerCase()
+          .includes(search);
+      });
+      return {
+        people: filtered.slice(offset, offset + limit),
+        total: filtered.length,
+        limit,
+        offset,
+        summary: {
+          total: all.length,
+          accounts: accountSet.size,
+          decisionMakers: roles.buyer,
+          engagedThisWeek,
+          staleThreads,
+          roles,
+        },
+      };
+    });
+  });
+
+  app.get("/api/v1/activities", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const q = req.query as { limit?: string; offset?: string };
+    const limit = Math.min(200, Math.max(1, Number(q.limit ?? 50) || 50));
+    const offset = Math.max(0, Number(q.offset ?? 0) || 0);
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const items = await listEntities(db, tenantId, "activity", {
+        limit,
+        offset,
+        order: "desc",
+      });
+      const total = await countEntities(db, tenantId, "activity");
+      const out = [];
+      for (const item of items) {
+        const current = await listCurrentFields(db, tenantId, item.id);
+        const fields: Record<string, unknown> = {};
+        for (const f of current) fields[f.field] = f.value;
+        out.push({
+          id: item.id,
+          title:
+            (typeof fields.subject === "string" && fields.subject) ||
+            (typeof fields.summary === "string" && fields.summary) ||
+            item.name ||
+            "Activity",
+          at:
+            (typeof fields.receivedAt === "string" && fields.receivedAt) ||
+            (typeof fields.startAt === "string" && fields.startAt) ||
+            item.createdAt,
+          createdAt: item.createdAt,
+        });
+      }
+      return { activities: out, total, limit, offset };
+    });
+    return result;
+  });
+
+  app.post("/api/v1/activities", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { note?: unknown; accountId?: unknown };
+    const note = typeof body.note === "string" ? body.note.trim() : "";
+    if (!note) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "note is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const accountId =
+      typeof body.accountId === "string" && body.accountId
+        ? body.accountId
+        : null;
+    const activity = await withTenant(pool, tenantId, async (db) => {
+      if (accountId) {
+        const account = await getEntity(db, tenantId, accountId);
+        if (!account || account.entityType !== "account") {
+          throw Object.assign(new Error("linked account not found"), {
+            statusCode: 400,
+          });
+        }
+      }
+      const entity = await createEntity(db, {
+        tenantId,
+        entityType: "activity",
+        name: note.slice(0, 80),
+      });
+      await setField(db, uiField(tenantId, entity.id, "subject", note));
+      await setField(
+        db,
+        uiField(tenantId, entity.id, "receivedAt", new Date().toISOString()),
+      );
+      if (accountId) {
+        await setField(db, uiField(tenantId, entity.id, "accountId", accountId));
+      }
+      return entity;
+    });
+    return reply.status(201).send({ activity });
+  });
+
+  app.post("/api/v1/accounts", async (req, reply) => {
+    const body = (req.body ?? {}) as { name?: unknown };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "name is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const account = await withTenant(pool, tenantId, async (db) => {
+      const entity = await createEntity(db, {
+        tenantId,
+        entityType: "account",
+        name,
+      });
+      await setField(db, uiField(tenantId, entity.id, "name", name));
+      return entity;
+    });
+    return reply.status(201).send({ account });
+  });
+
+  app.post("/api/v1/onboarding/sample-data", async (req) => {
+    requireAdmin(req.ctx);
+    const tenantId = req.ctx.tenantId;
+    return withTenant(pool, tenantId, async (db) => {
+      const existing = await listEntities(db, tenantId, "account");
+      const byName = new Map(
+        existing.map((a) => [(a.name ?? "").trim().toLowerCase(), a.id]),
+      );
+      const usersRes = await db.query<{ id: string }>(
+        `SELECT id FROM users WHERE tenant_id = $1 ORDER BY email LIMIT 1`,
+        [tenantId],
+      );
+      const ownerId = usersRes.rows[0]?.id ?? null;
+      const field = (entityId: string, name: string, value: unknown) => ({
+        tenantId,
+        entityId,
+        field: name,
+        value,
+        sourceId: "sample:onboarding",
+        confidence: 1,
+        model: "sample/seed",
+        promptVersion: "v1",
+      });
+      const accountSpecs = [
+        { name: "Meridian Freight Sdn Bhd", segment: "mid_market", region: "Central" },
+        { name: "Kluang Precision Manufacturing", segment: "enterprise", region: "South" },
+        { name: "Penang Cloud Labs", segment: "smb", region: "North" },
+      ];
+      const contactSpecs = [
+        { account: "Meridian Freight Sdn Bhd", name: "Aisyah Rahman", email: "aisyah@meridianfreight.example", title: "Procurement" },
+        { account: "Kluang Precision Manufacturing", name: "Tan Wei Ming", email: "weiming@kluangprecision.example", title: "CTO" },
+        { account: "Penang Cloud Labs", name: "Priya Nair", email: "priya@penangcloud.example", title: "Owner" },
+      ];
+      const dealSpecs = [
+        { account: "Meridian Freight Sdn Bhd", name: "Meridian Freight - Fleet Telemetry", stage: "discovery", amount: 48000, daysSinceReply: 2, renewalDays: 12, churnRisk: "high", mrr: 1500, planTier: "growth" },
+        { account: "Meridian Freight Sdn Bhd", name: "Meridian Freight - Warehouse Sensors", stage: "proposal", amount: 96000, daysSinceReply: 12, renewalDays: 34, churnRisk: "medium", mrr: 3200, planTier: "growth" },
+        { account: "Kluang Precision Manufacturing", name: "Kluang Precision - Line Automation", stage: "negotiation", amount: 145000, daysSinceReply: 1, renewalDays: 21, churnRisk: "low", mrr: 4800, planTier: "scale" },
+        { account: "Kluang Precision Manufacturing", name: "Kluang Precision - Spare Parts Portal", stage: "evaluation", amount: 32000, daysSinceReply: 35, renewalDays: 58, churnRisk: "high", mrr: 900, planTier: "starter" },
+        { account: "Penang Cloud Labs", name: "Penang Cloud - Team Plan Upgrade", stage: "proposal", amount: 18000, daysSinceReply: 9, renewalDays: 45, churnRisk: "low", mrr: 650, planTier: "starter" },
+      ];
+      let accountsCreated = 0;
+      let peopleCreated = 0;
+      let dealsCreated = 0;
+      let skipped = 0;
+      for (const spec of accountSpecs) {
+        const existingId = byName.get(spec.name.toLowerCase());
+        if (existingId) {
+          skipped += 1;
+          continue;
+        }
+        const entity = await createEntity(db, { tenantId, entityType: "account", name: spec.name });
+        await setField(db, field(entity.id, "name", spec.name));
+        await setField(db, field(entity.id, "segment", spec.segment));
+        await setField(db, field(entity.id, "region", spec.region));
+        if (ownerId) await setField(db, field(entity.id, "ownerId", ownerId));
+        byName.set(spec.name.toLowerCase(), entity.id);
+        accountsCreated += 1;
+      }
+      for (const spec of contactSpecs) {
+        const accountId = byName.get(spec.account.toLowerCase());
+        if (!accountId) continue;
+        const existingEmail = await findEntityIdByFieldValue(
+          db,
+          tenantId,
+          "person",
+          "email",
+          spec.email,
+        );
+        if (existingEmail) {
+          skipped += 1;
+          continue;
+        }
+        const entity = await createEntity(db, { tenantId, entityType: "person", name: spec.name });
+        await setField(db, field(entity.id, "name", spec.name));
+        await setField(db, field(entity.id, "email", spec.email));
+        await setField(db, field(entity.id, "title", spec.title));
+        await setField(db, field(entity.id, "accountId", accountId));
+        peopleCreated += 1;
+      }
+      const existingDeals = new Set(
+        (await listEntities(db, tenantId, "deal")).map((d) => (d.name ?? "").toLowerCase()),
+      );
+      for (const spec of dealSpecs) {
+        if (existingDeals.has(spec.name.toLowerCase())) {
+          skipped += 1;
+          continue;
+        }
+        const accountId = byName.get(spec.account.toLowerCase());
+        if (!accountId) continue;
+        const entity = await createEntity(db, { tenantId, entityType: "deal", name: spec.name });
+        await setField(db, field(entity.id, "name", spec.name));
+        await setField(db, field(entity.id, "stage", spec.stage));
+        await setField(db, field(entity.id, "amountUsd", spec.amount));
+        await setField(db, field(entity.id, "accountId", accountId));
+        await setField(db, field(entity.id, "daysSinceReply", spec.daysSinceReply));
+        await setField(db, field(entity.id, "renewalDate", new Date(Date.now() + spec.renewalDays * 86_400_000).toISOString().slice(0, 10)));
+        await setField(db, field(entity.id, "churnRisk", spec.churnRisk));
+        await setField(db, field(entity.id, "mrrUsd", spec.mrr));
+        await setField(db, field(entity.id, "planTier", spec.planTier));
+        dealsCreated += 1;
+      }
+      return { accountsCreated, peopleCreated, dealsCreated, skipped };
+    });
+  });
+
+  const MIGRATION_SPEC: Record<
+    string,
+    { required: string[]; optional: string[]; aliases: Record<string, string[]> }
+  > = {
+    account: {
+      required: ["name"],
+      optional: ["segment", "region", "owner", "domain", "industry", "revenue"],
+      aliases: {
+        name: ["name", "account name", "company", "account", "company name", "organization", "organization name"],
+        segment: ["segment", "tier", "account type", "customer segment"],
+        region: ["region", "territory", "state", "billing state/province", "billing state"],
+        owner: ["owner", "owner email", "account owner", "account owner email", "owner name", "account owner name"],
+        domain: ["domain", "website", "company domain name", "account site", "web site"],
+        industry: ["industry"],
+        revenue: ["annual revenue", "revenue", "arr"],
+      },
+    },
+    person: {
+      required: ["name"],
+      optional: ["firstName", "lastName", "email", "title", "account"],
+      aliases: {
+        name: ["name", "full name", "contact", "contact name", "person - name"],
+        firstName: ["first name", "given name"],
+        lastName: ["last name", "surname", "family name"],
+        email: ["email", "email address", "work email", "person - email"],
+        title: ["title", "role", "job title", "job title "],
+        account: ["account", "company", "account name", "company name", "organization - name", "parent customer"],
+      },
+    },
+    deal: {
+      required: ["name"],
+      optional: ["amount", "stage", "account", "closeDate"],
+      aliases: {
+        name: ["name", "deal name", "opportunity", "opportunity name", "deal - title", "topic", "deal title"],
+        amount: ["amount", "amount usd", "value", "deal value", "arr", "deal - value", "estimated revenue", "expected revenue", "opportunity amount"],
+        stage: ["stage", "deal stage", "status", "deal - stage", "sales stage", "opportunity stage", "pipeline stage"],
+        account: ["account", "company", "account name", "organization", "organization - name", "associated company", "customer"],
+        closeDate: ["close date", "closing date", "expected close date", "deal - expected close date", "estimated close date"],
+      },
+    },
+  };
+
+  const normalizeMigratedStage = (raw: string): string => {
+    const s = raw.toLowerCase().trim();
+    if (!s) return "discovery";
+    if (/closed|won|lost|signed|churn/.test(s)) return "closed";
+    if (/negotiat|contract|legal review/.test(s)) return "negotiation";
+    if (/propos|quote|price|pricing|presentation|demo|decision maker|value/.test(s)) return "proposal";
+    if (/qualif|needs analysis|evaluation|develop|appointment|schedul|lead in|analysis/.test(s)) return "evaluation";
+    return "discovery";
+  };
+
+  app.post("/api/v1/migration/csv", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as {
+      entityType?: unknown;
+      csv?: unknown;
+      mapping?: unknown;
+      dryRun?: unknown;
+    };
+    const entityType =
+      body.entityType === "account" ||
+      body.entityType === "person" ||
+      body.entityType === "deal"
+        ? body.entityType
+        : null;
+    if (!entityType) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "entityType must be account, person, or deal",
+      });
+    }
+    const csv = typeof body.csv === "string" ? body.csv : "";
+    if (!csv.trim()) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "csv is required" });
+    }
+    const dryRun = body.dryRun === true;
+    const mappingOverride =
+      body.mapping && typeof body.mapping === "object"
+        ? (body.mapping as Record<string, string>)
+        : {};
+    const rows = parseCsv(csv);
+    if (rows.length < 2) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "csv needs a header row and at least one data row",
+      });
+    }
+    if (rows.length > 5001) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "csv is limited to 5000 data rows",
+      });
+    }
+    const header = (rows[0] ?? []).map((c) => c.trim().toLowerCase());
+    const spec = MIGRATION_SPEC[entityType];
+    if (!spec) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "unsupported entity type" });
+    }
+    const mapping: Record<string, number> = {};
+    for (const field of [...spec.required, ...spec.optional]) {
+      const override = mappingOverride[field];
+      if (override !== undefined) {
+        const idx = header.indexOf(String(override).toLowerCase());
+        if (idx !== -1) mapping[field] = idx;
+        continue;
+      }
+      for (const alias of spec.aliases[field] ?? [field]) {
+        const idx = header.indexOf(alias);
+        if (idx !== -1) {
+          mapping[field] = idx;
+          break;
+        }
+      }
+    }
+    const composedName =
+      entityType === "person" &&
+      mapping.name === undefined &&
+      (mapping.firstName !== undefined || mapping.lastName !== undefined);
+    if (mapping.name === undefined && !composedName) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "could not find a name column; pass mapping.name",
+      });
+    }
+    const dataRows = rows.slice(1);
+    const tenantId = req.ctx.tenantId;
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const [accounts, accountFields, people, personFields, deals, dealFields, usersRes] =
+        await Promise.all([
+          listEntities(db, tenantId, "account"),
+          currentFieldsForType(db, tenantId, "account", ["ownerId"]),
+          listEntities(db, tenantId, "person"),
+          currentFieldsForType(db, tenantId, "person", ["email", "accountId"]),
+          listEntities(db, tenantId, "deal"),
+          currentFieldsForType(db, tenantId, "deal", ["accountId"]),
+          db.query<{ id: string; email: string }>(
+            `SELECT id, email FROM users WHERE tenant_id = $1 ORDER BY email`,
+            [tenantId],
+          ),
+        ]);
+      void people;
+      void accountFields;
+      const accountByName = new Map(
+        accounts.map((a) => [(a.name ?? "").trim().toLowerCase(), a.id]),
+      );
+      const personByEmail = new Map<string, string>();
+      for (const [personId, f] of personFields) {
+        const email = f.get("email");
+        if (typeof email === "string") personByEmail.set(email.toLowerCase(), personId);
+      }
+      const dealByKey = new Map<string, string>();
+      for (const d of deals) {
+        const accountId = dealFields.get(d.id)?.get("accountId");
+        dealByKey.set(
+          (d.name ?? "").trim().toLowerCase() + "|" + String(accountId ?? ""),
+          d.id,
+        );
+      }
+      const userByEmail = new Map(
+        usersRes.rows.map((u) => [u.email.toLowerCase(), u.id]),
+      );
+      const defaultOwner = usersRes.rows[0]?.id ?? null;
+      const batchId = randomBytes(8).toString("hex");
+      const field = (entityId: string, name: string, value: unknown) => ({
+        tenantId,
+        entityId,
+        field: name,
+        value,
+        sourceId: `import:${batchId}`,
+        confidence: 1,
+        model: "import/csv",
+        promptVersion: "v1",
+      });
+      const created: string[] = [];
+      const skipped: { line: number; reason: string }[] = [];
+      const failed: { line: number; error: string }[] = [];
+      const warnings: { line: number; warning: string }[] = [];
+      const sample: Record<string, unknown>[] = [];
+      for (let r = 0; r < dataRows.length; r++) {
+        const row = dataRows[r] ?? [];
+        const line = r + 2;
+        const get = (name: string) =>
+          mapping[name] === undefined
+            ? ""
+            : (row[mapping[name] as number] ?? "").trim();
+        const name = composedName
+          ? [get("firstName"), get("lastName")].filter(Boolean).join(" ")
+          : get("name");
+        if (!name) {
+          failed.push({ line, error: "name is required" });
+          continue;
+        }
+        if (entityType === "account") {
+          const key = name.toLowerCase();
+          if (accountByName.has(key)) {
+            skipped.push({ line, reason: "account already exists" });
+            continue;
+          }
+          if (!dryRun) {
+            const entity = await createEntity(db, {
+              tenantId,
+              entityType: "account",
+              name,
+            });
+            await setField(db, field(entity.id, "name", name));
+            const segment = get("segment");
+            if (segment) {
+              await setField(
+                db,
+                field(entity.id, "segment", segment.toLowerCase().replace(/\s+/g, "_")),
+              );
+            }
+            const region = get("region");
+            if (region) await setField(db, field(entity.id, "region", region));
+            const domain = get("domain");
+            if (domain) await setField(db, field(entity.id, "domain", domain));
+            const industry = get("industry");
+            if (industry) await setField(db, field(entity.id, "industry", industry));
+            const revenueRaw = get("revenue").replace(/[$,]/g, "");
+            if (revenueRaw) {
+              const revenue = Number(revenueRaw);
+              if (Number.isFinite(revenue)) {
+                await setField(db, field(entity.id, "annualRevenueUsd", revenue));
+              }
+            }
+            const ownerText = get("owner");
+            if (ownerText) {
+              const ownerId =
+                userByEmail.get(ownerText.toLowerCase()) ?? defaultOwner;
+              if (ownerId) await setField(db, field(entity.id, "ownerId", ownerId));
+              else warnings.push({ line, warning: `owner not found: ${ownerText}` });
+            }
+            accountByName.set(key, entity.id);
+          }
+          created.push(name);
+        } else if (entityType === "person") {
+          const email = get("email").toLowerCase();
+          if (email && personByEmail.has(email)) {
+            skipped.push({ line, reason: "contact already exists (email)" });
+            continue;
+          }
+          if (!dryRun) {
+            const entity = await createEntity(db, {
+              tenantId,
+              entityType: "person",
+              name,
+            });
+            await setField(db, field(entity.id, "name", name));
+            if (email) await setField(db, field(entity.id, "email", email));
+            const title = get("title");
+            if (title) await setField(db, field(entity.id, "title", title));
+            const accountText = get("account");
+            if (accountText) {
+              const accountId = accountByName.get(accountText.toLowerCase());
+              if (accountId) await setField(db, field(entity.id, "accountId", accountId));
+              else warnings.push({ line, warning: `account not found: ${accountText}` });
+            }
+            if (email) personByEmail.set(email, entity.id);
+          }
+          created.push(name);
+        } else {
+          const accountText = get("account");
+          const accountId = accountText
+            ? (accountByName.get(accountText.toLowerCase()) ?? null)
+            : null;
+          const key = name.toLowerCase() + "|" + String(accountId ?? "");
+          if (dealByKey.has(key)) {
+            skipped.push({ line, reason: "deal already exists" });
+            continue;
+          }
+          const amountRaw = get("amount").replace(/[$,]/g, "");
+          const amount = amountRaw ? Number(amountRaw) : null;
+          if (amount !== null && (!Number.isFinite(amount) || amount < 0)) {
+            failed.push({ line, error: "amount must be a non-negative number" });
+            continue;
+          }
+          const stage = normalizeMigratedStage(get("stage"));
+          if (!dryRun) {
+            const entity = await createEntity(db, {
+              tenantId,
+              entityType: "deal",
+              name,
+            });
+            await setField(db, field(entity.id, "name", name));
+            await setField(db, field(entity.id, "stage", stage));
+            if (amount !== null) await setField(db, field(entity.id, "amountUsd", amount));
+            const closeRaw = get("closeDate");
+            if (closeRaw) {
+              const parsedClose = new Date(closeRaw);
+              if (Number.isNaN(parsedClose.getTime())) {
+                warnings.push({ line, warning: `could not parse close date: ${closeRaw}` });
+              } else {
+                await setField(db, field(entity.id, "expectedCloseDate", parsedClose.toISOString()));
+              }
+            }
+            if (accountId) await setField(db, field(entity.id, "accountId", accountId));
+            else if (accountText) warnings.push({ line, warning: `account not found: ${accountText}` });
+            dealByKey.set(key, entity.id);
+          }
+          created.push(name);
+        }
+        if (sample.length < 5) sample.push({ line, name });
+      }
+      return {
+        batchId,
+        entityType,
+        dryRun,
+        mapping: Object.fromEntries(
+          Object.entries(mapping).map(([k, v]) => [k, header[v] ?? ""]),
+        ),
+        created: created.length,
+        skipped,
+        failed,
+        warnings,
+        sample,
+        provenanceSource: `import:${batchId}`,
+      };
+    });
+    return result;
+  });
+
+  const ACCOUNT_EDITABLE_FIELDS = [
+    "domain",
+    "segment",
+    "region",
+    "ownerId",
+    "annualRevenueUsd",
+    "headcount",
+    "billingTier",
+  ];
+
+  app.patch("/api/v1/accounts/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid account id" });
+    }
+    const body = (req.body ?? {}) as { name?: unknown; fields?: unknown };
+    const name = typeof body.name === "string" ? body.name.trim() : undefined;
+    if (name !== undefined && !name) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "name cannot be empty" });
+    }
+    const rawFields =
+      body.fields && typeof body.fields === "object" && !Array.isArray(body.fields)
+        ? (body.fields as Record<string, unknown>)
+        : {};
+    const updates: [string, string | number][] = [];
+    for (const [key, value] of Object.entries(rawFields)) {
+      if (!ACCOUNT_EDITABLE_FIELDS.includes(key)) {
+        return reply.status(400).send({
+          error: "bad_request",
+          message: `field ${key} is not editable`,
+        });
+      }
+      if (typeof value !== "string" && typeof value !== "number") {
+        return reply.status(400).send({
+          error: "bad_request",
+          message: `field ${key} must be a string or number`,
+        });
+      }
+      if (typeof value === "string" && !value.trim()) continue;
+      if (key === "ownerId" && !TenantId.safeParse(value).success) {
+        return reply
+          .status(400)
+          .send({ error: "bad_request", message: "invalid owner id" });
+      }
+      updates.push([key, typeof value === "string" ? value.trim() : value]);
+    }
+    if (name === undefined && updates.length === 0) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "nothing to update" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const account = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, id);
+      if (!entity || entity.entityType !== "account") return null;
+      if (name) {
+        await db.query(
+          `UPDATE entities SET name = $1, updated_at = now() WHERE tenant_id = $2 AND id = $3`,
+          [name, tenantId, id],
+        );
+        await setField(db, {
+          ...uiField(tenantId, id, "name", name),
+          model: "ui/update",
+        });
+      }
+      for (const [field, value] of updates) {
+        await setField(db, {
+          ...uiField(tenantId, id, field, value),
+          model: "ui/update",
+        });
+      }
+      return getEntity(db, tenantId, id);
+    });
+    if (!account) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: "account not found" });
+    }
+    return { account };
+  });
+
+  app.get("/api/v1/users", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const res = await withTenant(pool, tenantId, (db) =>
+      db.query<{ id: string; email: string; roles: string[] }>(
+        `SELECT id, email, roles FROM users WHERE tenant_id = $1 ORDER BY email`,
+        [tenantId],
+      ),
+    );
+    return { users: res.rows };
+  });
+
+  app.post("/api/v1/people", async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      name?: unknown;
+      email?: unknown;
+      accountId?: unknown;
+    };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const email =
+      typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    const accountId =
+      typeof body.accountId === "string" && body.accountId.length > 0
+        ? body.accountId
+        : null;
+    if (!name) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "name is required" });
+    }
+    if (email && !email.includes("@")) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "email must contain @" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const person = await withTenant(pool, tenantId, async (db) => {
+      if (accountId) {
+        const account = await getEntity(db, tenantId, accountId);
+        if (!account || account.entityType !== "account") {
+          throw Object.assign(new Error("linked account not found"), {
+            statusCode: 400,
+          });
+        }
+      }
+      const entity = await createEntity(db, {
+        tenantId,
+        entityType: "person",
+        name,
+      });
+      await setField(db, uiField(tenantId, entity.id, "name", name));
+      if (email) {
+        await setField(db, uiField(tenantId, entity.id, "email", email));
+      }
+      if (accountId) {
+        await setField(db, uiField(tenantId, entity.id, "accountId", accountId));
+      }
+      return entity;
+    });
+    return reply.status(201).send({ person });
+  });
+
+  app.post("/api/v1/people/import", async (req, reply) => {
+    const body = (req.body ?? {}) as { csv?: unknown; dryRun?: unknown };
+    const csv = typeof body.csv === "string" ? body.csv : "";
+    const dryRun = body.dryRun === true;
+    if (!csv.trim()) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "csv is required" });
+    }
+    const rows = parseCsv(csv);
+    const HEADER_KEYS = [
+      "name",
+      "full name",
+      "contact",
+      "email",
+      "email address",
+      "title",
+      "role",
+      "job title",
+      "account",
+      "account name",
+      "company",
+    ];
+    let header: string[] | null = null;
+    const first = (rows[0] ?? []).map((c) => c.trim().toLowerCase());
+    if (first.some((c) => HEADER_KEYS.includes(c))) {
+      header = first;
+      rows.shift();
+    }
+    if (rows.length === 0) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "csv has no data rows" });
+    }
+    if (rows.length > 1000) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "csv is limited to 1000 data rows",
+      });
+    }
+    const colIndex = (keys: string[]) => {
+      if (!header) return -1;
+      for (const k of keys) {
+        const i = header.indexOf(k);
+        if (i !== -1) return i;
+      }
+      return -1;
+    };
+    const nameIdx = header ? colIndex(["name", "full name", "contact"]) : 0;
+    const emailIdx = header ? colIndex(["email", "email address"]) : 1;
+    const titleIdx = header ? colIndex(["title", "role", "job title"]) : 2;
+    const accountIdx = header ? colIndex(["account", "account name", "company"]) : 3;
+    if (nameIdx === -1) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "csv needs a name column" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const accounts = await listEntities(db, tenantId, "account");
+      const accountByName = new Map(
+        accounts.map((a) => [(a.name ?? "").trim().toLowerCase(), a.id]),
+      );
+      const created: string[] = [];
+      let skipped = 0;
+      const failed: { line: number; error: string }[] = [];
+      const warnings: { line: number; warning: string }[] = [];
+      for (let r = 0; r < rows.length; r++) {
+        const row = rows[r] ?? [];
+        const line = r + (header ? 2 : 1);
+        const name = (row[nameIdx] ?? "").trim();
+        const email =
+          emailIdx === -1 ? "" : (row[emailIdx] ?? "").trim().toLowerCase();
+        const title = titleIdx === -1 ? "" : (row[titleIdx] ?? "").trim();
+        const accountText =
+          accountIdx === -1 ? "" : (row[accountIdx] ?? "").trim();
+        if (!name) {
+          failed.push({ line, error: "name is required" });
+          continue;
+        }
+        if (email && !email.includes("@")) {
+          failed.push({ line, error: "email must contain @" });
+          continue;
+        }
+        let accountId: string | null = null;
+        if (accountText) {
+          if (TenantId.safeParse(accountText).success) {
+            accountId = accounts.some((a) => a.id === accountText)
+              ? accountText
+              : null;
+          } else {
+            accountId = accountByName.get(accountText.toLowerCase()) ?? null;
+          }
+          if (!accountId) {
+            warnings.push({ line, warning: `account not found: ${accountText}` });
+          }
+        }
+        if (email) {
+          const existing = await findEntityIdByFieldValue(
+            db,
+            tenantId,
+            "person",
+            "email",
+            email,
+          );
+          if (existing) {
+            skipped += 1;
+            continue;
+          }
+        }
+        if (dryRun) {
+          created.push(name);
+          continue;
+        }
+        const entity = await createEntity(db, {
+          tenantId,
+          entityType: "person",
+          name,
+        });
+        await setField(db, uiField(tenantId, entity.id, "name", name));
+        if (email) {
+          await setField(db, uiField(tenantId, entity.id, "email", email));
+        }
+        if (title) {
+          await setField(db, uiField(tenantId, entity.id, "title", title));
+        }
+        if (accountId) {
+          await setField(
+            db,
+            uiField(tenantId, entity.id, "accountId", accountId),
+          );
+        }
+        created.push(name);
+      }
+      return { created: created.length, skipped, failed, warnings, dryRun };
+    });
+    return result;
+  });
+
+  app.post("/api/v1/deals", async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      name?: unknown;
+      accountId?: unknown;
+      amountUsd?: unknown;
+      stage?: unknown;
+      contactEmail?: unknown;
+    };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const accountId =
+      typeof body.accountId === "string" && body.accountId.length > 0
+        ? body.accountId
+        : null;
+    const amountUsd =
+      typeof body.amountUsd === "number" && body.amountUsd >= 0
+        ? body.amountUsd
+        : null;
+    const stage =
+      typeof body.stage === "string" && PIPELINE_STAGES.includes(body.stage)
+        ? body.stage
+        : "discovery";
+    const contactEmail =
+      typeof body.contactEmail === "string" && body.contactEmail.includes("@")
+        ? body.contactEmail.trim().toLowerCase()
+        : null;
+    if (!name) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "name is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const deal = await withTenant(pool, tenantId, async (db) => {
+      if (accountId) {
+        const account = await getEntity(db, tenantId, accountId);
+        if (!account || account.entityType !== "account") {
+          throw Object.assign(new Error("linked account not found"), {
+            statusCode: 400,
+          });
+        }
+      }
+      const entity = await createEntity(db, {
+        tenantId,
+        entityType: "deal",
+        name,
+      });
+      await setField(db, uiField(tenantId, entity.id, "name", name));
+      await setField(db, uiField(tenantId, entity.id, "stage", stage));
+      if (amountUsd !== null) {
+        await setField(db, uiField(tenantId, entity.id, "amountUsd", amountUsd));
+      }
+      if (accountId) {
+        await setField(db, uiField(tenantId, entity.id, "accountId", accountId));
+      }
+      if (contactEmail) {
+        await setField(db, uiField(tenantId, entity.id, "contactEmail", contactEmail));
+      }
+      return entity;
+    });
+    return reply.status(201).send({ deal });
+  });
+
+  app.get("/api/v1/notifications", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    return withTenant(pool, tenantId, async (db) => {
+      const out: { kind: string; text: string; link: string }[] = [];
+      const proposedActions = await listActions(db, tenantId, {
+        status: "proposed",
+        limit: 8,
+      });
+      const proposedTotal = await countActions(db, tenantId, "proposed");
+      for (const a of proposedActions) {
+        out.push({
+          kind: "approval",
+          text: `${a.type} awaiting approval`,
+          link: "#approvals",
+        });
+      }
+      await ensureInboxFresh(db, tenantId);
+      const deals = await listEntities(db, tenantId, "deal");
+      const names = new Map(deals.map((d) => [d.id, d.name]));
+      const suggestions = await listSuggestions(db, tenantId, {
+        limit: 8,
+        offset: 0,
+      });
+      for (const s of suggestions.items) {
+        out.push({
+          kind: "inbox",
+          text: `${names.get(s.dealId) ?? s.dealId}: ${s.reason}`,
+          link: `#inbox/${s.dealId}`,
+        });
+      }
+      let digestCount = 0;
+      const userId = req.ctx.userId;
+      if (userId) {
+        const dueRes = await db.query<{ id: string; frequency: string }>(
+          `SELECT id, frequency FROM digest_schedules
+           WHERE tenant_id = $1 AND user_id = $2
+             AND (last_sent_at IS NULL OR last_sent_at < now() - CASE frequency
+               WHEN 'daily' THEN interval '1 day' ELSE interval '7 days' END)`,
+          [tenantId, userId],
+        );
+        const due = dueRes.rows[0];
+        if (due) {
+          const ov = await computeReportsOverview(db, tenantId, {
+            period: "quarter",
+          });
+          out.push({
+            kind: "digest",
+            text:
+              (due.frequency === "daily" ? "Daily" : "Weekly") +
+              " digest: $" +
+              Math.round(ov.kpis.wonValueUsd).toLocaleString("en-US") +
+              " won · $" +
+              Math.round(ov.kpis.openValueUsd).toLocaleString("en-US") +
+              " open pipeline · " +
+              ov.exec.awaitingDeals +
+              " awaiting approval",
+            link: "#reports",
+          });
+          digestCount = 1;
+          await db.query(
+            `UPDATE digest_schedules SET last_sent_at = now()
+             WHERE id = $1 AND tenant_id = $2`,
+            [due.id, tenantId],
+          );
+        }
+      }
+      if (!loginLockoutEnabled) {
+        out.push({
+          kind: "system",
+          text: "Brute-force lockout is off — sign-in attempts are unlimited.",
+          link: "#settings",
+        });
+      }
+      return {
+        items: out,
+        count:
+          proposedTotal +
+          suggestions.total +
+          digestCount +
+          (loginLockoutEnabled ? 0 : 1),
+      };
+    });
+  });
+
+  app.get("/api/v1/reports", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    return withTenant(pool, tenantId, async (db) => {
+      const deals = await listEntities(db, tenantId, "deal");
+      const byStage = new Map(
+        PIPELINE_STAGES.map((s) => [s, { stage: s, deals: 0, valueUsd: 0 }]),
+      );
+      let openValue = 0;
+      let wonValue = 0;
+      const fieldsByDeal = await currentFieldsForType(db, tenantId, "deal");
+      for (const deal of deals) {
+        const fields = fieldsByDeal.get(deal.id) ?? new Map<string, unknown>();
+        const stageValue = fields.get("stage");
+        const stage = typeof stageValue === "string" ? stageValue : "discovery";
+        const amtValue = fields.get("amountUsd");
+        const amt = typeof amtValue === "number" ? amtValue : 0;
+        const bucket = byStage.get(stage) ?? { stage, deals: 0, valueUsd: 0 };
+        bucket.deals++;
+        bucket.valueUsd += amt;
+        byStage.set(stage, bucket);
+        if (stage === "closed") wonValue += amt;
+        else openValue += amt;
+      }
+      const statusRes = await db.query<{ status: string; n: string }>(
+        "SELECT status, count(*)::text AS n FROM actions WHERE tenant_id = $1 GROUP BY status",
+        [tenantId],
+      );
+      const byStatus: Record<string, number> = {};
+      for (const r of statusRes.rows) byStatus[r.status] = Number(r.n);
+      const usageRes = await db.query<{ calls: string; cost: string }>(
+        `SELECT count(*)::text AS calls, COALESCE(sum(cost_usd), 0)::text AS cost
+         FROM model_calls
+         WHERE tenant_id = $1 AND created_at > now() - interval '7 days'`,
+        [tenantId],
+      );
+      const row = usageRes.rows[0];
+      const dailyRes = await db.query<{
+        day: string;
+        calls: number;
+        cost: string;
+      }>(
+        `SELECT to_char(day, 'YYYY-MM-DD') AS day,
+                count(mc.id)::int AS calls,
+                COALESCE(sum(mc.cost_usd), 0)::text AS cost
+         FROM generate_series(
+                date_trunc('day', now()) - interval '6 days',
+                date_trunc('day', now()),
+                interval '1 day'
+              ) AS day
+         LEFT JOIN model_calls mc
+           ON mc.tenant_id = $1
+          AND mc.created_at >= day
+          AND mc.created_at < day + interval '1 day'
+         GROUP BY day
+         ORDER BY day`,
+        [tenantId],
+      );
+      const modelUsageDaily = dailyRes.rows.map((r) => ({
+        day: r.day,
+        calls: Number(r.calls),
+        costUsd: Number(r.cost),
+      }));
+      return {
+        pipelineByStage: [...byStage.values()],
+        totals: {
+          dealCount: deals.length,
+          openValueUsd: openValue,
+          wonValueUsd: wonValue,
+        },
+        actionsByStatus: byStatus,
+        modelUsage7d: {
+          calls: Number(row?.calls ?? 0),
+          costUsd: Number(row?.cost ?? 0),
+        },
+        modelUsageDaily,
+      };
+    });
+  });
+
+  // ---- Reports overview (shared by the Reports page and digest delivery) ----
+  async function computeReportsOverview(
+    db: Queryable,
+    tenantId: string,
+    opts: { period: string; owner?: string },
+  ) {
+    const period = opts.period;
+    const ownerFilter = opts.owner;
+    const now = new Date();
+    const quarterStartMonth = Math.floor(now.getUTCMonth() / 3) * 3;
+    const quarterStart = new Date(
+      Date.UTC(now.getUTCFullYear(), quarterStartMonth, 1),
+    );
+    const quarterEnd = new Date(
+      Date.UTC(now.getUTCFullYear(), quarterStartMonth + 3, 1),
+    );
+    const periodStart =
+      period === "ytd"
+        ? new Date(Date.UTC(now.getUTCFullYear(), 0, 1))
+        : period === "last_quarter"
+          ? new Date(Date.UTC(now.getUTCFullYear(), quarterStartMonth - 3, 1))
+          : quarterStart;
+    const periodEnd = period === "last_quarter" ? quarterStart : null;
+    const inPeriod = (iso: string) => {
+      const t = new Date(iso).getTime();
+      return (
+        t >= periodStart.getTime() &&
+        (periodEnd === null || t < periodEnd.getTime())
+      );
+    };
+    const [deals, dealFields, accounts, accountFields, usersRes, actionRes] =
+      await Promise.all([
+        listEntities(db, tenantId, "deal"),
+        currentFieldsForType(db, tenantId, "deal", ["stage", "amountUsd", "accountId", "daysSinceReply", "hasChampion", "competitorMentioned"]),
+        listEntities(db, tenantId, "account"),
+        currentFieldsForType(db, tenantId, "account", ["ownerId", "segment"]),
+        db.query<{ id: string; email: string; quota_usd: string | null }>(
+          `SELECT id, email, quota_usd FROM users WHERE tenant_id = $1`,
+          [tenantId],
+        ),
+        db.query<{ target_entity_id: string }>(
+          `SELECT DISTINCT target_entity_id FROM actions
+           WHERE tenant_id = $1 AND status = 'proposed'
+             AND target_entity_id IS NOT NULL`,
+          [tenantId],
+        ),
+      ]);
+    const userEmail = new Map(usersRes.rows.map((r) => [r.id, r.email]));
+    const userQuota = new Map(
+      usersRes.rows.map((r) => [
+        r.id,
+        r.quota_usd === null ? null : Number(r.quota_usd),
+      ]),
+    );
+    const accountNames = new Map(accounts.map((a) => [a.id, a.name]));
+    const awaitingIds = new Set(actionRes.rows.map((r) => r.target_entity_id));
+    const stageRank: Record<string, number> = {
+      discovery: 0,
+      evaluation: 1,
+      proposal: 2,
+      negotiation: 3,
+      closed: 4,
+    };
+    interface DealInfo {
+      id: string;
+      name: string | null;
+      stage: string;
+      amount: number;
+      accountId: string | null;
+      ownerKey: string;
+      segment: string | null;
+      daysSinceReply: number | null;
+      updatedAt: string;
+      createdAt: string;
+      pendingApproval: boolean;
+      monthKey: string;
+      expectedValue: number;
+      winProbability: number;
+    }
+    const dealInfos: DealInfo[] = [];
+    const ownersFacet = new Map<string, number>();
+    for (const deal of deals) {
+      const f = dealFields.get(deal.id);
+      if (!f) continue;
+      const stage =
+        typeof f.get("stage") === "string"
+          ? (f.get("stage") as string)
+          : "discovery";
+      const amount = Number(f.get("amountUsd") ?? 0) || 0;
+      const accountId =
+        typeof f.get("accountId") === "string"
+          ? (f.get("accountId") as string)
+          : null;
+      const ownerId = accountId
+        ? accountFields.get(accountId)?.get("ownerId")
+        : undefined;
+      const ownerKey = typeof ownerId === "string" ? ownerId : "unassigned";
+      ownersFacet.set(ownerKey, (ownersFacet.get(ownerKey) ?? 0) + 1);
+      const segmentValue = accountId
+        ? accountFields.get(accountId)?.get("segment")
+        : undefined;
+      const replyValue = f.get("daysSinceReply");
+      const daysSinceReply =
+        typeof replyValue === "number" ? replyValue : null;
+      const winProbability = scoreDeal({
+        stage,
+        amountUsd: amount,
+        daysSinceActivity: daysSinceReply ?? 0,
+        activitiesLast14d: 2,
+        hasChampion: f.get("hasChampion") === true,
+        competitorMentioned: f.get("competitorMentioned") === true,
+      }).winProbability;
+      const closeDate = expectedCloseDate(deal, f, now);
+      dealInfos.push({
+        id: deal.id,
+        name: deal.name,
+        stage,
+        amount,
+        accountId,
+        ownerKey,
+        segment: typeof segmentValue === "string" ? segmentValue : null,
+        daysSinceReply,
+        updatedAt: deal.updatedAt,
+        createdAt: deal.createdAt,
+        pendingApproval:
+          awaitingIds.has(deal.id) ||
+          (accountId !== null && awaitingIds.has(accountId)),
+        monthKey:
+          stage === "closed"
+            ? deal.updatedAt.slice(0, 7)
+            : closeDate.toISOString().slice(0, 7),
+        expectedValue: amount * winProbability,
+        winProbability,
+      });
+    }
+    const active = ownerFilter
+      ? dealInfos.filter((d) => d.ownerKey === ownerFilter)
+      : dealInfos;
+    const stageTotals = new Map<string, { deals: number; valueUsd: number }>();
+    for (const stage of PIPELINE_STAGES) {
+      stageTotals.set(stage, { deals: 0, valueUsd: 0 });
+    }
+    let wonValueUsd = 0;
+    let openValueUsd = 0;
+    let openDeals = 0;
+    let closedDeals = 0;
+    let awaitingDeals = 0;
+    let awaitingValueUsd = 0;
+    let weightedValueUsd = 0;
+    let stalled30Deals = 0;
+    let stalled30ValueUsd = 0;
+    const monthWon = new Map<string, number>();
+    const monthExpected = new Map<string, number>();
+    const segmentAgg = new Map<
+      string,
+      { wonUsd: number; openUsd: number; deals: number }
+    >();
+    const repAgg = new Map<
+      string,
+      {
+        closedWonUsd: number;
+        pipelineUsd: number;
+        closed: number;
+        total: number;
+        cycleSum: number;
+        cycleN: number;
+        stalled: number;
+        awaiting: number;
+      }
+    >();
+    for (const d of active) {
+      const rep = repAgg.get(d.ownerKey) ?? {
+        closedWonUsd: 0,
+        pipelineUsd: 0,
+        closed: 0,
+        total: 0,
+        cycleSum: 0,
+        cycleN: 0,
+        stalled: 0,
+        awaiting: 0,
+      };
+      rep.total += 1;
+      const bucket = stageTotals.get(d.stage) ?? { deals: 0, valueUsd: 0 };
+      bucket.deals += 1;
+      bucket.valueUsd += d.amount;
+      stageTotals.set(d.stage, bucket);
+      const segKey = d.segment ?? "unassigned";
+      const seg = segmentAgg.get(segKey) ?? { wonUsd: 0, openUsd: 0, deals: 0 };
+      seg.deals += 1;
+      if (d.stage === "closed") {
+        rep.closed += 1;
+        closedDeals += 1;
+        const cycleDays = Math.max(
+          0,
+          Math.round(
+            (new Date(d.updatedAt).getTime() -
+              new Date(d.createdAt).getTime()) /
+              86_400_000,
+          ),
+        );
+        rep.cycleSum += cycleDays;
+        rep.cycleN += 1;
+        if (inPeriod(d.updatedAt)) {
+          rep.closedWonUsd += d.amount;
+          wonValueUsd += d.amount;
+          seg.wonUsd += d.amount;
+          monthWon.set(d.monthKey, (monthWon.get(d.monthKey) ?? 0) + d.amount);
+        }
+      } else {
+        openDeals += 1;
+        openValueUsd += d.amount;
+        weightedValueUsd += d.amount * (STAGE_WEIGHTS[d.stage] ?? 0);
+        rep.pipelineUsd += d.amount;
+        seg.openUsd += d.amount;
+        monthExpected.set(
+          d.monthKey,
+          (monthExpected.get(d.monthKey) ?? 0) + d.expectedValue,
+        );
+        if (d.pendingApproval) {
+          rep.awaiting += 1;
+          awaitingDeals += 1;
+          awaitingValueUsd += d.amount;
+        }
+        if (d.daysSinceReply !== null && d.daysSinceReply >= 30) {
+          rep.stalled += 1;
+          stalled30Deals += 1;
+          stalled30ValueUsd += d.amount;
+        }
+      }
+      segmentAgg.set(segKey, seg);
+      repAgg.set(d.ownerKey, rep);
+    }
+    const bookings = [];
+    for (let i = 2; i >= 0; i--) {
+      const d = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1),
+      );
+      const key = d.toISOString().slice(0, 7);
+      bookings.push({
+        month: key,
+        wonValueUsd: monthWon.get(key) ?? 0,
+        forecastValueUsd: Math.round(monthExpected.get(key) ?? 0),
+      });
+    }
+    const funnel = PIPELINE_STAGES.map((stage) => {
+      const rank = stageRank[stage] ?? 0;
+      let reachedDeals = 0;
+      let reachedValue = 0;
+      for (const [s, bucket] of stageTotals) {
+        if ((stageRank[s] ?? 0) >= rank) {
+          reachedDeals += bucket.deals;
+          reachedValue += bucket.valueUsd;
+        }
+      }
+      return { stage, deals: reachedDeals, valueUsd: reachedValue };
+    });
+    const outcomeRes = await db.query<{ result: string; n: string }>(
+      `SELECT result, count(*)::text AS n FROM outcomes
+       WHERE tenant_id = $1 GROUP BY result`,
+      [tenantId],
+    );
+    let wonOutcomes = 0;
+    let lostOutcomes = 0;
+    for (const r of outcomeRes.rows) {
+      if (r.result === "won") wonOutcomes += Number(r.n);
+      if (r.result === "no_reply") lostOutcomes += Number(r.n);
+    }
+    const winRate =
+      wonOutcomes + lostOutcomes > 0
+        ? wonOutcomes / (wonOutcomes + lostOutcomes)
+        : null;
+    const approvalRes = await db.query<{ avg_hours: string | null }>(
+      `SELECT avg(extract(epoch FROM (executed_at - created_at)) / 3600)::text AS avg_hours
+       FROM actions
+       WHERE tenant_id = $1 AND executed_at IS NOT NULL
+         AND executed_at >= created_at`,
+      [tenantId],
+    );
+    const reps = [...repAgg.entries()]
+      .map(([id, r]) => {
+        const quotaUsd = id === "unassigned" ? null : (userQuota.get(id) ?? null);
+        return {
+          id: id === "unassigned" ? null : id,
+          email: id === "unassigned" ? null : (userEmail.get(id) ?? null),
+          closedWonUsd: r.closedWonUsd,
+          pipelineUsd: r.pipelineUsd,
+          deals: r.total,
+          closeRate: r.total ? r.closed / r.total : null,
+          avgCycleDays: r.cycleN ? Math.round(r.cycleSum / r.cycleN) : null,
+          quotaUsd,
+          attainment:
+            quotaUsd && quotaUsd > 0 ? r.closedWonUsd / quotaUsd : null,
+          stalled: r.stalled,
+          awaiting: r.awaiting,
+        };
+      })
+      .sort((a, b) => b.closedWonUsd - a.closedWonUsd)
+      .slice(0, 12);
+    const owners = [...ownersFacet.entries()]
+      .map(([id, count]) => ({
+        id,
+        email: id === "unassigned" ? null : (userEmail.get(id) ?? null),
+        count,
+      }))
+      .sort((a, b) => b.count - a.count);
+    const watchlist = active
+      .filter((d) => d.stage !== "closed")
+      .sort((a, b) => b.expectedValue - a.expectedValue)
+      .slice(0, 5)
+      .map((d) => ({
+        id: d.id,
+        name: d.name,
+        accountName: d.accountId
+          ? (accountNames.get(d.accountId) ?? null)
+          : null,
+        ownerEmail:
+          d.ownerKey === "unassigned"
+            ? null
+            : (userEmail.get(d.ownerKey) ?? null),
+        amountUsd: d.amount,
+        stage: d.stage,
+        winProbability: d.winProbability,
+        pendingApproval: d.pendingApproval,
+      }));
+    const bySegment = [...segmentAgg.entries()]
+      .map(([segment, s]) => ({ segment, ...s }))
+      .sort((a, b) => b.wonUsd + b.openUsd - (a.wonUsd + a.openUsd));
+    const avgApprovalHours = approvalRes.rows[0]?.avg_hours;
+    const daysLeftInQuarter = Math.max(
+      0,
+      Math.ceil((quarterEnd.getTime() - now.getTime()) / 86_400_000),
+    );
+    return {
+      period,
+      owner: ownerFilter ?? null,
+      kpis: {
+        wonValueUsd,
+        winRate,
+        avgApprovalHours:
+          avgApprovalHours === null || avgApprovalHours === undefined
+            ? null
+            : Number(avgApprovalHours),
+        openValueUsd,
+        openDeals,
+        closedDeals,
+        weightedValueUsd: Math.round(weightedValueUsd),
+      },
+      funnel,
+      bookings,
+      reps,
+      owners,
+      exec: {
+        daysLeftInQuarter,
+        awaitingDeals,
+        awaitingValueUsd,
+        stalled30Deals,
+        stalled30ValueUsd,
+        bySegment,
+        watchlist,
+        watchlistTotalUsd: watchlist.reduce((s, d) => s + d.amountUsd, 0),
+      },
+    };
+  }
+
+  app.get("/api/v1/reports/deal-desk", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    return withTenant(pool, tenantId, async (db) => {
+      const [deals, dealFields, actionsRes] = await Promise.all([
+        listEntities(db, tenantId, "deal"),
+        currentFieldsForType(db, tenantId, "deal", ["stage", "amountUsd", "accountId", "daysSinceReply"]),
+        db.query<{
+          status: string;
+          payload: unknown;
+          created_at: string;
+          executed_at: string | null;
+          target_entity_id: string | null;
+        }>(
+          `SELECT status, payload, created_at, executed_at, target_entity_id
+           FROM actions WHERE tenant_id = $1`,
+          [tenantId],
+        ),
+      ]);
+      const dealById = new Map(deals.map((d) => [d.id, d]));
+      const now = Date.now();
+      const stageAgg = new Map<
+        string,
+        { deals: number; valueUsd: number; ageSum: number; exceptionN: number }
+      >();
+      let stalledDeals = 0;
+      let stalledValueUsd = 0;
+      for (const deal of deals) {
+        const f = dealFields.get(deal.id);
+        if (!f) continue;
+        const stage =
+          typeof f.get("stage") === "string"
+            ? (f.get("stage") as string)
+            : "discovery";
+        if (stage === "closed") continue;
+        const amount = Number(f.get("amountUsd") ?? 0) || 0;
+        const ageDays = Math.max(
+          0,
+          Math.round((now - new Date(deal.createdAt).getTime()) / 86_400_000),
+        );
+        const reply =
+          typeof f.get("daysSinceReply") === "number"
+            ? (f.get("daysSinceReply") as number)
+            : null;
+        const agg = stageAgg.get(stage) ?? {
+          deals: 0,
+          valueUsd: 0,
+          ageSum: 0,
+          exceptionN: 0,
+        };
+        agg.deals += 1;
+        agg.valueUsd += amount;
+        agg.ageSum += ageDays;
+        if (reply !== null && reply >= 14) agg.exceptionN += 1;
+        stageAgg.set(stage, agg);
+        if (reply !== null && reply >= 30) {
+          stalledDeals += 1;
+          stalledValueUsd += amount;
+        }
+      }
+      const stages = [...stageAgg.entries()]
+        .map(([stage, a]) => ({
+          stage,
+          deals: a.deals,
+          valueUsd: a.valueUsd,
+          avgAgeDays: a.deals ? Math.round((a.ageSum / a.deals) * 10) / 10 : null,
+          exceptionRate: a.deals ? a.exceptionN / a.deals : null,
+        }))
+        .sort((a, b) => (b.avgAgeDays ?? 0) - (a.avgAgeDays ?? 0));
+      const discounts = [];
+      for (const action of actionsRes.rows) {
+        const p = (action.payload ?? {}) as { discountPct?: unknown };
+        if (typeof p.discountPct === "number") discounts.push(p.discountPct);
+      }
+      const avgDiscount = discounts.length
+        ? discounts.reduce((a, b) => a + b, 0) / discounts.length
+        : null;
+      const bandDefs = [
+        { label: "0% – 5%", test: (v: number) => v <= 5 },
+        { label: "6% – 10%", test: (v: number) => v > 5 && v <= 10 },
+        { label: "11% – 15%", test: (v: number) => v > 10 && v <= 15 },
+        { label: "> 15% exception", test: (v: number) => v > 15 },
+      ];
+      const bands = bandDefs.map((band) => {
+        const dealIds = new Set<string>();
+        for (const action of actionsRes.rows) {
+          const p = (action.payload ?? {}) as { discountPct?: unknown };
+          if (typeof p.discountPct === "number" && band.test(p.discountPct) && action.target_entity_id) {
+            dealIds.add(action.target_entity_id);
+          }
+        }
+        let closed = 0;
+        let cycleSum = 0;
+        let cycleN = 0;
+        for (const dealId of dealIds) {
+          const deal = dealById.get(dealId);
+          if (!deal) continue;
+          const f = dealFields.get(deal.id);
+          if (f && f.get("stage") === "closed") {
+            closed += 1;
+            cycleSum += Math.max(
+              0,
+              (new Date(deal.updatedAt).getTime() -
+                new Date(deal.createdAt).getTime()) /
+                86_400_000,
+            );
+            cycleN += 1;
+          }
+        }
+        return {
+          label: band.label,
+          deals: dealIds.size,
+          winRate: dealIds.size ? closed / dealIds.size : null,
+          avgCycleDays: cycleN ? Math.round(cycleSum / cycleN) : null,
+        };
+      });
+      const executed = actionsRes.rows.filter(
+        (a) =>
+          a.executed_at !== null &&
+          new Date(a.executed_at).getTime() >= new Date(a.created_at).getTime(),
+      );
+      const avgApprovalHours = executed.length
+        ? executed.reduce(
+            (s, a) =>
+              s +
+              (new Date(a.executed_at as string).getTime() -
+                new Date(a.created_at).getTime()) /
+                3_600_000,
+            0,
+          ) / executed.length
+        : null;
+      const proposedCount = actionsRes.rows.filter(
+        (a) => a.status === "proposed",
+      ).length;
+      return {
+        avgDiscount,
+        discountCount: discounts.length,
+        approvalAvgHours: avgApprovalHours,
+        proposedCount,
+        stalledDeals,
+        stalledValueUsd,
+        bands,
+        stages,
+      };
+    });
+  });
+
+  app.get("/api/v1/reports/overview", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const q = req.query as { period?: string; owner?: string };
+    const period =
+      q.period === "last_quarter" || q.period === "ytd" ? q.period : "quarter";
+    const owner =
+      typeof q.owner === "string" && q.owner.trim()
+        ? q.owner.trim()
+        : undefined;
+    return withTenant(pool, tenantId, (db) =>
+      computeReportsOverview(db, tenantId, { period, owner }),
+    );
+  });
+
+  // ---- Money: products, orders, invoices, payments -------------------------
+  app.get("/api/v1/products", async (req) => {
+    const products = await withTenant(pool, req.ctx.tenantId, (db) =>
+      listProducts(db, req.ctx.tenantId),
+    );
+    return { products };
+  });
+
+  app.post("/api/v1/products", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as {
+      sku?: unknown;
+      name?: unknown;
+      unitPriceUsd?: unknown;
+    };
+    const sku = typeof body.sku === "string" ? body.sku.trim() : "";
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const unitPriceUsd =
+      typeof body.unitPriceUsd === "number" ? body.unitPriceUsd : NaN;
+    if (!sku || !name || !Number.isFinite(unitPriceUsd) || unitPriceUsd < 0) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "sku, name, and unitPriceUsd (>= 0) are required",
+      });
+    }
+    const tenantId = req.ctx.tenantId;
+    try {
+      const product = await withTenant(pool, tenantId, (db) =>
+        createProduct(db, { tenantId, sku, name, unitPriceUsd }),
+      );
+      return reply.status(201).send({ product });
+    } catch (err) {
+      if ((err as { code?: string }).code === "23505") {
+        return reply
+          .status(409)
+          .send({ error: "conflict", message: `sku already exists: ${sku}` });
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/orders", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as {
+      accountId?: unknown;
+      dealId?: unknown;
+      lines?: unknown;
+    };
+    const accountId =
+      typeof body.accountId === "string" ? body.accountId : "";
+    const dealId =
+      typeof body.dealId === "string" && body.dealId ? body.dealId : null;
+    const rawLines = Array.isArray(body.lines) ? body.lines : [];
+    const lines = rawLines.map((l) => {
+      const e = l as { productId?: unknown; qty?: unknown };
+      return {
+        productId: typeof e.productId === "string" ? e.productId : "",
+        qty: typeof e.qty === "number" ? e.qty : 0,
+      };
+    });
+    if (!accountId || lines.length === 0) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "accountId and at least one line are required",
+      });
+    }
+    if (lines.some((l) => !l.productId || !(l.qty > 0))) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "each line needs a productId and qty > 0",
+      });
+    }
+    const tenantId = req.ctx.tenantId;
+    try {
+      const created = await withTenant(pool, tenantId, async (db) => {
+        const account = await getEntity(db, tenantId, accountId);
+        if (!account || account.entityType !== "account") {
+          throw Object.assign(new Error("account not found"), {
+            statusCode: 404,
+          });
+        }
+        if (dealId) {
+          const deal = await getEntity(db, tenantId, dealId);
+          if (!deal || deal.entityType !== "deal") {
+            throw Object.assign(new Error("deal not found"), {
+              statusCode: 404,
+            });
+          }
+        }
+        return createOrder(db, { tenantId, accountId, dealId, lines });
+      });
+      return reply.status(201).send(created);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.startsWith("product not found")) {
+        return reply.status(400).send({ error: "bad_request", message });
+      }
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/orders", async (req) => {
+    const orders = await withTenant(pool, req.ctx.tenantId, (db) =>
+      listOrders(db, req.ctx.tenantId),
+    );
+    return { orders };
+  });
+
+  app.get("/api/v1/orders/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid order id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const found = await withTenant(pool, tenantId, (db) =>
+      getOrder(db, tenantId, id),
+    );
+    if (!found) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: "order not found" });
+    }
+    return found;
+  });
+
+  app.get("/api/v1/orders/overview", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    return withTenant(pool, tenantId, async (db) => {
+      const [orderRes, invoiceRes, shipmentRes, accounts, accountFields, usersRes, deals] =
+        await Promise.all([
+          db.query<{
+            id: string;
+            seq: string;
+            account_id: string;
+            deal_id: string | null;
+            status: string;
+            total_usd: string;
+            created_at: string;
+            updated_at: string;
+          }>(
+            `SELECT id, seq::text, account_id, deal_id, status, total_usd::text,
+                    created_at, updated_at
+             FROM orders WHERE tenant_id = $1 ORDER BY created_at DESC`,
+            [tenantId],
+          ),
+          db.query<{
+            id: string;
+            order_id: string;
+            number: string;
+            status: string;
+            total_usd: string;
+            due_date: string | null;
+            created_at: string;
+          }>(
+            `SELECT id, order_id, number, status, total_usd::text,
+                    due_date::text, created_at
+             FROM invoices WHERE tenant_id = $1 ORDER BY created_at DESC`,
+            [tenantId],
+          ),
+          db.query<{
+            order_id: string;
+            status: string;
+            carrier: string | null;
+            tracking_ref: string | null;
+            shipped_at: string | null;
+            delivered_at: string | null;
+          }>(
+            `SELECT DISTINCT ON (order_id) order_id, status, carrier, tracking_ref,
+                    shipped_at, delivered_at
+             FROM shipments WHERE tenant_id = $1
+             ORDER BY order_id, created_at DESC`,
+            [tenantId],
+          ),
+          listEntities(db, tenantId, "account"),
+          currentFieldsForType(db, tenantId, "account"),
+          db.query<{ id: string; email: string }>(
+            `SELECT id, email FROM users WHERE tenant_id = $1`,
+            [tenantId],
+          ),
+          listEntities(db, tenantId, "deal"),
+        ]);
+      const accountNames = new Map(accounts.map((a) => [a.id, a.name]));
+      const dealNames = new Map(deals.map((d) => [d.id, d.name]));
+      const userEmail = new Map(usersRes.rows.map((r) => [r.id, r.email]));
+      const ownerOf = (accountId: string) => {
+        const ownerId = accountFields.get(accountId)?.get("ownerId");
+        return typeof ownerId === "string"
+          ? (userEmail.get(ownerId) ?? null)
+          : null;
+      };
+      const shipments = new Map(shipmentRes.rows.map((s) => [s.order_id, s]));
+      const invoiceByOrder = new Map<string, (typeof invoiceRes.rows)[number]>();
+      for (const inv of invoiceRes.rows) {
+        if (!invoiceByOrder.has(inv.order_id)) invoiceByOrder.set(inv.order_id, inv);
+      }
+      const today = new Date().toISOString().slice(0, 10);
+      const orders = orderRes.rows.map((o) => {
+        const inv = invoiceByOrder.get(o.id) ?? null;
+        const shipment = shipments.get(o.id) ?? null;
+        const invoicePaid = inv?.status === "paid";
+        const provisioning =
+          o.status === "cancelled"
+            ? "Cancelled"
+            : o.status === "refunded"
+              ? "Refunded"
+              : o.status === "fulfilled"
+                ? "Live"
+                : shipment
+                  ? "Shipping"
+                  : invoicePaid || o.status === "paid"
+                    ? "Provisioning"
+                    : inv
+                      ? "Awaiting payment"
+                      : o.status === "draft"
+                        ? "Draft"
+                        : "Pending sign-off";
+        const steps = [
+          { key: "contract", label: "Contract confirmed", done: o.status !== "draft" && o.status !== "cancelled" },
+          { key: "invoice", label: "Invoice issued", done: inv !== null },
+          { key: "payment", label: "Payment settled", done: invoicePaid || o.status === "paid" || o.status === "fulfilled" },
+          { key: "shipment", label: "Shipment dispatched", done: shipment !== null },
+          { key: "live", label: "Customer live", done: o.status === "fulfilled" },
+        ];
+        return {
+          id: o.id,
+          number: "ORD-" + o.seq.padStart(4, "0"),
+          accountId: o.account_id,
+          accountName: accountNames.get(o.account_id) ?? null,
+          dealId: o.deal_id,
+          dealName: o.deal_id ? (dealNames.get(o.deal_id) ?? null) : null,
+          ownerEmail: ownerOf(o.account_id),
+          status: o.status,
+          totalUsd: Number(o.total_usd),
+          createdAt: o.created_at,
+          updatedAt: o.updated_at,
+          provisioning,
+          billingStatus: inv
+            ? inv.number + " · " + inv.status
+            : "No invoice",
+          invoice: inv
+            ? {
+                id: inv.id,
+                number: inv.number,
+                status: inv.status,
+                totalUsd: Number(inv.total_usd),
+                dueDate: inv.due_date,
+              }
+            : null,
+          shipment: shipment
+            ? {
+                status: shipment.status,
+                carrier: shipment.carrier,
+                trackingRef: shipment.tracking_ref,
+                shippedAt: shipment.shipped_at,
+                deliveredAt: shipment.delivered_at,
+              }
+            : null,
+          steps,
+        };
+      });
+      const orderNumbers = new Map(orders.map((o) => [o.id, o.number]));
+      const accountByOrder = new Map(orders.map((o) => [o.id, o.accountName]));
+      const invoices = invoiceRes.rows.map((inv) => ({
+        id: inv.id,
+        number: inv.number,
+        orderId: inv.order_id,
+        orderNumber: orderNumbers.get(inv.order_id) ?? "–",
+        accountName: accountByOrder.get(inv.order_id) ?? null,
+        status: inv.status,
+        totalUsd: Number(inv.total_usd),
+        dueDate: inv.due_date,
+        createdAt: inv.created_at,
+        overdue:
+          inv.status !== "paid" && inv.status !== "void" &&
+          inv.due_date !== null && inv.due_date < today,
+      }));
+      let activeOrderValueUsd = 0;
+      let pendingProvisioning = 0;
+      let pendingProvisioningValueUsd = 0;
+      let blockedOnCustomer = 0;
+      let liveDaysSum = 0;
+      let liveDaysN = 0;
+      for (const o of orders) {
+        if (o.status === "cancelled" || o.status === "refunded") continue;
+        activeOrderValueUsd += o.totalUsd;
+        if (o.status !== "fulfilled") {
+          pendingProvisioning += 1;
+          pendingProvisioningValueUsd += o.totalUsd;
+          if (!o.invoice || (o.invoice.status !== "paid" && o.status !== "paid")) {
+            blockedOnCustomer += 1;
+          }
+        } else {
+          liveDaysN += 1;
+          liveDaysSum += Math.max(
+            0,
+            (new Date(o.updatedAt).getTime() - new Date(o.createdAt).getTime()) /
+              86_400_000,
+          );
+        }
+      }
+      const monthKey = new Date().toISOString().slice(0, 7);
+      const invoicedThisMonthUsd = invoices
+        .filter((inv) => new Date(inv.createdAt).toISOString().slice(0, 7) === monthKey)
+        .reduce((s, inv) => s + inv.totalUsd, 0);
+      const collectedUsd = invoices
+        .filter((inv) => inv.status === "paid")
+        .reduce((s, inv) => s + inv.totalUsd, 0);
+      const openInvoices = invoices.filter(
+        (inv) => inv.status !== "paid" && inv.status !== "void",
+      );
+      const outstandingUsd = openInvoices.reduce((s, inv) => s + inv.totalUsd, 0);
+      const overdue = openInvoices.filter((inv) => inv.overdue);
+      return {
+        orders,
+        invoices,
+        kpis: {
+          activeOrderValueUsd,
+          pendingProvisioning,
+          pendingProvisioningValueUsd,
+          invoicedThisMonthUsd,
+          avgOrderToLiveDays: liveDaysN
+            ? Math.round((liveDaysSum / liveDaysN) * 10) / 10
+            : null,
+          blockedOnCustomer,
+          collectedUsd,
+          outstandingUsd,
+          outstandingCount: openInvoices.length,
+          overdueUsd: overdue.reduce((s, inv) => s + inv.totalUsd, 0),
+          overdueCount: overdue.length,
+        },
+      };
+    });
+  });
+
+  app.post("/api/v1/orders/:id/invoice", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid order id" });
+    }
+    const body = (req.body ?? {}) as { dueDate?: unknown };
+    const tenantId = req.ctx.tenantId;
+    try {
+      const invoice = await withTenant(pool, tenantId, (db) =>
+        createInvoice(db, {
+          tenantId,
+          orderId: id,
+          dueDate: typeof body.dueDate === "string" ? body.dueDate : null,
+        }),
+      );
+      return reply.status(201).send({ invoice });
+    } catch (err) {
+      if (err instanceof Error && err.message === "order not found") {
+        return reply
+          .status(404)
+          .send({ error: "not_found", message: "order not found" });
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/orders/:id/fulfill", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid order id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const order = await withTenant(pool, tenantId, async (db) => {
+      const found = await getOrder(db, tenantId, id);
+      if (!found) return null;
+      if (found.order.status !== "paid") {
+        throw Object.assign(
+          new Error(`order must be paid before fulfillment (status: ${found.order.status})`),
+          { statusCode: 409 },
+        );
+      }
+      return setOrderStatus(db, tenantId, id, "fulfilled");
+    });
+    if (!order) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: "order not found" });
+    }
+    return { order };
+  });
+
+  app.get("/api/v1/invoices", async (req) => {
+    const invoices = await withTenant(pool, req.ctx.tenantId, (db) =>
+      listInvoices(db, req.ctx.tenantId),
+    );
+    return { invoices };
+  });
+
+  app.post("/api/v1/invoices/:id/payments", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid invoice id" });
+    }
+    const body = (req.body ?? {}) as { gateway?: unknown; method?: unknown };
+    const gatewayName =
+      typeof body.gateway === "string" && body.gateway ? body.gateway : "mock";
+    const gateway = gateways[gatewayName];
+    if (!gateway) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: `unknown gateway: ${gatewayName}`,
+      });
+    }
+    const method = typeof body.method === "string" ? body.method : "card";
+    const tenantId = req.ctx.tenantId;
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const invoice = await getInvoice(db, tenantId, id);
+      if (!invoice) {
+        throw Object.assign(new Error("invoice not found"), {
+          statusCode: 404,
+        });
+      }
+      if (invoice.status === "paid" || invoice.status === "void") {
+        throw Object.assign(
+          new Error(`invoice cannot be paid from status ${invoice.status}`),
+          { statusCode: 409 },
+        );
+      }
+      const intent = await gateway.createCheckoutIntent({
+        amountUsd: invoice.totalUsd,
+        idempotencyKey: `invoice:${invoice.id}`,
+      });
+      const payment = await createPayment(db, {
+        tenantId,
+        invoiceId: invoice.id,
+        orderId: invoice.orderId,
+        gateway: gatewayName,
+        gatewayRef: intent.gatewayRef,
+        amountUsd: invoice.totalUsd,
+        method,
+      });
+      await setInvoiceStatus(db, tenantId, invoice.id, "sent");
+      return { payment, clientSecret: intent.clientSecret };
+    });
+    return reply.status(201).send(result);
+  });
+
+  app.post("/api/v1/payments/:id/complete", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid payment id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const updated = await withTenant(pool, tenantId, async (db) => {
+      const payment = await getPayment(db, tenantId, id);
+      if (!payment) return null;
+      if (payment.gateway !== "mock") {
+        throw Object.assign(new Error("complete real-gateway payments via webhook"), {
+          statusCode: 400,
+        });
+      }
+      return applyPaymentSucceeded(db, tenantId, payment);
+    });
+    if (!updated) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: "payment not found" });
+    }
+    return { payment: updated };
+  });
+
+  app.post("/api/v1/invoices/:id/refund", async (req, reply) => {
+    requireApprover(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid invoice id" });
+    }
+    const body = (req.body ?? {}) as { amountUsd?: unknown; reason?: unknown };
+    const tenantId = req.ctx.tenantId;
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const payment = await latestSucceededPaymentForInvoice(db, tenantId, id);
+      if (!payment) {
+        throw Object.assign(new Error("no succeeded payment for this invoice"), {
+          statusCode: 404,
+        });
+      }
+      const amountUsd =
+        typeof body.amountUsd === "number" ? body.amountUsd : payment.amountUsd;
+      if (!(amountUsd > 0) || amountUsd > payment.amountUsd) {
+        throw Object.assign(
+          new Error(`refund amount must be between 0 and ${payment.amountUsd}`),
+          { statusCode: 400 },
+        );
+      }
+      const gateway = gateways[payment.gateway];
+      if (!gateway) throw new Error(`unknown gateway: ${payment.gateway}`);
+      const refunded = await gateway.refund(payment.gatewayRef, amountUsd);
+      const refund = await createRefund(db, {
+        tenantId,
+        paymentId: payment.id,
+        gatewayRef: refunded.refundRef,
+        amountUsd,
+        reason: typeof body.reason === "string" ? body.reason : null,
+      });
+      const totalRefunded = await sumRefundsForPayment(db, tenantId, payment.id);
+      let updatedPayment = payment;
+      if (totalRefunded >= payment.amountUsd) {
+        updatedPayment =
+          (await setPaymentStatus(db, tenantId, payment.id, "refunded")) ??
+          payment;
+        if (payment.orderId) {
+          await setOrderStatus(db, tenantId, payment.orderId, "refunded");
+        }
+      }
+      return { refund, payment: updatedPayment };
+    });
+    return result;
+  });
+
+  app.post("/api/v1/webhooks/:gateway", async (req, reply) => {
+    const { gateway: gatewayName } = req.params as { gateway: string };
+    const gateway = gateways[gatewayName];
+    if (!gateway) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: `unknown gateway: ${gatewayName}` });
+    }
+    const rawBody =
+      (req as FastifyRequest & { rawBody?: string }).rawBody ??
+      JSON.stringify(req.body ?? {});
+    const signature = req.headers["stripe-signature"];
+    let event;
+    try {
+      event = gateway.parseWebhook(
+        rawBody,
+        typeof signature === "string" ? signature : undefined,
+      );
+    } catch (err) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: err instanceof Error ? err.message : "invalid webhook",
+      });
+    }
+    const payment = await getPaymentByGatewayRef(
+      adminPool,
+      gatewayName,
+      event.gatewayRef,
+    );
+    if (!payment) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: "payment not found" });
+    }
+    const tenantId = payment.tenantId;
+    const updated = await withTenant(pool, tenantId, async (db) => {
+      const current = await getPayment(db, tenantId, payment.id);
+      if (!current) return null;
+      if (event.type === "payment.succeeded") {
+        return applyPaymentSucceeded(db, tenantId, current);
+      }
+      if (event.type === "payment.failed") {
+        return setPaymentStatus(db, tenantId, current.id, "failed");
+      }
+      const refunded = await setPaymentStatus(db, tenantId, current.id, "refunded");
+      if (current.orderId) {
+        await setOrderStatus(db, tenantId, current.orderId, "refunded");
+      }
+      return refunded;
+    });
+    return {
+      ok: true,
+      paymentId: payment.id,
+      status: updated?.status ?? payment.status,
+    };
+  });
+
+  app.post("/api/v1/orders/:id/shipments", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid order id" });
+    }
+    const body = (req.body ?? {}) as {
+      carrier?: unknown;
+      trackingRef?: unknown;
+      note?: unknown;
+    };
+    const strOrNull = (v: unknown): string | null =>
+      typeof v === "string" && v.trim() ? v.trim() : null;
+    const tenantId = req.ctx.tenantId;
+    const shipment = await withTenant(pool, tenantId, async (db) => {
+      const found = await getOrder(db, tenantId, id);
+      if (!found) {
+        throw Object.assign(new Error("order not found"), { statusCode: 404 });
+      }
+      if (found.order.status !== "paid" && found.order.status !== "fulfilled") {
+        throw Object.assign(
+          new Error(
+            `order must be paid before shipment (status: ${found.order.status})`,
+          ),
+          { statusCode: 409 },
+        );
+      }
+      const created = await createShipment(db, {
+        tenantId,
+        orderId: id,
+        carrier: strOrNull(body.carrier),
+        trackingRef: strOrNull(body.trackingRef),
+        note: strOrNull(body.note),
+      });
+      if (found.order.status === "paid") {
+        await setOrderStatus(db, tenantId, id, "fulfilled");
+      }
+      return created;
+    });
+    return reply.status(201).send({ shipment });
+  });
+
+  app.get("/api/v1/orders/:id/shipments", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid order id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const shipments = await withTenant(pool, tenantId, async (db) => {
+      const found = await getOrder(db, tenantId, id);
+      if (!found) return null;
+      return listShipmentsForOrder(db, tenantId, id);
+    });
+    if (!shipments) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: "order not found" });
+    }
+    return { shipments };
+  });
+
+  app.post("/api/v1/shipments/:id/status", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid shipment id" });
+    }
+    const body = (req.body ?? {}) as { status?: unknown };
+    const valid: ShipmentStatus[] = ["packed", "shipped", "delivered", "returned"];
+    if (
+      typeof body.status !== "string" ||
+      !valid.includes(body.status as ShipmentStatus)
+    ) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: `status must be one of: ${valid.join(", ")}`,
+      });
+    }
+    const next = body.status as ShipmentStatus;
+    const tenantId = req.ctx.tenantId;
+    const shipment = await withTenant(pool, tenantId, async (db) => {
+      const current = await getShipment(db, tenantId, id);
+      if (!current) {
+        throw Object.assign(new Error("shipment not found"), {
+          statusCode: 404,
+        });
+      }
+      if (!canTransition(current.status, next)) {
+        throw Object.assign(
+          new Error(`cannot move shipment from ${current.status} to ${next}`),
+          { statusCode: 409 },
+        );
+      }
+      return setShipmentStatus(db, tenantId, id, next);
+    });
+    return { shipment };
+  });
+
+  app.get("/api/v1/audit", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const q = req.query as { limit?: string; offset?: string };
+    const limit = Math.min(200, Math.max(1, Number(q.limit ?? 50) || 50));
+    const offset = Math.max(0, Number(q.offset ?? 0) || 0);
+    return withTenant(pool, tenantId, async (db) => {
+      const { entries, total } = await listAudit(db, tenantId, {
+        limit,
+        offset,
+      });
+      const actorIds = [
+        ...new Set(
+          entries
+            .map((e) => e.actorId)
+            .filter((v): v is string => Boolean(v)),
+        ),
+      ];
+      const emails = new Map<string, string>();
+      if (actorIds.length) {
+        const res = await db.query<{ id: string; email: string }>(
+          "SELECT id, email FROM users WHERE tenant_id = $1 AND id = ANY($2::uuid[])",
+          [tenantId, actorIds],
+        );
+        for (const r of res.rows) emails.set(r.id, r.email);
+      }
+      const actionIds = [
+        ...new Set(
+          entries
+            .filter((e) => e.entityType === "action" && e.entityId)
+            .map((e) => e.entityId as string),
+        ),
+      ];
+      const dealNameByAction = new Map<string, string>();
+      if (actionIds.length) {
+        const acts = await db.query<{
+          id: string;
+          payload: unknown;
+          target_entity_id: string | null;
+        }>(
+          "SELECT id, payload, target_entity_id FROM actions WHERE tenant_id = $1 AND id = ANY($2::uuid[])",
+          [tenantId, actionIds],
+        );
+        const dealIds = new Set<string>();
+        const dealByAction = new Map<string, string>();
+        for (const a of acts.rows) {
+          const p = (a.payload ?? {}) as { dealId?: string };
+          const did = p.dealId ?? a.target_entity_id;
+          if (did) {
+            dealIds.add(did);
+            dealByAction.set(a.id, did);
+          }
+        }
+        if (dealIds.size) {
+          const dealsRes = await db.query<{ id: string; name: string | null }>(
+            "SELECT id, name FROM entities WHERE tenant_id = $1 AND id = ANY($2::uuid[])",
+            [tenantId, [...dealIds]],
+          );
+          const names = new Map(
+            dealsRes.rows.map((d) => [d.id, d.name ?? d.id]),
+          );
+          for (const [actionId, dealId] of dealByAction) {
+            const n = names.get(dealId);
+            if (n) dealNameByAction.set(actionId, n);
+          }
+        }
+      }
+      return {
+        entries: entries.map((e) => ({
+          ...e,
+          category: auditCategory(e.action, e.entityType),
+          severity: auditSeverity(e.action),
+          actorEmail: e.actorId ? (emails.get(e.actorId) ?? null) : null,
+          dealName:
+            e.entityType === "action" && e.entityId
+              ? (dealNameByAction.get(e.entityId) ?? null)
+              : null,
+        })),
+        summary: await db
+          .query<{ last30: string; pricing: string; security: string }>(
+            `SELECT
+               count(*) FILTER (WHERE created_at > now() - interval '30 days')::text AS last30,
+               count(*) FILTER (WHERE action LIKE 'action.%' OR action LIKE 'approval.%')::text AS pricing,
+               count(*) FILTER (WHERE action LIKE 'auth.%' OR action LIKE 'user.%' OR action LIKE 'admin.%')::text AS security
+             FROM audit_log WHERE tenant_id = $1`,
+            [tenantId],
+          )
+          .then((r) => ({
+            last30: Number(r.rows[0]?.last30 ?? 0),
+            pricing: Number(r.rows[0]?.pricing ?? 0),
+            security: Number(r.rows[0]?.security ?? 0),
+          })),
+        total,
+        limit,
+        offset,
+      };
+    });
+  });
+
+  // Optional background worker (ENABLE_WORKER=true): refreshes the inbox for
+  // every tenant off the request path through the pg-boss event bus.
+  if (process.env.ENABLE_WORKER === "true") {
+    const bus = new EventBus({});
+    void bus
+      .start()
+      .then(async () => {
+        await bus.subscribe(async (db, event) => {
+          if (event.type === "inbox.refresh") {
+            await ensureInboxFresh(db, event.tenantId);
+          }
+        });
+        const publishRefresh = async () => {
+          const tenants = await adminPool.query<{ id: string }>(
+            "SELECT id FROM tenants",
+          );
+          for (const tenant of tenants.rows) {
+            await bus.publish({
+              tenantId: tenant.id,
+              type: "inbox.refresh",
+              payload: {},
+              source: "worker",
+            });
+          }
+        };
+        await publishRefresh();
+        const workerTimer = setInterval(() => {
+          void publishRefresh().catch((err) =>
+            console.error("inbox refresh failed:", err),
+          );
+        }, 5 * 60_000);
+        app.addHook("onClose", async () => clearInterval(workerTimer));
+      })
+      .catch((err) => console.error("background worker failed:", err));
+  }
+  app.get("/api/v1/audit/integrity", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    return withTenant(pool, tenantId, async (db) => {
+      const res = await db.query<{
+        n: string;
+        d: string;
+        min: string | null;
+        max: string | null;
+      }>(
+        `SELECT count(*)::text AS n, count(DISTINCT seq)::text AS d,
+                min(seq)::text AS min, max(seq)::text AS max
+         FROM audit_log WHERE tenant_id = $1`,
+        [tenantId],
+      );
+      const row = res.rows[0];
+      const entries = Number(row?.n ?? 0);
+      const distinct = Number(row?.d ?? 0);
+      return {
+        ok: entries === distinct,
+        entries,
+        firstSeq: row?.min ?? null,
+        lastSeq: row?.max ?? null,
+        checkedAt: new Date().toISOString(),
+      };
+    });
+  });
+
+  // ---- Comms: calls + screen-pop -------------------------------------------
+  app.post("/api/v1/calls", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as {
+      entityId?: unknown;
+      direction?: unknown;
+      toNumber?: unknown;
+      fromNumber?: unknown;
+      gateway?: unknown;
+    };
+    const toNumber =
+      typeof body.toNumber === "string" ? body.toNumber.trim() : "";
+    if (!toNumber) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "toNumber is required" });
+    }
+    const providerName =
+      typeof body.gateway === "string" && body.gateway
+        ? body.gateway
+        : "mock";
+    const provider = telephonyProviders[providerName];
+    if (!provider) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: `unknown telephony provider: ${providerName}`,
+      });
+    }
+    const entityId =
+      typeof body.entityId === "string" && body.entityId
+        ? body.entityId
+        : null;
+    const direction = body.direction === "inbound" ? "inbound" : "outbound";
+    const fromNumber =
+      typeof body.fromNumber === "string" && body.fromNumber.trim()
+        ? body.fromNumber.trim()
+        : null;
+    const tenantId = req.ctx.tenantId;
+    const placed = await provider.placeCall({
+      toNumber,
+      fromNumber: fromNumber ?? undefined,
+      entityId: entityId ?? undefined,
+    });
+    const call = await withTenant(pool, tenantId, async (db) => {
+      if (entityId) {
+        const entity = await getEntity(db, tenantId, entityId);
+        if (!entity) {
+          throw Object.assign(new Error("linked entity not found"), {
+            statusCode: 404,
+          });
+        }
+      }
+      return createCall(db, {
+        tenantId,
+        entityId,
+        direction,
+        provider: providerName,
+        providerRef: placed.providerRef,
+        fromNumber,
+        toNumber,
+      });
+    });
+    return reply.status(201).send({ call });
+  });
+
+  app.get("/api/v1/calls", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const q = req.query as {
+      limit?: string;
+      offset?: string;
+      status?: string;
+      entityId?: string;
+    };
+    const limit = Math.min(200, Math.max(1, Number(q.limit ?? 50) || 50));
+    const offset = Math.max(0, Number(q.offset ?? 0) || 0);
+    const validStatuses: CallStatus[] = [
+      "ringing",
+      "ongoing",
+      "completed",
+      "missed",
+      "failed",
+    ];
+    const statuses = (q.status ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s): s is CallStatus =>
+        validStatuses.includes(s as CallStatus),
+      );
+    return withTenant(pool, tenantId, async (db) => {
+      const { calls, total } = await listCalls(db, tenantId, {
+        limit,
+        offset,
+        statuses: statuses.length ? statuses : undefined,
+        entityId: q.entityId || undefined,
+      });
+      const entityIds = [
+        ...new Set(
+          calls
+            .map((c) => c.entityId)
+            .filter((v): v is string => Boolean(v)),
+        ),
+      ];
+      const names = new Map<string, string>();
+      if (entityIds.length) {
+        const res = await db.query<{ id: string; name: string | null }>(
+          "SELECT id, name FROM entities WHERE tenant_id = $1 AND id = ANY($2::uuid[])",
+          [tenantId, entityIds],
+        );
+        for (const r of res.rows) names.set(r.id, r.name ?? r.id);
+      }
+      const ownerEmailOf = new Map<string, string | null>();
+      if (entityIds.length) {
+        const accountFieldMap = await currentFieldsForType(db, tenantId, "account", ["ownerId"]);
+        const usersRes = await db.query<{ id: string; email: string }>(
+          `SELECT id, email FROM users WHERE tenant_id = $1`,
+          [tenantId],
+        );
+        const userEmail = new Map(usersRes.rows.map((r) => [r.id, r.email]));
+        for (const entityId of entityIds) {
+          const ownerId = accountFieldMap.get(entityId)?.get("ownerId");
+          ownerEmailOf.set(
+            entityId,
+            typeof ownerId === "string" ? (userEmail.get(ownerId) ?? null) : null,
+          );
+        }
+      }
+      return {
+        calls: calls.map((c) => ({
+          ...c,
+          entityName: c.entityId ? (names.get(c.entityId) ?? null) : null,
+          ownerEmail: c.entityId ? (ownerEmailOf.get(c.entityId) ?? null) : null,
+        })),
+        total,
+        limit,
+        offset,
+      };
+    });
+  });
+
+  app.get("/api/v1/calls/:id/context", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid call id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const context = await withTenant(pool, tenantId, async (db) => {
+      const call = await getCall(db, tenantId, id);
+      if (!call) return null;
+      let entity: { id: string; type: string; name: string | null } | null =
+        null;
+      let fields: Record<string, unknown> = {};
+      let accountId: string | null = null;
+      if (call.entityId) {
+        const found = await getEntity(db, tenantId, call.entityId);
+        if (found) {
+          entity = {
+            id: found.id,
+            type: found.entityType,
+            name: found.name,
+          };
+          const current = await listCurrentFields(db, tenantId, found.id);
+          for (const f of current) fields[f.field] = f.value;
+          accountId =
+            found.entityType === "account"
+              ? found.id
+              : typeof fields.accountId === "string"
+                ? fields.accountId
+                : null;
+        }
+      }
+      let activities: { id: string; title: string; at: string }[] = [];
+      if (accountId) {
+        const all = await listEntities(db, tenantId, "activity");
+        const byId = await currentFieldsForType(db, tenantId, "activity");
+        const matched: { id: string; title: string; at: string; createdAt: string }[] = [];
+        for (const a of all) {
+          const fmap = byId.get(a.id);
+          if (!fmap || fmap.get("accountId") !== accountId) continue;
+          const subj = fmap.get("subject") ?? fmap.get("summary");
+          const when = fmap.get("receivedAt") ?? fmap.get("startAt");
+          matched.push({
+            id: a.id,
+            title: typeof subj === "string" ? subj : (a.name ?? "Activity"),
+            at: typeof when === "string" ? when : a.createdAt,
+            createdAt: a.createdAt,
+          });
+        }
+        matched.sort((x, y) => y.createdAt.localeCompare(x.createdAt));
+        activities = matched.slice(0, 5);
+      }
+      return { call, entity, fields, activities };
+    });
+    if (!context) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: "call not found" });
+    }
+    return context;
+  });
+
+  app.post("/api/v1/calls/:id/complete", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid call id" });
+    }
+    const body = (req.body ?? {}) as {
+      durationSec?: unknown;
+      recordingUrl?: unknown;
+      transcript?: unknown;
+    };
+    const tenantId = req.ctx.tenantId;
+    const updated = await withTenant(pool, tenantId, async (db) => {
+      const call = await getCall(db, tenantId, id);
+      if (!call) return null;
+      if (
+        call.status === "completed" ||
+        call.status === "missed" ||
+        call.status === "failed"
+      ) {
+        return call;
+      }
+      const durationSec =
+        typeof body.durationSec === "number"
+          ? body.durationSec
+          : Math.max(
+              0,
+              Math.floor(
+                (Date.now() - new Date(call.startedAt).getTime()) / 1000,
+              ),
+            );
+      return updateCallProgress(db, tenantId, id, {
+        status: "completed",
+        durationSec,
+        recordingUrl:
+          typeof body.recordingUrl === "string" ? body.recordingUrl : null,
+        transcript:
+          typeof body.transcript === "string" ? body.transcript : null,
+      });
+    });
+    if (!updated) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: "call not found" });
+    }
+    return { call: updated };
+  });
+
+  app.post("/api/v1/webhooks/telephony/:provider", async (req, reply) => {
+    const { provider: providerName } = req.params as { provider: string };
+    const provider = telephonyProviders[providerName];
+    if (!provider) {
+      return reply.status(404).send({
+        error: "not_found",
+        message: `unknown telephony provider: ${providerName}`,
+      });
+    }
+    const rawBody =
+      (req as FastifyRequest & { rawBody?: string }).rawBody ??
+      JSON.stringify(req.body ?? {});
+    const signature =
+      providerName === "twilio"
+        ? req.headers["x-twilio-signature"]
+        : undefined;
+    let event;
+    try {
+      event = provider.parseWebhook(
+        rawBody,
+        typeof signature === "string" ? signature : undefined,
+      );
+    } catch (err) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: err instanceof Error ? err.message : "invalid webhook",
+      });
+    }
+    const call = await getCallByProviderRef(
+      adminPool,
+      providerName,
+      event.providerRef,
+    );
+    if (!call) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: "call not found" });
+    }
+    const statusMap: Record<string, CallStatus> = {
+      "call.ringing": "ringing",
+      "call.ongoing": "ongoing",
+      "call.completed": "completed",
+      "call.missed": "missed",
+      "call.failed": "failed",
+    };
+    const tenantId = call.tenantId;
+    const updated = await withTenant(pool, tenantId, async (db) => {
+      const current = await getCall(db, tenantId, call.id);
+      if (!current) return null;
+      const terminal = ["completed", "missed", "failed"];
+      if (terminal.includes(current.status)) return current;
+      return updateCallProgress(db, tenantId, current.id, {
+        status: statusMap[event.type] ?? "failed",
+        durationSec: event.durationSec ?? null,
+        recordingUrl: event.recordingUrl ?? null,
+        transcript: event.transcript ?? null,
+      });
+    });
+    return {
+      ok: true,
+      callId: call.id,
+      status: updated?.status ?? call.status,
+    };
+  });
+
+  // ---- Comms: campaigns -------------------------------------------------------
+  app.post("/api/v1/campaigns", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as {
+      name?: unknown;
+      subject?: unknown;
+      bodyText?: unknown;
+      recipientEmails?: unknown;
+      channel?: unknown;
+    };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const subject =
+      typeof body.subject === "string" ? body.subject.trim() : "";
+    const bodyText =
+      typeof body.bodyText === "string" ? body.bodyText : "";
+    const channel =
+      typeof body.channel === "string" && body.channel.trim()
+        ? body.channel.trim()
+        : null;
+    const emails = Array.isArray(body.recipientEmails)
+      ? [
+          ...new Set(
+            body.recipientEmails
+              .filter(
+                (e): e is string =>
+                  typeof e === "string" && e.includes("@"),
+              )
+              .map((e) => e.trim().toLowerCase()),
+          ),
+        ]
+      : [];
+    if (!name || !subject || !bodyText || emails.length === 0) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "name, subject, bodyText, and at least one valid recipient email are required",
+      });
+    }
+    const guarded = guardText(`${subject}\n${bodyText}`);
+    if (!guarded.allowed) {
+      const kinds = [...new Set(guarded.violations.map((v) => v.type))].join(", ");
+      return reply.status(400).send({
+        error: "bad_request",
+        message: `guardrail blocked campaign content: ${kinds}`,
+      });
+    }
+    const tenantId = req.ctx.tenantId;
+    const campaign = await withTenant(pool, tenantId, async (db) => {
+      const created = await createCampaign(db, {
+        tenantId,
+        name,
+        subject,
+        bodyText,
+        channel,
+        createdBy: req.ctx.userId ?? null,
+      });
+      for (const email of emails) {
+        const local = email.split("@")[0] ?? email;
+        const personalized = bodyText
+          .split("{{email}}")
+          .join(email)
+          .split("{{name}}")
+          .join(local);
+        const action = await createAction(db, {
+          tenantId,
+          type: "send_email",
+          payload: { to: email, subject, bodyText: personalized, campaignId: created.id },
+        });
+        await addCampaignRecipient(db, {
+          tenantId,
+          campaignId: created.id,
+          actionId: action.id,
+          contactEmail: email,
+        });
+      }
+      return created;
+    });
+    return reply.status(201).send({ campaign });
+  });
+
+  app.get("/api/v1/campaigns", async (req) => {
+    const campaigns = await withTenant(pool, req.ctx.tenantId, (db) =>
+      listCampaigns(db, req.ctx.tenantId),
+    );
+    return { campaigns };
+  });
+
+  app.get("/api/v1/campaigns/overview", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    return withTenant(pool, tenantId, async (db) => {
+      const [campaigns, usersRes, personFields, deals, dealFields, recipientRes, outcomeRes, suggestionRes] =
+        await Promise.all([
+          listCampaigns(db, tenantId),
+          db.query<{ id: string; email: string }>(
+            `SELECT id, email FROM users WHERE tenant_id = $1`,
+            [tenantId],
+          ),
+          currentFieldsForType(db, tenantId, "person", ["email", "accountId", "name", "title"]),
+          listEntities(db, tenantId, "deal"),
+          currentFieldsForType(db, tenantId, "deal"),
+          db.query<{ campaign_id: string; contact_email: string }>(
+            `SELECT campaign_id, contact_email FROM campaign_recipients WHERE tenant_id = $1`,
+            [tenantId],
+          ),
+          db.query<{ campaign_id: string; replied: string; attributed: string }>(
+            `SELECT cr.campaign_id,
+                    count(*) FILTER (WHERE o.result = 'replied')::text AS replied,
+                    count(*) FILTER (WHERE o.id IS NOT NULL)::text AS attributed
+             FROM campaign_recipients cr
+             LEFT JOIN outcomes o ON o.action_id = cr.action_id
+             WHERE cr.tenant_id = $1
+             GROUP BY 1`,
+            [tenantId],
+          ),
+          db.query<{ deal_id: string; reason: string; action_type: string; computed_at: string }>(
+            `SELECT DISTINCT ON (deal_id) deal_id, reason, action_type, computed_at::text
+             FROM inbox_suggestions
+             WHERE tenant_id = $1
+             ORDER BY deal_id, score DESC`,
+            [tenantId],
+          ),
+        ]);
+      const userEmail = new Map(usersRes.rows.map((r) => [r.id, r.email]));
+      const emailToAccount = new Map<string, string>();
+      for (const [, f] of personFields) {
+        const email = f.get("email");
+        const accountId = f.get("accountId");
+        if (typeof email === "string" && typeof accountId === "string") {
+          emailToAccount.set(email.toLowerCase(), accountId);
+        }
+      }
+      const openByAccount = new Map<string, number>();
+      for (const deal of deals) {
+        const f = dealFields.get(deal.id);
+        if (!f) continue;
+        if (f.get("stage") === "closed") continue;
+        const accountId = f.get("accountId");
+        if (typeof accountId !== "string") continue;
+        openByAccount.set(
+          accountId,
+          (openByAccount.get(accountId) ?? 0) + (Number(f.get("amountUsd") ?? 0) || 0),
+        );
+      }
+      const campaignAccounts = new Map<string, Set<string>>();
+      for (const r of recipientRes.rows) {
+        const accountId = emailToAccount.get(r.contact_email.toLowerCase());
+        if (!accountId) continue;
+        const set = campaignAccounts.get(r.campaign_id) ?? new Set<string>();
+        set.add(accountId);
+        campaignAccounts.set(r.campaign_id, set);
+      }
+      const outcomesByCampaign = new Map(
+        outcomeRes.rows.map((r) => [
+          r.campaign_id,
+          { replied: Number(r.replied), attributed: Number(r.attributed) },
+        ]),
+      );
+      const enriched = campaigns.map((c) => {
+        const accountsTouched = campaignAccounts.get(c.id) ?? new Set<string>();
+        let pipelineUsd = 0;
+        for (const accountId of accountsTouched) {
+          pipelineUsd += openByAccount.get(accountId) ?? 0;
+        }
+        const outcome = outcomesByCampaign.get(c.id) ?? { replied: 0, attributed: 0 };
+        return {
+          id: c.id,
+          name: c.name,
+          subject: c.subject,
+          status: c.status,
+          channel: c.channel,
+          ownerEmail: c.createdBy ? (userEmail.get(c.createdBy) ?? null) : null,
+          recipients: c.recipientCount,
+          executed: c.executedCount,
+          accountsTouched: accountsTouched.size,
+          replyRate: outcome.attributed
+            ? outcome.replied / outcome.attributed
+            : null,
+          pipelineUsd,
+        };
+      });
+      const statusCounts: Record<string, number> = {
+        proposed: 0,
+        executed: 0,
+        cancelled: 0,
+      };
+      for (const c of enriched) statusCounts[c.status] = (statusCounts[c.status] ?? 0) + 1;
+      const attributionMap = new Map<string, { campaigns: number; pipelineUsd: number }>();
+      for (const c of enriched) {
+        const key = c.channel || "No channel";
+        const agg = attributionMap.get(key) ?? { campaigns: 0, pipelineUsd: 0 };
+        agg.campaigns += 1;
+        agg.pipelineUsd += c.pipelineUsd;
+        attributionMap.set(key, agg);
+      }
+      const totalReplied = [...outcomesByCampaign.values()].reduce((s, o) => s + o.replied, 0);
+      const totalAttributed = [...outcomesByCampaign.values()].reduce((s, o) => s + o.attributed, 0);
+      const dealNames = new Map(deals.map((d) => [d.id, d.name]));
+      const signals = suggestionRes.rows
+        .sort((a, b) => b.computed_at.localeCompare(a.computed_at))
+        .slice(0, 3)
+        .map((s) => ({
+          dealId: s.deal_id,
+          dealName: dealNames.get(s.deal_id) ?? s.deal_id,
+          actionType: s.action_type,
+          reason: s.reason,
+          at: s.computed_at,
+        }));
+      return {
+        campaigns: enriched,
+        statusCounts,
+        kpis: {
+          totalCampaigns: enriched.length,
+          pipelineInfluencedUsd: enriched.reduce((s, c) => s + c.pipelineUsd, 0),
+          avgReplyRate: totalAttributed ? totalReplied / totalAttributed : null,
+          recipientsReached: enriched.reduce((s, c) => s + c.recipients, 0),
+        },
+        attribution: [...attributionMap.entries()]
+          .map(([channel, a]) => ({ channel, ...a }))
+          .sort((a, b) => b.pipelineUsd - a.pipelineUsd),
+        signals,
+      };
+    });
+  });
+
+  app.get("/api/v1/campaigns/:id/detail", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid campaign id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const detail = await withTenant(pool, tenantId, async (db) => {
+      const campaign = await getCampaign(db, tenantId, id);
+      if (!campaign) return null;
+      const [recipientRes, personFields, accounts, deals, dealFields, usersRes] =
+        await Promise.all([
+          db.query<{
+            contact_email: string;
+            action_status: string | null;
+            executed_at: string | null;
+            result: string | null;
+          }>(
+            `SELECT cr.contact_email, a.status AS action_status,
+                    a.executed_at::text, o.result
+             FROM campaign_recipients cr
+             LEFT JOIN actions a ON a.id = cr.action_id
+             LEFT JOIN outcomes o ON o.action_id = cr.action_id
+             WHERE cr.tenant_id = $1 AND cr.campaign_id = $2
+             ORDER BY cr.created_at`,
+            [tenantId, id],
+          ),
+          currentFieldsForType(db, tenantId, "person", ["email", "accountId", "name", "title"]),
+          listEntities(db, tenantId, "account"),
+          listEntities(db, tenantId, "deal"),
+          currentFieldsForType(db, tenantId, "deal"),
+          db.query<{ id: string; email: string }>(
+            `SELECT id, email FROM users WHERE tenant_id = $1`,
+            [tenantId],
+          ),
+        ]);
+      const userEmail = new Map(usersRes.rows.map((r) => [r.id, r.email]));
+      const accountNames = new Map(accounts.map((a) => [a.id, a.name]));
+      const personByEmail = new Map<
+        string,
+        {
+          id: string;
+          name: string | null;
+          title: string | null;
+          accountId: string | null;
+        }
+      >();
+      for (const [personId, f] of personFields) {
+        const email = f.get("email");
+        if (typeof email !== "string") continue;
+        personByEmail.set(email.toLowerCase(), {
+          id: personId,
+          name: typeof f.get("name") === "string" ? (f.get("name") as string) : null,
+          title: typeof f.get("title") === "string" ? (f.get("title") as string) : null,
+          accountId:
+            typeof f.get("accountId") === "string"
+              ? (f.get("accountId") as string)
+              : null,
+        });
+      }
+      const touchedAccounts = new Set<string>();
+      const recipients = recipientRes.rows.map((r) => {
+        const person = personByEmail.get(r.contact_email.toLowerCase()) ?? null;
+        if (person?.accountId) touchedAccounts.add(person.accountId);
+        return {
+          email: r.contact_email,
+          person: person
+            ? { id: person.id, name: person.name, title: person.title }
+            : null,
+          accountId: person?.accountId ?? null,
+          accountName: person?.accountId
+            ? (accountNames.get(person.accountId) ?? null)
+            : null,
+          actionStatus: r.action_status,
+          outcome: r.result,
+          executedAt: r.executed_at,
+        };
+      });
+      const opportunities = [];
+      for (const deal of deals) {
+        const f = dealFields.get(deal.id);
+        if (!f) continue;
+        const accountId = f.get("accountId");
+        if (typeof accountId !== "string" || !touchedAccounts.has(accountId)) {
+          continue;
+        }
+        if (f.get("stage") === "closed") continue;
+        opportunities.push({
+          id: deal.id,
+          accountName: accountNames.get(accountId) ?? null,
+          dealName: deal.name,
+          amountUsd:
+            typeof f.get("amountUsd") === "number"
+              ? (f.get("amountUsd") as number)
+              : null,
+          stage:
+            typeof f.get("stage") === "string"
+              ? (f.get("stage") as string)
+              : null,
+        });
+      }
+      opportunities.sort((a, b) => (b.amountUsd ?? 0) - (a.amountUsd ?? 0));
+      const sent = recipients.filter((r) => r.actionStatus === "executed").length;
+      const replied = recipients.filter(
+        (r) => r.outcome === "replied" || r.outcome === "won",
+      ).length;
+      const outcomeCounts: Record<string, number> = {};
+      for (const r of recipients) {
+        if (r.outcome) outcomeCounts[r.outcome] = (outcomeCounts[r.outcome] ?? 0) + 1;
+      }
+      return {
+        campaign: {
+          ...campaign,
+          ownerEmail: campaign.createdBy
+            ? (userEmail.get(campaign.createdBy) ?? null)
+            : null,
+        },
+        recipients,
+        opportunities: opportunities.slice(0, 8),
+        kpis: {
+          enrolled: recipients.length,
+          sent,
+          replied,
+          pipelineUsd: opportunities.reduce((s, o) => s + (o.amountUsd ?? 0), 0),
+          accountsTouched: touchedAccounts.size,
+        },
+        outcomeCounts,
+        guardrails: {
+          pending: recipients.filter((r) => r.actionStatus === "proposed").length,
+          needsApproval: campaign.status === "proposed",
+          attributionModel: "Account touch (email → person → account)",
+        },
+      };
+    });
+    if (!detail) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: "campaign not found" });
+    }
+    return detail;
+  });
+
+  app.post("/api/v1/campaigns/:id/approve", async (req, reply) => {
+    requireApprover(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid campaign id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const campaign = await getCampaign(db, tenantId, id);
+      if (!campaign) {
+        throw Object.assign(new Error("campaign not found"), {
+          statusCode: 404,
+        });
+      }
+      if (campaign.status !== "proposed") {
+        throw Object.assign(
+          new Error(`campaign cannot be approved from status ${campaign.status}`),
+          { statusCode: 409 },
+        );
+      }
+      const recipients = await listCampaignRecipients(db, tenantId, id);
+      let sent = 0;
+      let failed = 0;
+      for (const r of recipients) {
+        if (!r.actionId) continue;
+        try {
+          await executeAction(db, actorOf(req), tenantId, r.actionId, executorDeps);
+          sent++;
+        } catch {
+          failed++;
+        }
+      }
+      const updated = await setCampaignStatus(db, tenantId, id, "executed");
+      return { campaign: updated, sent, failed };
+    });
+    return result;
+  });
+
+  app.post("/api/v1/campaigns/:id/cancel", async (req, reply) => {
+    requireApprover(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply
+        .status(400)
+        .send({ error: "bad_request", message: "invalid campaign id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const campaign = await withTenant(pool, tenantId, async (db) => {
+      const existing = await getCampaign(db, tenantId, id);
+      if (!existing) return null;
+      const recipients = await listCampaignRecipients(db, tenantId, id);
+      for (const r of recipients) {
+        if (r.actionId) {
+          await setActionStatus(db, tenantId, r.actionId, "rejected");
+        }
+      }
+      return setCampaignStatus(db, tenantId, id, "cancelled");
+    });
+    if (!campaign) {
+      return reply
+        .status(404)
+        .send({ error: "not_found", message: "campaign not found" });
+    }
+    return { campaign };
+  });
+
+  // ── Report builder + forecast ──────────────────────────────────────────────
+  const REPORT_ENTITIES = ["deal", "account", "person", "activity"] as const;
+  const REPORT_OPS = ["eq", "gte", "lte", "contains"] as const;
+
+  function parseReportDefinition(raw: unknown): ReportDefinition | null {
+    if (!raw || typeof raw !== "object") return null;
+    const b = raw as Record<string, unknown>;
+    const entity = typeof b.entity === "string" ? b.entity : "";
+    const groupBy = typeof b.groupBy === "string" ? b.groupBy.trim() : "";
+    if (!(REPORT_ENTITIES as readonly string[]).includes(entity) || !groupBy) return null;
+    const def: ReportDefinition = { entity, groupBy };
+    if (typeof b.filterField === "string" && b.filterField.trim()) {
+      def.filterField = b.filterField.trim();
+    }
+    if (
+      typeof b.filterOp === "string" &&
+      (REPORT_OPS as readonly string[]).includes(b.filterOp)
+    ) {
+      def.filterOp = b.filterOp;
+    }
+    if (
+      typeof b.filterValue === "string" ||
+      typeof b.filterValue === "number" ||
+      typeof b.filterValue === "boolean"
+    ) {
+      def.filterValue = b.filterValue;
+    }
+    return def;
+  }
+
+  function matchesReportFilter(
+    value: unknown,
+    op: string,
+    filterValue: string | number | boolean,
+  ): boolean {
+    if (op === "contains") return String(value ?? "").includes(String(filterValue));
+    if (op === "gte" || op === "lte") {
+      const a = typeof value === "number" ? value : Number(value);
+      const b = typeof filterValue === "number" ? filterValue : Number(filterValue);
+      if (Number.isNaN(a) || Number.isNaN(b)) return false;
+      return op === "gte" ? a >= b : a <= b;
+    }
+    return String(value ?? "").toLowerCase() === String(filterValue).toLowerCase();
+  }
+
+  async function loadFieldsByEntity(
+    db: Queryable,
+    tenantId: string,
+    entityIds: string[],
+  ): Promise<Map<string, Map<string, unknown>>> {
+    const out = new Map<string, Map<string, unknown>>();
+    for (const id of entityIds) out.set(id, new Map());
+    if (entityIds.length === 0) return out;
+    const res = await db.query<{ entity_id: string; field: string; value: unknown }>(
+      `SELECT ef.entity_id, ef.field, ef.value
+       FROM entity_fields ef
+       WHERE ef.tenant_id = $1 AND ef.entity_id = ANY($2::uuid[])
+         AND NOT EXISTS (
+           SELECT 1 FROM entity_fields newer
+           WHERE newer.tenant_id = ef.tenant_id
+             AND newer.entity_id = ef.entity_id
+             AND newer.field = ef.field
+             AND newer.supersedes = ef.id
+         )
+       ORDER BY ef.entity_id, ef.field`,
+      [tenantId, entityIds],
+    );
+    for (const row of res.rows) out.get(row.entity_id)?.set(row.field, row.value);
+    return out;
+  }
+
+  app.post<{ Body: unknown }>("/api/v1/reports/build", async (req, reply) => {
+    const def = parseReportDefinition(req.body);
+    if (!def) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message:
+          "entity must be deal|account|person|activity and groupBy is required",
+      });
+    }
+    const tenantId = req.ctx.tenantId;
+    const rows = await withTenant(pool, tenantId, async (db) => {
+      const entities = await listEntities(
+        db,
+        tenantId,
+        def.entity as "deal" | "account" | "person" | "activity",
+      );
+      const fieldsByEntity = await loadFieldsByEntity(
+        db,
+        tenantId,
+        entities.map((e) => e.id),
+      );
+      const groups = new Map<
+        string,
+        { group: string; count: number; sumAmountUsd: number }
+      >();
+      for (const e of entities) {
+        const fields = fieldsByEntity.get(e.id) ?? new Map();
+        if (def.filterField) {
+          const op = def.filterOp ?? "eq";
+          if (!matchesReportFilter(fields.get(def.filterField), op, def.filterValue ?? "")) {
+            continue;
+          }
+        }
+        const key = String(fields.get(def.groupBy) ?? "(none)");
+        const g = groups.get(key) ?? { group: key, count: 0, sumAmountUsd: 0 };
+        g.count += 1;
+        const amt = fields.get("amountUsd");
+        if (typeof amt === "number") g.sumAmountUsd += amt;
+        groups.set(key, g);
+      }
+      return [...groups.values()]
+        .map((g) => ({
+          group: g.group,
+          count: g.count,
+          sumAmountUsd: Math.round(g.sumAmountUsd * 100) / 100,
+        }))
+        .sort((a, b) => b.count - a.count);
+    });
+    return { entity: def.entity, groupBy: def.groupBy, rows };
+  });
+
+  app.get("/api/v1/forecast", async (req) => {
+    const q = req.query as { horizonDays?: string };
+    const horizonDays = Math.min(
+      365,
+      Math.max(30, Number(q.horizonDays ?? 90) || 90),
+    );
+    const tenantId = req.ctx.tenantId;
+    const data = await withTenant(pool, tenantId, async (db) => {
+      const deals = await listEntities(db, tenantId, "deal");
+      const fieldsByEntity = await loadFieldsByEntity(
+        db,
+        tenantId,
+        deals.map((d) => d.id),
+      );
+      const now = new Date();
+      const horizonEnd = new Date(now.getTime() + horizonDays * 86400000);
+      const buckets = new Map<
+        string,
+        {
+          month: string;
+          deals: number;
+          expectedValueUsd: number;
+          pipelineValueUsd: number;
+        }
+      >();
+      let openDeals = 0;
+      let totalExpected = 0;
+      for (const d of deals) {
+        const fields = fieldsByEntity.get(d.id) ?? new Map();
+        const stage = String(fields.get("stage") ?? "");
+        if (stage === "closed" || stage === "lost") continue;
+        openDeals += 1;
+        const amount =
+          typeof fields.get("amountUsd") === "number"
+            ? (fields.get("amountUsd") as number)
+            : 0;
+        const daysSinceReply =
+          typeof fields.get("daysSinceReply") === "number"
+            ? (fields.get("daysSinceReply") as number)
+            : 0;
+        const activitiesLast14d =
+          typeof fields.get("activitiesLast14d") === "number"
+            ? (fields.get("activitiesLast14d") as number)
+            : 2;
+        const ctx: Parameters<typeof scoreDeal>[0] = {
+          stage,
+          amountUsd: amount,
+          daysSinceActivity: daysSinceReply,
+          activitiesLast14d,
+          hasChampion: fields.get("hasChampion") === true || fields.get("hasChampion") === "true",
+          competitorMentioned:
+            fields.get("competitorMentioned") === true ||
+            fields.get("competitorMentioned") === "true",
+          replies:
+            typeof fields.get("replies") === "number"
+              ? (fields.get("replies") as number)
+              : 0,
+        };
+        const closeDate = expectedCloseDate(d, fields, now);
+        if (closeDate > horizonEnd) continue;
+        const month = `${closeDate.getFullYear()}-${String(closeDate.getMonth() + 1).padStart(2, "0")}`;
+        const b = buckets.get(month) ?? {
+          month,
+          deals: 0,
+          expectedValueUsd: 0,
+          pipelineValueUsd: 0,
+        };
+        const expected = amount * scoreDeal(ctx).winProbability;
+        b.deals += 1;
+        b.expectedValueUsd += expected;
+        b.pipelineValueUsd += amount;
+        totalExpected += expected;
+        buckets.set(month, b);
+      }
+      const sorted = [...buckets.values()]
+        .sort((a, b) => a.month.localeCompare(b.month))
+        .map((b) => ({
+          ...b,
+          expectedValueUsd: Math.round(b.expectedValueUsd),
+          pipelineValueUsd: Math.round(b.pipelineValueUsd),
+        }));
+      return {
+        buckets: sorted,
+        totalExpectedUsd: Math.round(totalExpected),
+        openDeals,
+        horizonDays,
+      };
+    });
+    return data;
+  });
+
+  app.post<{ Body: { name?: unknown; definition?: unknown } }>(
+    "/api/v1/reports/saved",
+    async (req, reply) => {
+      const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+      const def = parseReportDefinition(req.body?.definition);
+      if (!name || !def) {
+        return reply.status(400).send({
+          error: "bad_request",
+          message:
+            "name and a valid definition {entity, groupBy, filterField?, filterOp?, filterValue?} are required",
+        });
+      }
+      const tenantId = req.ctx.tenantId;
+      const userId = req.ctx.userId;
+      if (!userId) {
+        return reply
+          .status(400)
+          .send({ error: "bad_request", message: "user context required" });
+      }
+      const report = await withTenant(pool, tenantId, (db) =>
+        createSavedReport(db, { tenantId, userId, name, definition: def }),
+      );
+      return reply.status(201).send({ report });
+    },
+  );
+
+  app.get("/api/v1/reports/saved", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const reports = await withTenant(pool, tenantId, (db) =>
+      listSavedReports(db, tenantId, req.ctx.userId ?? ""),
+    );
+    return { reports };
+  });
+
+  app.delete<{ Params: { id: string } }>(
+    "/api/v1/reports/saved/:id",
+    async (req, reply) => {
+      const { id } = req.params;
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+        return reply.status(400).send({
+          error: "bad_request",
+          message: "invalid report id",
+        });
+      }
+      const tenantId = req.ctx.tenantId;
+      const deleted = await withTenant(pool, tenantId, (db) =>
+        deleteSavedReport(db, tenantId, req.ctx.userId ?? "", id),
+      );
+      if (!deleted) {
+        return reply
+          .status(404)
+          .send({ error: "not_found", message: "saved report not found" });
+      }
+      return { deleted: true };
+    },
+  );
+
+  return app;
+}
+
+const isMain =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMain) {
+  const app = buildApp();
+  const port = Number(process.env.PORT ?? "3000");
+  app
+    .listen({ port, host: "0.0.0.0" })
+    .then(() => {
+      console.log(`server listening on :${port}`);
+    })
+    .catch((err) => {
+      console.error(err);
+      process.exitCode = 1;
+    });
+}
+
+export {
+  parseCsv,
+  accountHealth,
+  buyingGroup,
+  auditCategory,
+  auditSeverity,
+  expectedCloseDate,
+  totpCode,
+  verifyTotp,
+  base32Encode,
+  base32Decode,
+};

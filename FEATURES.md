@@ -1,0 +1,155 @@
+# Action CRM - Feature Inventory
+
+Status legend: **Built** (implemented and verified), **Partial** (works, known limits), **Stub** (interface only / dev mock), **Gap** (design shows it, not built).
+
+## 1. Core engine (product core, tenant-agnostic)
+
+| Feature | Status | Notes |
+|---|---|---|
+| Record graph: entities + field values with provenance | Built | Every field carries source, confidence, model, prompt version, observed time |
+| `explain(field)` API | Built | Source + confidence for 100% of AI-written fields |
+| Versioning / supersede semantics | Built | Old values retained in lineage; current view = no successor |
+| Entity resolution / dedupe | Built | Conservative merge with precision/recall gate |
+| Append-only event log + replay | Built | Replay reproduces the identical event sequence |
+| Projections | Built | Events project to current state |
+| Normalizer (raw -> canonical events) | Built | Schema-validated, deterministic |
+| Deal scoring (win probability, risk, decay) | Built | Transparent logistic prior; calibrated, bounded, monotone (property-tested) |
+| NBA candidate generation + ranking | Built | Includes follow-up, proposal, champion, renewal (60-day watch), churn-save |
+| Extraction / summarization / classification | Built | Eval harness with gates |
+| Embeddings + pgvector search | Built | |
+| LLM gateway (provider-agnostic) | Built | Logs model, prompt version, cost, latency |
+| Grounded draft generation | Built | Contact-personalized, no internal amounts, deterministic template fallback |
+| Feedback capture + outcome attribution | Built | Outcomes ledger drives win rate |
+| Drift monitoring + prompt/model versioning | Built | |
+
+## 2. Backend and data
+
+| Feature | Status | Notes |
+|---|---|---|
+| Fastify API, ~45 route groups | Built | Tenant-scoped by default; explicit public allowlist |
+| Postgres with forced RLS on tenant tables | Built | Cross-tenant reads returned zero rows in tests |
+| Multi-tenant auth (JWT) | Built | 8h expiry |
+| Action runtime: idempotent execution | Built | Unique (tenant, idempotency key): at most one send per request |
+| Rollback / reversibility | Built | |
+| Policy engine (fail-closed) | Built | Role rules; $100k quote / 20% discount thresholds |
+| Approval gates | Built | Proposed -> approved/rejected -> executed |
+| Audit ledger | Built | Append-only (no UPDATE/DELETE in code), seq-ordered, integrity check, CSV export |
+| CPQ adapter (quote / discount / approval) | Built | |
+| Products, orders, invoices, payments, refunds, shipments | Built | Server-side pricing; order numbers; payment gateway webhooks |
+| Campaigns (one action per recipient) | Built | Approver-gated, send-time confirm |
+| Calls + telephony webhook + screen pop | Built | Mock/Twilio providers |
+| Email/calendar connector (ingest) | Built | OAuth + webhook ingestion |
+| Inbox suggestion materialization | Built | Incremental refresh (changed deals only), policy-aware watch window |
+| Read cache (3s TTL, write-invalidated) | Built | Warm reads ~30ms |
+| PostgreSQL field projection on hot endpoints | Built | Cold reads 2-8x faster after projection |
+| pg-boss event bus + optional background worker | Partial | Worker refreshes inbox off the request path when ENABLE_WORKER=true; digest delivery still request-driven |
+| Saved reports + report builder + forecast projection | Built | |
+| CSV import: contacts, accounts, deals | Built | Header auto-mapping for Salesforce, HubSpot, Dynamics, Pipedrive, Zoho, Freshsales exports; dry-run; dedupe; import provenance |
+| Per-tenant policy settings (renewal watch days, churn-save) | Built | Persisted and read by the inbox engine |
+| Per-tenant localization (LIoN) | Built | 10 ASEAN country profiles; locale-aware number/date/time formatting; USD remains the stored unit |
+| Rep quotas | Built | Admin-managed, drives attainment |
+| Report digests | Built | Daily/weekly schedules delivered through notifications |
+| Sample-data onboarding | Built | Idempotent, includes renewal fields |
+
+## 3. Workspace UI (sales/product UI)
+
+| Screen | Status | Notes |
+|---|---|---|
+| Login (+ MFA step, password reset) | Built | |
+| Home | Built | Focus queue, stage rail, quick actions |
+| Dashboard | Built | KPI strip, trend, SLA, stage provenance, top accounts, customizable applets |
+| Accounts + Account Detail | Built | Export, segment pills, owner/health/last activity, provenance, edit modal |
+| Action Inbox | Built | Master-detail, categories, search, AI draft, review-before-send |
+| Approvals (+ approved / rejected / all) | Built | Bulk selection, provenance panel, confirm gate |
+| Pipeline + Deal Detail | Built | Board/list, owner filter, stage bar, simulator link |
+| Deal Desk Simulator | Built | Real policy engine; submits real quote actions |
+| Orders (All / Fulfillment / Billing) | Built | Provisioning checklist, invoice ledger |
+| Campaigns + Campaign Detail | Built | Attribution, engagement ledger |
+| Calls | Built | Ledger, call brief, live list, coaching signals |
+| People | Built | Buying groups, KPIs, CSV import |
+| Activity | Built | Merged stream (touchpoints + ledger events), filters, log note |
+| Audit Log | Built | Category/severity filters, inspector, verify integrity, export |
+| Reports (Detail / Executive brief / Deal desk) | Built | Team filter, quotas, digest, forecast series, bottlenecks |
+| Help & Documentation | Built | 11 guides, topics, search, shortcuts, workspace support panel |
+| Notifications, command palette, keyboard shortcuts | Built | `/`, Ctrl/Cmd+K, G-then-P/I, C, Esc |
+| Sign-in lockout UI | Built | Persistent, admin toggle |
+| Settings: profile security, quotas, migration, locale, Deal Desk policy | Built | Password change + TOTP 2FA |
+
+## 4. Vertical-specific
+
+| Feature | Status | Notes |
+|---|---|---|
+| Vertical pack framework (fields + actions + stage pipeline + discount matrix) | Built | Packs are data, not forks |
+| B2B SaaS pack | Built | Seats, renewal date, MRR, churn risk, plan tier, ARR; renewal_quote + churn_save actions; discount approval matrix |
+| UAV / field services demo tenant | Built | AeroSpan Drones: 5,000 accounts, 5,543 deals, territories, fleet products |
+| Renewal War Room | Built | Renewal window KPIs, blockers, stakeholder playbook, escalation actions |
+| Other vertical packs (agency, distribution, fintech, healthcare, logistics) | Gap | Planned; framework ready |
+
+## 5. Workspace-admin specific (the SaaS customer's admin)
+
+| Feature | Status |
+|---|---|
+| Roles: admin / approver / seller / viewer | Built |
+| Brute-force lockout (persistent, DB-backed) | Built |
+| Quotas editor | Built |
+| Locale selector (ASEAN) | Built |
+| Deal Desk policy editor (renewal watch, churn-save) | Built |
+| Data migration tool (preview + import) | Built |
+| Sample data loader | Built |
+| Two-factor authentication enrollment/disable | Built |
+| Password change / reset | Built |
+| MFA enforced per user (self-service) | Built |
+
+## 6. SaaS operator specific (whoever runs the deployment)
+
+| Feature | Status | Notes |
+|---|---|---|
+| Migrations harness | Built | 19 migrations |
+| Deterministic demo seeding | Built | scripts/seed-uav-tenant.mjs |
+| Structured logging (LOG_LEVEL) | Built | Silent in tests |
+| Process metrics endpoint (/metrics) | Built | Request/error/latency counters per route |
+| Health endpoint | Built |
+| Production auth guards | Built | JWT_SECRET required in production; dev identity headers off by default there |
+| Tenant provisioning / self-signup | Gap | Tenants are created by seed/admin tooling |
+| Billing / subscription management / plan enforcement | Gap | Pricing exists commercially, not in code |
+| SSO / SAML | Gap | Needed for enterprise tiers |
+| Token revocation / refresh tokens | Gap | JWTs are stateless |
+| API rate limiting beyond login | Gap |
+| Backups / retention policy tooling | Gap |
+
+## 7. Security and compliance
+
+| Feature | Status |
+|---|---|
+| Parameterized SQL (no string-built queries) | Built |
+| Tenant isolation (RLS) | Built |
+| Security headers (CSP, frame deny, nosniff, referrer, permissions) | Built |
+| Content guardrails (PII, prompt injection) | Built |
+| Append-only audit trail | Built |
+| Password hashing + TOTP MFA + single-use reset tokens | Built |
+| Review/confirm before irreversible actions | Built |
+| Source IP in audit log | Gap (not collected in the write path) |
+| SOC 2 / ISO 27001 reports | Gap (organizational) |
+
+## 8. Integrations
+
+| Integration | Status |
+|---|---|
+| Email/calendar ingest connector | Built |
+| CPQ (internal) | Built |
+| Stripe payment adapter | Built (needs credentials) |
+| Twilio telephony adapter | Built (needs credentials) |
+| Outbound email provider | Stub | Dev console sender |
+| Salesforce/ERP sync | Gap |
+| LLM providers | Built via gateway |
+
+## 9. Developer and quality
+
+| Feature | Status |
+|---|---|
+| Monorepo (pnpm + turbo), typecheck, lint (oxlint) | Built |
+| Unit/integration/property test suites | Built | 24 turbo build+test tasks green |
+| Property tests for every fixed bug class | Built | Inline-script parse, unique IDs, element refs, TOTP window, CSV round-trip, score bounds/monotonicity, draft safety, discount matrix, renewal candidates |
+| API-wide property tests (unauth, tenant isolation, viewer authz) | Built |
+| Inline-JS syntax gate (served HTML parses) | Built |
+| Design system in DESIGN.md | Built |
