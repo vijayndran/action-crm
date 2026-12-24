@@ -59,6 +59,11 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Customer portal: quotes/documents/knowledge/profile | Built | Email-matched access (no visual auth in V1 by design); quote accept/decline with expiry + terminal-state guards; profile changes pending-review via admin queue |
 | Vertical pack selection | Built | All 4 packs defined (B2B SaaS, Agency, Fintech, Field Service); `GET /meta/packs`, `PUT /admin/pack` seeds pack fields |
 | PWA shell (manifest, service worker, offline queue) | Built | Installable manifest + icon; SW caches shell/API GETs; offline write queue (activities/actions/chatter) with background-sync replay |
+| Vendor portal (auth, catalog, invoices, purchase orders) | Built | Separate vendor JWT + server sessions; vendors update only their catalog rows, submit invoices (submitted→approved→paid), acknowledge/ship POs; admin catalog/PO creation + invoice review |
+| Partner portal (registration, deal registration, MDF) | Built | Partner JWT auth; deals registered→approved (creates linked CRM deal) /rejected; MDF pending→approved→paid |
+| Einstein AI scores (lead score, win probability, next-best-action) | Built | Heuristic, explainable factors stored per score; batch compute; forecast view shows recent scores |
+| CPQ integration layer (config + gated actions) | Built | Per-tenant CPQ config (key never returned); generate_quote / apply_discount (threshold auto-approve) / route_for_approval via action-runtime with idempotency |
+| SSO (OIDC) sign-in + provisioning | Built | Authorization-code flow, RS256 id_token verified against JWKS, signed state; find-or-create user in tenant (plan limit applies); env-gated (`SSO_ISSUER_URL/CLIENT_ID/CLIENT_SECRET`), 503 when unconfigured |
 | CSV import: contacts, accounts, deals | Built | Header auto-mapping for Salesforce, HubSpot, Dynamics, Pipedrive, Zoho, Freshsales exports; dry-run; dedupe; import provenance |
 | Per-tenant policy settings (renewal watch days, churn-save) | Built | Persisted and read by the inbox engine |
 | Per-tenant localization (LIoN) | Built | 10 ASEAN country profiles; locale-aware number/date/time formatting; USD remains the stored unit |
@@ -95,6 +100,8 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Chatter | Built | Followed-record feed, mentions of you, record threads with inline comments |
 | Settings: territories, queues/rules/SLA, portal changes, pack | Built | Territory CRUD + reps + manual assign; queue/rule builders + SLA table; portal profile-change approve/reject; pack selector |
 | Customer portal pages | Built | `/portal/quotes`, `/portal/documents`, `/portal/knowledge`, `/portal/profile` (email-matched public pages) |
+| Vendor portal page | Built | `/vendor-portal` — register/login, catalog editing, invoice submission + status, PO acknowledge/ship |
+| Partner portal page | Built | `/partner-portal` — register/login, deal registration, MDF requests |
 | Help & Documentation | Built | 11 guides, topics, search, shortcuts, workspace support panel |
 | Notifications, command palette, keyboard shortcuts | Built | `/`, Ctrl/Cmd+K, G-then-P/I, C, Esc |
 | Sign-in lockout UI | Built | Persistent, admin toggle |
@@ -129,7 +136,7 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 
 | Feature | Status | Notes |
 |---|---|---|
-| Migrations harness | Built | 36 migrations |
+| Migrations harness | Built | 40 migrations |
 | Deterministic demo seeding | Built | scripts/seed-uav-tenant.mjs |
 | Structured logging (LOG_LEVEL) | Built | Silent in tests |
 | Process metrics endpoint (/metrics) | Built | Request/error/latency counters per route |
@@ -137,7 +144,7 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Production auth guards | Built | JWT_SECRET required in production; dev identity headers off by default there |
 | Tenant provisioning / self-signup | Built | `/api/v1/auth/signup` creates a trial workspace + admin; admins add team via `POST /api/v1/users` |
 | Billing / subscription management / plan enforcement | Partial | Plan limits enforced (users/webhooks); customer subscription tracking built; payment collection not integrated |
-| SSO / SAML | Gap | Needed for enterprise tiers |
+| SSO / SAML | Partial | OIDC SSO built (env-gated); SAML not implemented |
 | Token revocation / refresh tokens | Partial | Token-version revocation built (migration 0020); no refresh-token flow |
 | API rate limiting beyond login | Built | Per tenant+IP fixed window on `/api/v1/*` (`RATE_LIMIT_MAX`/`RATE_LIMIT_WINDOW_MS`) |
 | Backups / retention policy tooling | Gap |

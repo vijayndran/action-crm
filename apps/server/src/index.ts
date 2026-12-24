@@ -130,6 +130,47 @@ import {
   getProfileChange,
   decideProfileChange,
   type KnowledgeStatus,
+  createVendorUser,
+  findVendorByEmail,
+  getVendorUser,
+  createVendorSession,
+  findVendorSession,
+  deleteVendorSession,
+  createVendorCatalogProduct,
+  listVendorCatalog,
+  getVendorCatalogProduct,
+  updateVendorCatalogProduct,
+  createVendorInvoice,
+  listVendorInvoices,
+  setVendorInvoiceStatus,
+  createPurchaseOrder,
+  listPurchaseOrdersForVendor,
+  listAllPurchaseOrders,
+  getPurchaseOrder,
+  setPurchaseOrderStatus,
+  createPartner,
+  findPartnerByEmail,
+  getPartner,
+  createPartnerSession,
+  findPartnerSession,
+  deletePartnerSession,
+  createPartnerDeal,
+  listPartnerDeals,
+  getPartnerDeal,
+  decidePartnerDeal,
+  createPartnerMdf,
+  listPartnerMdf,
+  getPartnerMdf,
+  setPartnerMdfStatus,
+  createAiScore,
+  listAiScores,
+  latestAiScoresForEntity,
+  upsertCpqConfig,
+  getCpqConfig,
+  type VendorInvoiceStatus,
+  type PurchaseOrderStatus,
+  type PartnerMdfStatus,
+  type AiScoreType,
   type CaptureSourceType,
   type ForecastPeriodType,
   type OutboundDeliveryRecord,
@@ -198,7 +239,7 @@ import { rankActions, scoreDeal, RENEWAL_WATCH_DAYS, type DealContext } from "@e
 import { B2B_SAAS_PACK, evaluatePackRules, getPack, listPacks, seedPackFields, type PackRule } from "@engine/vertical-packs";
 import { ApprovalError, PolicyError, authorize, decideApproval, guardText, recordAudit, DISCOUNT_APPROVAL_THRESHOLD_PCT, QUOTE_APPROVAL_THRESHOLD_USD, type Actor } from "@engine/policy";
 import { explainEntity } from "@engine/record-graph";
-import { APP_PAGE_HTML, LOGIN_PAGE_HTML, UNSUBSCRIBE_PAGE_HTML, PORTAL_PAGE_HTML, PORTAL_SUBMIT_LEAD_HTML, PORTAL_SUBMIT_CONTACT_HTML, PORTAL_QUOTES_HTML, PORTAL_DOCUMENTS_HTML, PORTAL_KNOWLEDGE_HTML, PORTAL_PROFILE_HTML, PWA_ICON_SVG, PWA_MANIFEST_JSON, PWA_SW_JS } from "./pages.js";
+import { APP_PAGE_HTML, LOGIN_PAGE_HTML, UNSUBSCRIBE_PAGE_HTML, PORTAL_PAGE_HTML, PORTAL_SUBMIT_LEAD_HTML, PORTAL_SUBMIT_CONTACT_HTML, PORTAL_QUOTES_HTML, PORTAL_DOCUMENTS_HTML, PORTAL_KNOWLEDGE_HTML, PORTAL_PROFILE_HTML, VENDOR_PORTAL_HTML, PARTNER_PORTAL_HTML, PWA_ICON_SVG, PWA_MANIFEST_JSON, PWA_SW_JS } from "./pages.js";
 import {
   SLACK_HELP_TEXT,
   STAGE_PROBABILITIES,
@@ -235,6 +276,9 @@ import {
 import { matchesCriteria, parseTerritoryCriteria, type TerritoryCriterion } from "./territory.js";
 import { parseMentionTokens, resolveMentionToken } from "./chatter.js";
 import { caseConditionMatches, slaBreach, slaDueTimes } from "./omnichannel.js";
+import { hashPortalToken, signPortalToken, verifyPortalToken } from "./portalAuth.js";
+import { rankNextBestAction, scoreLead } from "./einstein.js";
+import { buildAuthorizeUrl, rolesFromClaims, signSsoState, ssoConfigFromEnv, verifyIdTokenRs256, verifySsoState } from "./sso.js";
 import Fastify from "fastify";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 
@@ -1298,6 +1342,152 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     return false;
   }
 
+  /* ---------------- Vendor/partner portal auth + Einstein helpers ---------------- */
+
+  const unauthorized = (message: string) =>
+    Object.assign(new Error(message), { statusCode: 401 });
+
+  async function getVendorAuth(req: FastifyRequest) {
+    const token = bearerToken(req.headers.authorization);
+    if (!token) throw unauthorized("vendor token required");
+    const claims = verifyPortalToken(token, "vendor");
+    if (!claims) throw unauthorized("invalid or expired vendor token");
+    return withTenant(pool, claims.tenantId, async (db) => {
+      const session = await findVendorSession(db, claims.tenantId, hashPortalToken(token));
+      if (!session || new Date(session.expiresAt).getTime() <= Date.now()) {
+        throw unauthorized("vendor session expired");
+      }
+      const vendor = await getVendorUser(db, claims.tenantId, session.vendorUserId);
+      if (!vendor || vendor.id !== claims.sub || vendor.status !== "active") {
+        throw unauthorized("vendor account is not active");
+      }
+      return { tenantId: claims.tenantId, vendor, token };
+    });
+  }
+
+  async function getPartnerAuth(req: FastifyRequest) {
+    const token = bearerToken(req.headers.authorization);
+    if (!token) throw unauthorized("partner token required");
+    const claims = verifyPortalToken(token, "partner");
+    if (!claims) throw unauthorized("invalid or expired partner token");
+    return withTenant(pool, claims.tenantId, async (db) => {
+      const session = await findPartnerSession(db, claims.tenantId, hashPortalToken(token));
+      if (!session || new Date(session.expiresAt).getTime() <= Date.now()) {
+        throw unauthorized("partner session expired");
+      }
+      const partner = await getPartner(db, claims.tenantId, session.partnerId);
+      if (!partner || partner.id !== claims.sub || partner.status !== "active") {
+        throw unauthorized("partner account is not active");
+      }
+      return { tenantId: claims.tenantId, partner, token };
+    });
+  }
+
+  function fieldNum(fields: Map<string, unknown>, key: string): number | null {
+    const v = fields.get(key);
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v))) return Number(v);
+    return null;
+  }
+
+  async function computeLeadScore(db: Queryable, tenantId: string, leadId: string) {
+    const entity = await getEntity(db, tenantId, leadId);
+    if (!entity || entity.entityType !== "lead") return null;
+    const fields = new Map(
+      (await listCurrentFields(db, tenantId, leadId)).map((f) => [f.field, f.value]),
+    );
+    const email = typeof fields.get("email") === "string" ? (fields.get("email") as string) : null;
+    const { score, factors } = scoreLead({
+      company: typeof fields.get("company") === "string" ? (fields.get("company") as string) : null,
+      companySize: fieldNum(fields, "companySize"),
+      headcount: fieldNum(fields, "headcount"),
+      annualRevenueUsd: fieldNum(fields, "annualRevenueUsd"),
+      industry: typeof fields.get("industry") === "string" ? (fields.get("industry") as string) : null,
+      source: typeof fields.get("source") === "string" ? (fields.get("source") as string) : null,
+      email,
+      daysSinceReply: fieldNum(fields, "daysSinceReply"),
+      activitiesLast14d: fieldNum(fields, "activitiesLast14d"),
+      hasChampion: fields.get("hasChampion") === true,
+    });
+    return createAiScore(db, {
+      tenantId,
+      entityType: "lead",
+      entityId: leadId,
+      scoreType: "lead_score",
+      score,
+      factors: { factors },
+    });
+  }
+
+  async function dealEinsteinContext(
+    db: Queryable,
+    tenantId: string,
+    dealId: string,
+  ): Promise<{ deal: EntityRecord; fields: Map<string, unknown>; activitiesLast14d: number } | null> {
+    const deal = await getEntity(db, tenantId, dealId);
+    if (!deal || deal.entityType !== "deal") return null;
+    const fields = new Map(
+      (await listCurrentFields(db, tenantId, dealId)).map((f) => [f.field, f.value]),
+    );
+    const fieldActs = fieldNum(fields, "activitiesLast14d");
+    let activitiesLast14d = fieldActs ?? 0;
+    if (fieldActs === null) {
+      const accountId = fields.get("accountId");
+      if (typeof accountId === "string") {
+        const stats = await activityStatsByAccount(db, tenantId);
+        activitiesLast14d = stats.get(accountId)?.last14d ?? 0;
+      }
+    }
+    return { deal, fields, activitiesLast14d };
+  }
+
+  async function computeWinProbability(db: Queryable, tenantId: string, dealId: string) {
+    const loaded = await dealEinsteinContext(db, tenantId, dealId);
+    if (!loaded) return null;
+    const { ctx } = dealContextFromFields(loaded.deal, loaded.fields);
+    const scored = scoreDeal({
+      stage: ctx.stage,
+      amountUsd: ctx.amountUsd ?? null,
+      daysSinceActivity: ctx.daysSinceReply,
+      activitiesLast14d: loaded.activitiesLast14d,
+      hasChampion: ctx.hasChampion,
+      competitorMentioned: ctx.competitorMentioned,
+      replies: fieldNum(loaded.fields, "replies") ?? 0,
+    });
+    const factors = [
+      { key: "stage", label: "Stage", detail: ctx.stage },
+      { key: "amount", label: "Amount", detail: ctx.amountUsd === null || ctx.amountUsd === undefined ? "not set" : `$${ctx.amountUsd}` },
+      { key: "champion", label: "Champion", detail: ctx.hasChampion ? "identified" : "not identified" },
+      { key: "competitor", label: "Competitor", detail: ctx.competitorMentioned ? "mentioned" : "not mentioned" },
+      { key: "engagement", label: "Engagement", detail: `${loaded.activitiesLast14d} activities in 14 days, ${ctx.daysSinceReply} days since reply` },
+      { key: "model", label: "Model", detail: `winProbability ${scored.winProbability}, risk ${scored.risk}, confidence ${scored.confidence}` },
+    ];
+    return createAiScore(db, {
+      tenantId,
+      entityType: "deal",
+      entityId: dealId,
+      scoreType: "win_probability",
+      score: Math.round(scored.winProbability * 100),
+      factors: { factors, risk: scored.risk, engagementDecay: scored.engagementDecay },
+    });
+  }
+
+  async function computeNextBestAction(db: Queryable, tenantId: string, dealId: string) {
+    const loaded = await dealEinsteinContext(db, tenantId, dealId);
+    if (!loaded) return null;
+    const { ctx } = dealContextFromFields(loaded.deal, loaded.fields);
+    const result = rankNextBestAction(ctx);
+    if (!result) return null;
+    return createAiScore(db, {
+      tenantId,
+      entityType: "deal",
+      entityId: dealId,
+      scoreType: "next_best_action",
+      score: result.score,
+      factors: result,
+    });
+  }
+
   async function currentFieldsForType(
     db: Queryable,
     tenantId: string,
@@ -1591,6 +1781,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       routePath === "/manifest.webmanifest" ||
       routePath === "/sw.js" ||
       routePath === "/icon.svg" ||
+      routePath === "/vendor-portal" ||
+      routePath === "/partner-portal" ||
+      routePath.startsWith("/api/v1/vendor/") ||
+      routePath.startsWith("/api/v1/partner/") ||
+      routePath.startsWith("/api/v1/auth/sso/") ||
       routePath.startsWith("/portal") ||
       routePath.startsWith("/api/v1/portal/")
     ) {
@@ -2173,6 +2368,14 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
   app.get("/portal/profile", async (_req, reply) =>
     reply.type("text/html").send(PORTAL_PROFILE_HTML),
+  );
+
+  app.get("/vendor-portal", async (_req, reply) =>
+    reply.type("text/html").send(VENDOR_PORTAL_HTML),
+  );
+
+  app.get("/partner-portal", async (_req, reply) =>
+    reply.type("text/html").send(PARTNER_PORTAL_HTML),
   );
 
   app.get("/manifest.webmanifest", async (_req, reply) =>
@@ -11756,6 +11959,1004 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     await adminPool.query("UPDATE tenants SET pack_id = $1 WHERE id = $2", [packId, tenantId]);
     const seeded = await withTenant(pool, tenantId, (db) => seedPackFields(db, tenantId, pack));
     return { pack: { id: pack.id, name: pack.name }, seededFields: seeded };
+  });
+
+  /* ================= Vendor portal ================= */
+
+  app.post("/api/v1/vendor/auth/register", async (req, reply) => {
+    const tenantId = await resolvePortalTenant(req);
+    if (!tenantId) {
+      return reply.status(400).send({ error: "bad_request", message: "x-portal-tenant header or ?tenant= query parameter is required" });
+    }
+    const body = (req.body ?? {}) as { email?: unknown; password?: unknown; companyName?: unknown; contactName?: unknown };
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    const password = typeof body.password === "string" ? body.password : "";
+    const companyName = typeof body.companyName === "string" ? body.companyName.trim() : "";
+    if (!email.includes("@") || password.length < 8 || !companyName) {
+      return reply.status(400).send({ error: "bad_request", message: "a valid email, password of at least 8 characters, and companyName are required" });
+    }
+    const vendorPasswordHash = await hashPassword(password);
+    const vendor = await withTenant(pool, tenantId, (db) =>
+      createVendorUser(db, {
+        tenantId,
+        email,
+        passwordHash: vendorPasswordHash,
+        companyName,
+        contactName: typeof body.contactName === "string" && body.contactName.trim() ? body.contactName.trim() : null,
+      }),
+    );
+    if (!vendor) {
+      return reply.status(409).send({ error: "conflict", message: "a vendor account with this email already exists" });
+    }
+    return reply.status(201).send({ vendor });
+  });
+
+  app.post("/api/v1/vendor/auth/login", async (req, reply) => {
+    const tenantId = await resolvePortalTenant(req);
+    if (!tenantId) {
+      return reply.status(400).send({ error: "bad_request", message: "x-portal-tenant header or ?tenant= query parameter is required" });
+    }
+    const body = (req.body ?? {}) as { email?: unknown; password?: unknown };
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    const password = typeof body.password === "string" ? body.password : "";
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const vendor = await findVendorByEmail(db, tenantId, email);
+      if (!vendor || !(await verifyPassword(password, vendor.passwordHash))) return null;
+      if (vendor.status !== "active") return { suspended: true as const };
+      const token = signPortalToken({ sub: vendor.id, tenantId, kind: "vendor" });
+      const expiresAt = new Date(Date.now() + 8 * 3600 * 1000);
+      await createVendorSession(db, { tenantId, vendorUserId: vendor.id, tokenHash: hashPortalToken(token), expiresAt });
+      const { passwordHash: _omit, ...safe } = vendor;
+      return { token, vendor: safe };
+    });
+    if (!result) {
+      return reply.status(401).send({ error: "unauthorized", message: "invalid vendor credentials" });
+    }
+    if ("suspended" in result && result.suspended) {
+      return reply.status(403).send({ error: "forbidden", message: "vendor account is not active" });
+    }
+    return result;
+  });
+
+  app.post("/api/v1/vendor/auth/logout", async (req) => {
+    const auth = await getVendorAuth(req);
+    await withTenant(pool, auth.tenantId, (db) =>
+      deleteVendorSession(db, auth.tenantId, hashPortalToken(auth.token)),
+    );
+    return { loggedOut: true };
+  });
+
+  app.get("/api/v1/vendor/auth/me", async (req) => {
+    const auth = await getVendorAuth(req);
+    return { vendor: auth.vendor };
+  });
+
+  app.post("/api/v1/admin/vendor/catalog", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as {
+      vendorUserId?: unknown; sku?: unknown; name?: unknown; description?: unknown;
+      priceUsd?: unknown; costUsd?: unknown; currency?: unknown; inventoryCount?: unknown;
+    };
+    if (typeof body.vendorUserId !== "string" || !TenantId.safeParse(body.vendorUserId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "valid vendorUserId is required" });
+    }
+    const sku = typeof body.sku === "string" ? body.sku.trim() : "";
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!sku || !name || typeof body.priceUsd !== "number" || !Number.isFinite(body.priceUsd) || body.priceUsd < 0) {
+      return reply.status(400).send({ error: "bad_request", message: "sku, name, and priceUsd (>= 0) are required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const product = await withTenant(pool, tenantId, async (db) => {
+      const vendor = await getVendorUser(db, tenantId, body.vendorUserId as string);
+      if (!vendor) throw Object.assign(new Error("vendor not found in tenant"), { statusCode: 400 });
+      return createVendorCatalogProduct(db, {
+        tenantId,
+        vendorUserId: body.vendorUserId as string,
+        sku,
+        name,
+        description: typeof body.description === "string" ? body.description.trim() || null : null,
+        priceUsd: body.priceUsd as number,
+        costUsd: typeof body.costUsd === "number" && Number.isFinite(body.costUsd) && body.costUsd >= 0 ? body.costUsd : 0,
+        currency: typeof body.currency === "string" && body.currency.trim() ? body.currency.trim() : "USD",
+        inventoryCount: typeof body.inventoryCount === "number" && Number.isInteger(body.inventoryCount) && body.inventoryCount >= 0 ? body.inventoryCount : 0,
+      });
+    });
+    if (!product) {
+      return reply.status(409).send({ error: "conflict", message: `sku already exists: ${sku}` });
+    }
+    return reply.status(201).send({ product });
+  });
+
+  app.get("/api/v1/admin/vendor/catalog", async (req) => {
+    requireAdmin(req.ctx);
+    const q = req.query as { vendorUserId?: string };
+    const tenantId = req.ctx.tenantId;
+    const products = await withTenant(pool, tenantId, (db) =>
+      listVendorCatalog(db, tenantId, q.vendorUserId || null),
+    );
+    return { products };
+  });
+
+  app.get("/api/v1/vendor/catalog", async (req) => {
+    const auth = await getVendorAuth(req);
+    const products = await withTenant(pool, auth.tenantId, (db) =>
+      listVendorCatalog(db, auth.tenantId, auth.vendor.id),
+    );
+    return { products };
+  });
+
+  app.patch("/api/v1/vendor/catalog/:key", async (req, reply) => {
+    const auth = await getVendorAuth(req);
+    const { key } = req.params as { key: string };
+    const body = (req.body ?? {}) as { priceUsd?: unknown; costUsd?: unknown; inventoryCount?: unknown; active?: unknown };
+    if (body.priceUsd !== undefined && (typeof body.priceUsd !== "number" || !Number.isFinite(body.priceUsd) || body.priceUsd <= 0)) {
+      return reply.status(400).send({ error: "bad_request", message: "priceUsd must be > 0" });
+    }
+    if (body.costUsd !== undefined && (typeof body.costUsd !== "number" || !Number.isFinite(body.costUsd) || body.costUsd < 0)) {
+      return reply.status(400).send({ error: "bad_request", message: "costUsd must be >= 0" });
+    }
+    if (body.inventoryCount !== undefined && (typeof body.inventoryCount !== "number" || !Number.isInteger(body.inventoryCount) || body.inventoryCount < 0)) {
+      return reply.status(400).send({ error: "bad_request", message: "inventoryCount must be an integer >= 0" });
+    }
+    if (body.active !== undefined && typeof body.active !== "boolean") {
+      return reply.status(400).send({ error: "bad_request", message: "active must be a boolean" });
+    }
+    const updated = await withTenant(pool, auth.tenantId, async (db) => {
+      const product = await getVendorCatalogProduct(db, auth.tenantId, key);
+      if (!product || product.vendorUserId !== auth.vendor.id) return null;
+      return updateVendorCatalogProduct(db, auth.tenantId, product.id, {
+        priceUsd: typeof body.priceUsd === "number" ? body.priceUsd : undefined,
+        costUsd: typeof body.costUsd === "number" ? body.costUsd : undefined,
+        inventoryCount: typeof body.inventoryCount === "number" ? body.inventoryCount : undefined,
+        active: typeof body.active === "boolean" ? body.active : undefined,
+      });
+    });
+    if (!updated) {
+      return reply.status(404).send({ error: "not_found", message: "catalog product not found" });
+    }
+    return { product: updated };
+  });
+
+  const VENDOR_INVOICE_TRANSITIONS: Record<string, string[]> = {
+    submitted: ["approved", "rejected"],
+    approved: ["paid"],
+    paid: [],
+    rejected: [],
+  };
+
+  app.post("/api/v1/vendor/invoices", async (req, reply) => {
+    const auth = await getVendorAuth(req);
+    const body = (req.body ?? {}) as { invoiceNumber?: unknown; amountUsd?: unknown; dueDate?: unknown; pdfUrl?: unknown; notes?: unknown };
+    const invoiceNumber = typeof body.invoiceNumber === "string" ? body.invoiceNumber.trim() : "";
+    if (!invoiceNumber || typeof body.amountUsd !== "number" || !Number.isFinite(body.amountUsd) || body.amountUsd <= 0) {
+      return reply.status(400).send({ error: "bad_request", message: "invoiceNumber and amountUsd (> 0) are required" });
+    }
+    const dueDate =
+      body.dueDate === undefined || body.dueDate === null
+        ? null
+        : typeof body.dueDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.dueDate)
+          ? body.dueDate
+          : undefined;
+    if (dueDate === undefined) {
+      return reply.status(400).send({ error: "bad_request", message: "dueDate must be YYYY-MM-DD" });
+    }
+    const invoice = await withTenant(pool, auth.tenantId, (db) =>
+      createVendorInvoice(db, {
+        tenantId: auth.tenantId,
+        vendorUserId: auth.vendor.id,
+        invoiceNumber,
+        amountUsd: body.amountUsd as number,
+        dueDate,
+        pdfUrl: typeof body.pdfUrl === "string" && body.pdfUrl.trim() ? body.pdfUrl.trim() : null,
+        notes: typeof body.notes === "string" && body.notes.trim() ? body.notes.trim() : null,
+      }),
+    );
+    if (!invoice) {
+      return reply.status(409).send({ error: "conflict", message: "an invoice with this number already exists" });
+    }
+    return reply.status(201).send({ invoice });
+  });
+
+  app.get("/api/v1/vendor/invoices", async (req) => {
+    const auth = await getVendorAuth(req);
+    const invoices = await withTenant(pool, auth.tenantId, (db) =>
+      listVendorInvoices(db, auth.tenantId, auth.vendor.id),
+    );
+    return { invoices };
+  });
+
+  app.get("/api/v1/admin/vendor-invoices", async (req) => {
+    requireAdmin(req.ctx);
+    const tenantId = req.ctx.tenantId;
+    const invoices = await withTenant(pool, tenantId, (db) => listVendorInvoices(db, tenantId, null));
+    return { invoices };
+  });
+
+  app.patch("/api/v1/admin/vendor-invoices/:id/status", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid invoice id" });
+    }
+    const body = (req.body ?? {}) as { status?: unknown };
+    const to = body.status;
+    if (to !== "approved" && to !== "rejected" && to !== "paid") {
+      return reply.status(400).send({ error: "bad_request", message: "status must be approved, rejected, or paid" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const all = await listVendorInvoices(db, tenantId, null);
+      const existing = all.find((i) => i.id === id);
+      if (!existing) return { notFound: true as const };
+      if (!VENDOR_INVOICE_TRANSITIONS[existing.status]?.includes(to)) {
+        return { invalid: { from: existing.status, to, allowed: VENDOR_INVOICE_TRANSITIONS[existing.status] ?? [] } };
+      }
+      const invoice = await setVendorInvoiceStatus(db, tenantId, id, to as VendorInvoiceStatus);
+      return { invoice };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "vendor invoice not found" });
+    }
+    if ("invalid" in outcome && outcome.invalid) {
+      return reply.status(409).send({
+        error: "conflict",
+        message: `cannot move invoice from ${outcome.invalid.from} to ${outcome.invalid.to}`,
+        allowed: outcome.invalid.allowed,
+      });
+    }
+    return { invoice: "invoice" in outcome ? outcome.invoice : null };
+  });
+
+  app.post("/api/v1/admin/purchase-orders", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { vendorUserId?: unknown; vendorEmail?: unknown; poNumber?: unknown; lines?: unknown; totalUsd?: unknown };
+    const poNumber = typeof body.poNumber === "string" ? body.poNumber.trim() : "";
+    let vendorEmail = typeof body.vendorEmail === "string" ? body.vendorEmail.trim().toLowerCase() : "";
+    if (!poNumber || typeof body.totalUsd !== "number" || !Number.isFinite(body.totalUsd) || body.totalUsd < 0) {
+      return reply.status(400).send({ error: "bad_request", message: "poNumber and totalUsd (>= 0) are required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const po = await withTenant(pool, tenantId, async (db) => {
+      let vendorUserId: string | null = null;
+      if (typeof body.vendorUserId === "string" && body.vendorUserId) {
+        if (!TenantId.safeParse(body.vendorUserId).success) {
+          throw Object.assign(new Error("valid vendorUserId is required when provided"), { statusCode: 400 });
+        }
+        const vendor = await getVendorUser(db, tenantId, body.vendorUserId);
+        if (!vendor) throw Object.assign(new Error("vendor not found in tenant"), { statusCode: 400 });
+        vendorUserId = vendor.id;
+        if (!vendorEmail) vendorEmail = vendor.email;
+      }
+      if (!vendorEmail.includes("@")) {
+        throw Object.assign(new Error("vendorEmail (or vendorUserId) is required"), { statusCode: 400 });
+      }
+      return createPurchaseOrder(db, {
+        tenantId,
+        vendorUserId,
+        vendorEmail,
+        poNumber,
+        lines: body.lines ?? [],
+        totalUsd: body.totalUsd as number,
+        createdBy: req.ctx.userId,
+      });
+    });
+    if (!po) {
+      return reply.status(409).send({ error: "conflict", message: `poNumber already exists: ${poNumber}` });
+    }
+    return reply.status(201).send({ purchaseOrder: po });
+  });
+
+  app.get("/api/v1/admin/purchase-orders", async (req) => {
+    requireWriter(req.ctx);
+    const tenantId = req.ctx.tenantId;
+    const purchaseOrders = await withTenant(pool, tenantId, (db) => listAllPurchaseOrders(db, tenantId));
+    return { purchaseOrders };
+  });
+
+  app.get("/api/v1/vendor/purchase-orders", async (req) => {
+    const auth = await getVendorAuth(req);
+    const purchaseOrders = await withTenant(pool, auth.tenantId, (db) =>
+      listPurchaseOrdersForVendor(db, auth.tenantId, auth.vendor.id, auth.vendor.email),
+    );
+    return { purchaseOrders };
+  });
+
+  const PO_TRANSITIONS: Record<string, string[]> = {
+    sent: ["acknowledged"],
+    acknowledged: ["shipped"],
+    shipped: ["invoiced"],
+    invoiced: [],
+    cancelled: [],
+  };
+
+  app.get("/api/v1/vendor/purchase-orders/:id", async (req, reply) => {
+    const auth = await getVendorAuth(req);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid purchase order id" });
+    }
+    const po = await withTenant(pool, auth.tenantId, async (db) => {
+      const found = await getPurchaseOrder(db, auth.tenantId, id);
+      if (!found) return null;
+      const owned = found.vendorUserId === auth.vendor.id || found.vendorEmail.toLowerCase() === auth.vendor.email.toLowerCase();
+      return owned ? found : null;
+    });
+    if (!po) {
+      return reply.status(404).send({ error: "not_found", message: "purchase order not found" });
+    }
+    return { purchaseOrder: po };
+  });
+
+  app.patch("/api/v1/vendor/purchase-orders/:id", async (req, reply) => {
+    const auth = await getVendorAuth(req);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid purchase order id" });
+    }
+    const body = (req.body ?? {}) as { status?: unknown; trackingNumber?: unknown };
+    const to = body.status;
+    if (to !== "acknowledged" && to !== "shipped" && to !== "invoiced") {
+      return reply.status(400).send({ error: "bad_request", message: "status must be acknowledged, shipped, or invoiced" });
+    }
+    const outcome = await withTenant(pool, auth.tenantId, async (db) => {
+      const found = await getPurchaseOrder(db, auth.tenantId, id);
+      if (!found) return { notFound: true as const };
+      const owned = found.vendorUserId === auth.vendor.id || found.vendorEmail.toLowerCase() === auth.vendor.email.toLowerCase();
+      if (!owned) return { notFound: true as const };
+      if (!PO_TRANSITIONS[found.status]?.includes(to)) {
+        return { invalid: { from: found.status, to, allowed: PO_TRANSITIONS[found.status] ?? [] } };
+      }
+      const updated = await setPurchaseOrderStatus(db, auth.tenantId, id, {
+        status: to as PurchaseOrderStatus,
+        trackingNumber: typeof body.trackingNumber === "string" && body.trackingNumber.trim() ? body.trackingNumber.trim() : null,
+      });
+      return { purchaseOrder: updated };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "purchase order not found" });
+    }
+    if ("invalid" in outcome && outcome.invalid) {
+      return reply.status(409).send({
+        error: "conflict",
+        message: `cannot move purchase order from ${outcome.invalid.from} to ${outcome.invalid.to}`,
+        allowed: outcome.invalid.allowed,
+      });
+    }
+    return { purchaseOrder: "purchaseOrder" in outcome ? outcome.purchaseOrder : null };
+  });
+
+  /* ================= Partner portal ================= */
+
+  app.post("/api/v1/partner/auth/register", async (req, reply) => {
+    const tenantId = await resolvePortalTenant(req);
+    if (!tenantId) {
+      return reply.status(400).send({ error: "bad_request", message: "x-portal-tenant header or ?tenant= query parameter is required" });
+    }
+    const body = (req.body ?? {}) as { email?: unknown; password?: unknown; companyName?: unknown; contactName?: unknown; tier?: unknown };
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    const password = typeof body.password === "string" ? body.password : "";
+    const companyName = typeof body.companyName === "string" ? body.companyName.trim() : "";
+    const tier = body.tier === undefined ? "bronze" : body.tier === "gold" || body.tier === "silver" || body.tier === "bronze" ? body.tier : null;
+    if (!email.includes("@") || password.length < 8 || !companyName || !tier) {
+      return reply.status(400).send({ error: "bad_request", message: "valid email, password (>= 8), companyName, and tier (gold|silver|bronze) are required" });
+    }
+    const partnerPasswordHash = await hashPassword(password);
+    const partner = await withTenant(pool, tenantId, (db) =>
+      createPartner(db, {
+        tenantId,
+        companyName,
+        contactName: typeof body.contactName === "string" && body.contactName.trim() ? body.contactName.trim() : null,
+        email,
+        passwordHash: partnerPasswordHash,
+        tier,
+      }),
+    );
+    if (!partner) {
+      return reply.status(409).send({ error: "conflict", message: "a partner account with this email already exists" });
+    }
+    return reply.status(201).send({ partner });
+  });
+
+  app.post("/api/v1/partner/auth/login", async (req, reply) => {
+    const tenantId = await resolvePortalTenant(req);
+    if (!tenantId) {
+      return reply.status(400).send({ error: "bad_request", message: "x-portal-tenant header or ?tenant= query parameter is required" });
+    }
+    const body = (req.body ?? {}) as { email?: unknown; password?: unknown };
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    const password = typeof body.password === "string" ? body.password : "";
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const partner = await findPartnerByEmail(db, tenantId, email);
+      if (!partner || !(await verifyPassword(password, partner.passwordHash))) return null;
+      if (partner.status !== "active") return { suspended: true as const };
+      const token = signPortalToken({ sub: partner.id, tenantId, kind: "partner" });
+      const expiresAt = new Date(Date.now() + 8 * 3600 * 1000);
+      await createPartnerSession(db, { tenantId, partnerId: partner.id, tokenHash: hashPortalToken(token), expiresAt });
+      const { passwordHash: _omit, ...safe } = partner;
+      return { token, partner: safe };
+    });
+    if (!result) {
+      return reply.status(401).send({ error: "unauthorized", message: "invalid partner credentials" });
+    }
+    if ("suspended" in result && result.suspended) {
+      return reply.status(403).send({ error: "forbidden", message: "partner account is not active" });
+    }
+    return result;
+  });
+
+  app.post("/api/v1/partner/auth/logout", async (req) => {
+    const auth = await getPartnerAuth(req);
+    await withTenant(pool, auth.tenantId, (db) =>
+      deletePartnerSession(db, auth.tenantId, hashPortalToken(auth.token)),
+    );
+    return { loggedOut: true };
+  });
+
+  app.get("/api/v1/partner/auth/me", async (req) => {
+    const auth = await getPartnerAuth(req);
+    return { partner: auth.partner };
+  });
+
+  app.post("/api/v1/partner/deals", async (req, reply) => {
+    const auth = await getPartnerAuth(req);
+    const body = (req.body ?? {}) as { dealName?: unknown; accountName?: unknown; expectedAmountUsd?: unknown; stage?: unknown };
+    const dealName = typeof body.dealName === "string" ? body.dealName.trim() : "";
+    if (!dealName || typeof body.expectedAmountUsd !== "number" || !Number.isFinite(body.expectedAmountUsd) || body.expectedAmountUsd < 0) {
+      return reply.status(400).send({ error: "bad_request", message: "dealName and expectedAmountUsd (>= 0) are required" });
+    }
+    const deal = await withTenant(pool, auth.tenantId, (db) =>
+      createPartnerDeal(db, {
+        tenantId: auth.tenantId,
+        partnerId: auth.partner.id,
+        dealName,
+        accountName: typeof body.accountName === "string" && body.accountName.trim() ? body.accountName.trim() : null,
+        expectedAmountUsd: body.expectedAmountUsd as number,
+        stage: typeof body.stage === "string" && body.stage.trim() ? body.stage.trim() : null,
+      }),
+    );
+    return reply.status(201).send({ deal });
+  });
+
+  app.get("/api/v1/partner/deals", async (req) => {
+    const auth = await getPartnerAuth(req);
+    const deals = await withTenant(pool, auth.tenantId, (db) =>
+      listPartnerDeals(db, auth.tenantId, auth.partner.id),
+    );
+    return { deals };
+  });
+
+  app.post("/api/v1/partner/mdf", async (req, reply) => {
+    const auth = await getPartnerAuth(req);
+    const body = (req.body ?? {}) as { amountUsd?: unknown; purpose?: unknown };
+    const purpose = typeof body.purpose === "string" ? body.purpose.trim() : "";
+    if (!purpose || typeof body.amountUsd !== "number" || !Number.isFinite(body.amountUsd) || body.amountUsd <= 0) {
+      return reply.status(400).send({ error: "bad_request", message: "amountUsd (> 0) and purpose are required" });
+    }
+    const request = await withTenant(pool, auth.tenantId, (db) =>
+      createPartnerMdf(db, {
+        tenantId: auth.tenantId,
+        partnerId: auth.partner.id,
+        amountUsd: body.amountUsd as number,
+        purpose,
+      }),
+    );
+    return reply.status(201).send({ mdf: request });
+  });
+
+  app.get("/api/v1/partner/mdf", async (req) => {
+    const auth = await getPartnerAuth(req);
+    const requests = await withTenant(pool, auth.tenantId, (db) =>
+      listPartnerMdf(db, auth.tenantId, auth.partner.id),
+    );
+    return { mdf: requests };
+  });
+
+  app.get("/api/v1/admin/partner-deals", async (req) => {
+    requireAdmin(req.ctx);
+    const tenantId = req.ctx.tenantId;
+    const deals = await withTenant(pool, tenantId, (db) => listPartnerDeals(db, tenantId, null));
+    return { deals };
+  });
+
+  app.patch("/api/v1/admin/partner-deals/:id", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid partner deal id" });
+    }
+    const body = (req.body ?? {}) as { status?: unknown; crmDealId?: unknown };
+    const to = body.status;
+    if (to !== "approved" && to !== "rejected") {
+      return reply.status(400).send({ error: "bad_request", message: "status must be approved or rejected" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const existing = await getPartnerDeal(db, tenantId, id);
+      if (!existing) return { notFound: true as const };
+      if (existing.status !== "registered") return { conflict: existing.status };
+      let crmDealId: string | null = typeof body.crmDealId === "string" && body.crmDealId ? body.crmDealId : null;
+      if (to === "approved" && crmDealId && !TenantId.safeParse(crmDealId).success) {
+        return { badCrmDeal: true as const };
+      }
+      if (to === "approved" && !crmDealId) {
+        const deal = await createEntity(db, { tenantId, entityType: "deal", name: existing.dealName });
+        await setField(db, { tenantId, entityId: deal.id, field: "stage", value: existing.stage ?? "discovery", sourceId: "partner-portal:approve", confidence: 1, model: "partner/approve", promptVersion: "v1" });
+        await setField(db, { tenantId, entityId: deal.id, field: "amountUsd", value: existing.expectedAmountUsd, sourceId: "partner-portal:approve", confidence: 1, model: "partner/approve", promptVersion: "v1" });
+        await setField(db, { tenantId, entityId: deal.id, field: "partnerId", value: existing.partnerId, sourceId: "partner-portal:approve", confidence: 1, model: "partner/approve", promptVersion: "v1" });
+        crmDealId = deal.id;
+      }
+      const decided = await decidePartnerDeal(db, tenantId, id, {
+        status: to as "approved" | "rejected",
+        crmDealId,
+      });
+      await recordAudit(db, {
+        tenantId,
+        actorId: req.ctx.userId,
+        action: to === "approved" ? "partner_deal.approved" : "partner_deal.rejected",
+        entityType: "partner_deal",
+        entityId: id,
+        details: { crmDealId },
+        ip: req.ip ?? null,
+      });
+      return { deal: decided };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "partner deal not found" });
+    }
+    if ("conflict" in outcome && outcome.conflict) {
+      return reply.status(409).send({ error: "conflict", message: `partner deal already ${outcome.conflict}` });
+    }
+    if ("badCrmDeal" in outcome && outcome.badCrmDeal) {
+      return reply.status(400).send({ error: "bad_request", message: "valid crmDealId is required when provided" });
+    }
+    return { deal: "deal" in outcome ? outcome.deal : null };
+  });
+
+  app.get("/api/v1/admin/partner-mdf", async (req) => {
+    requireAdmin(req.ctx);
+    const tenantId = req.ctx.tenantId;
+    const requests = await withTenant(pool, tenantId, (db) => listPartnerMdf(db, tenantId, null));
+    return { mdf: requests };
+  });
+
+  const MDF_TRANSITIONS: Record<string, string[]> = {
+    pending: ["approved", "rejected"],
+    approved: ["paid"],
+    paid: [],
+    rejected: [],
+  };
+
+  app.patch("/api/v1/admin/partner-mdf/:id/status", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid MDF request id" });
+    }
+    const body = (req.body ?? {}) as { status?: unknown };
+    const to = body.status;
+    if (to !== "approved" && to !== "rejected" && to !== "paid") {
+      return reply.status(400).send({ error: "bad_request", message: "status must be approved, rejected, or paid" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const existing = await getPartnerMdf(db, tenantId, id);
+      if (!existing) return { notFound: true as const };
+      if (!MDF_TRANSITIONS[existing.status]?.includes(to)) {
+        return { invalid: { from: existing.status, to, allowed: MDF_TRANSITIONS[existing.status] ?? [] } };
+      }
+      const updated = await setPartnerMdfStatus(db, tenantId, id, to as PartnerMdfStatus);
+      return { mdf: updated };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "MDF request not found" });
+    }
+    if ("invalid" in outcome && outcome.invalid) {
+      return reply.status(409).send({
+        error: "conflict",
+        message: `cannot move MDF request from ${outcome.invalid.from} to ${outcome.invalid.to}`,
+        allowed: outcome.invalid.allowed,
+      });
+    }
+    return { mdf: "mdf" in outcome ? outcome.mdf : null };
+  });
+
+  /* ================= Einstein AI scores ================= */
+
+  app.post("/api/v1/einstein/lead-score", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { leadId?: unknown };
+    if (typeof body.leadId !== "string" || !TenantId.safeParse(body.leadId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "valid leadId is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const score = await withTenant(pool, tenantId, (db) => computeLeadScore(db, tenantId, body.leadId as string));
+    if (!score) {
+      return reply.status(404).send({ error: "not_found", message: "lead not found" });
+    }
+    return reply.status(201).send({ score });
+  });
+
+  app.post("/api/v1/einstein/win-probability", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { dealId?: unknown };
+    if (typeof body.dealId !== "string" || !TenantId.safeParse(body.dealId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "valid dealId is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const score = await withTenant(pool, tenantId, (db) => computeWinProbability(db, tenantId, body.dealId as string));
+    if (!score) {
+      return reply.status(404).send({ error: "not_found", message: "deal not found" });
+    }
+    return reply.status(201).send({ score });
+  });
+
+  app.post("/api/v1/einstein/next-best-action", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { dealId?: unknown };
+    if (typeof body.dealId !== "string" || !TenantId.safeParse(body.dealId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "valid dealId is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const deal = await getEntity(db, tenantId, body.dealId as string);
+      if (!deal || deal.entityType !== "deal") return { notFound: true as const };
+      const score = await computeNextBestAction(db, tenantId, body.dealId as string);
+      return { score };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "deal not found" });
+    }
+    return { score: "score" in outcome ? outcome.score : null };
+  });
+
+  app.get("/api/v1/einstein/scores", async (req, reply) => {
+    const q = req.query as { entityType?: string; entityId?: string; scoreType?: string; limit?: string };
+    if (q.entityId && !TenantId.safeParse(q.entityId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid entityId" });
+    }
+    if (q.scoreType !== undefined && q.scoreType !== "lead_score" && q.scoreType !== "win_probability" && q.scoreType !== "next_best_action") {
+      return reply.status(400).send({ error: "bad_request", message: "scoreType must be lead_score, win_probability, or next_best_action" });
+    }
+    const limit = Math.min(200, Math.max(1, Number(q.limit ?? 50) || 50));
+    const tenantId = req.ctx.tenantId;
+    const scores = await withTenant(pool, tenantId, (db) =>
+      listAiScores(db, tenantId, {
+        entityType: q.entityType || undefined,
+        entityId: q.entityId || undefined,
+        scoreType: q.scoreType as AiScoreType | undefined,
+        limit,
+      }),
+    );
+    return { scores };
+  });
+
+  app.get("/api/v1/einstein/scores/latest", async (req, reply) => {
+    const q = req.query as { entityType?: string; entityId?: string };
+    if (!q.entityType || !q.entityId || !TenantId.safeParse(q.entityId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "entityType and entityId (uuid) are required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const entityType = q.entityType;
+    const entityId = q.entityId;
+    const scores = await withTenant(pool, tenantId, (db) =>
+      latestAiScoresForEntity(db, tenantId, entityType, entityId),
+    );
+    return { scores };
+  });
+
+  app.post("/api/v1/einstein/batch", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { entityType?: unknown; limit?: unknown };
+    if (body.entityType !== "lead" && body.entityType !== "deal") {
+      return reply.status(400).send({ error: "bad_request", message: "entityType must be lead or deal" });
+    }
+    const limit = Math.min(200, Math.max(1, Number(body.limit ?? 50) || 50));
+    const tenantId = req.ctx.tenantId;
+    const entityType = body.entityType as "lead" | "deal";
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const entities = await listEntities(db, tenantId, entityType, { limit });
+      let computed = 0;
+      for (const entity of entities) {
+        const score =
+          entityType === "lead"
+            ? await computeLeadScore(db, tenantId, entity.id)
+            : await computeWinProbability(db, tenantId, entity.id);
+        if (score) computed += 1;
+      }
+      return { computed, total: entities.length };
+    });
+    return result;
+  });
+
+  /* ================= CPQ integration layer ================= */
+
+  app.get("/api/v1/cpq/config", async (req) => {
+    requireAdmin(req.ctx);
+    const tenantId = req.ctx.tenantId;
+    const config = await withTenant(pool, tenantId, (db) => getCpqConfig(db, tenantId));
+    return {
+      config: config ?? { tenantId, endpointUrl: null, hasApiKey: false, fieldMappings: {}, updatedAt: null },
+    };
+  });
+
+  app.put("/api/v1/cpq/config", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { endpointUrl?: unknown; apiKey?: unknown; fieldMappings?: unknown };
+    let endpointUrl: string | null | undefined;
+    if (body.endpointUrl !== undefined) {
+      if (body.endpointUrl === null) endpointUrl = null;
+      else if (typeof body.endpointUrl === "string" && /^https?:\/\//.test(body.endpointUrl)) endpointUrl = body.endpointUrl.trim();
+      else {
+        return reply.status(400).send({ error: "bad_request", message: "endpointUrl must be an http(s) URL or null" });
+      }
+    }
+    const tenantId = req.ctx.tenantId;
+    const config = await withTenant(pool, tenantId, (db) =>
+      upsertCpqConfig(db, {
+        tenantId,
+        endpointUrl,
+        apiKey: typeof body.apiKey === "string" && body.apiKey ? body.apiKey : null,
+        fieldMappings: body.fieldMappings !== undefined ? body.fieldMappings : undefined,
+      }),
+    );
+    return { config };
+  });
+
+  app.post("/api/v1/cpq/generate-quote", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { dealId?: unknown; lines?: unknown; idempotencyKey?: unknown };
+    const dealId = typeof body.dealId === "string" && body.dealId ? body.dealId : null;
+    if (dealId && !TenantId.safeParse(dealId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "valid dealId is required when provided" });
+    }
+    const lines = Array.isArray(body.lines) ? body.lines : [];
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      if (dealId) {
+        const deal = await getEntity(db, tenantId, dealId);
+        if (!deal || deal.entityType !== "deal") {
+          throw Object.assign(new Error("deal not found"), { statusCode: 400 });
+        }
+      }
+      const linesHash = createHash("sha256").update(JSON.stringify(lines)).digest("hex").slice(0, 16);
+      const key =
+        typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()
+          ? body.idempotencyKey.trim()
+          : `cpq.generate:${dealId ?? "adhoc"}:${linesHash}`;
+      const existing = await getActionByIdempotencyKey(db, tenantId, key);
+      if (existing) return { action: existing, duplicate: true };
+      const action = await createAction(db, {
+        tenantId,
+        type: "generate_quote",
+        targetEntityId: dealId,
+        payload: { dealId, lines, source: "cpq" },
+        idempotencyKey: key,
+        reversible: true,
+      });
+      return { action, duplicate: false };
+    });
+    return reply.status(outcome.duplicate ? 200 : 201).send(outcome);
+  });
+
+  app.post("/api/v1/cpq/apply-discount", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { quoteId?: unknown; discountPct?: unknown; idempotencyKey?: unknown };
+    const discountPct = body.discountPct;
+    if (typeof discountPct !== "number" || !Number.isFinite(discountPct) || discountPct < 0 || discountPct > 100) {
+      return reply.status(400).send({ error: "bad_request", message: "discountPct must be a number 0..100" });
+    }
+    const quoteId = typeof body.quoteId === "string" && body.quoteId ? body.quoteId : null;
+    if (quoteId && !TenantId.safeParse(quoteId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "valid quoteId is required when provided" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      let amountUsd: number | null = null;
+      if (quoteId) {
+        const quote = await getEntity(db, tenantId, quoteId);
+        if (!quote || quote.entityType !== "quote") {
+          throw Object.assign(new Error("quote not found"), { statusCode: 400 });
+        }
+        const fields = new Map(
+          (await listCurrentFields(db, tenantId, quoteId)).map((f) => [f.field, f.value]),
+        );
+        amountUsd = typeof fields.get("totalUsd") === "number" ? (fields.get("totalUsd") as number) : null;
+      }
+      const key =
+        typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()
+          ? body.idempotencyKey.trim()
+          : `cpq.discount:${quoteId ?? "adhoc"}:${discountPct}`;
+      const existing = await getActionByIdempotencyKey(db, tenantId, key);
+      if (existing) {
+        return {
+          action: existing,
+          duplicate: true,
+          requiresApproval: discountPct > DISCOUNT_APPROVAL_THRESHOLD_PCT,
+        };
+      }
+      const requiresApproval = discountPct > DISCOUNT_APPROVAL_THRESHOLD_PCT;
+      let action = await createAction(db, {
+        tenantId,
+        type: "apply_discount",
+        targetEntityId: quoteId,
+        payload: { quoteId, discountPct, amountUsd, source: "cpq" },
+        idempotencyKey: key,
+        reversible: true,
+      });
+      if (!requiresApproval) {
+        const approvals = await setActionStatus(db, tenantId, action.id, "approved", {
+          approval: {
+            decision: "approved",
+            decidedBy: "cpq-auto",
+            at: new Date().toISOString(),
+            reason: `discount ${discountPct}% at or below ${DISCOUNT_APPROVAL_THRESHOLD_PCT}% threshold`,
+          },
+        });
+        if (approvals) action = approvals;
+      }
+      return { action, duplicate: false, requiresApproval };
+    });
+    return reply.status(outcome.duplicate ? 200 : 201).send(outcome);
+  });
+
+  app.post("/api/v1/cpq/route-for-approval", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { quoteId?: unknown; reason?: unknown; idempotencyKey?: unknown };
+    const quoteId = typeof body.quoteId === "string" && body.quoteId ? body.quoteId : null;
+    if (quoteId && !TenantId.safeParse(quoteId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "valid quoteId is required when provided" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      if (quoteId) {
+        const quote = await getEntity(db, tenantId, quoteId);
+        if (!quote || quote.entityType !== "quote") {
+          throw Object.assign(new Error("quote not found"), { statusCode: 400 });
+        }
+      }
+      const key =
+        typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()
+          ? body.idempotencyKey.trim()
+          : `cpq.route:${quoteId ?? "adhoc"}:${isoDate(new Date())}`;
+      const existing = await getActionByIdempotencyKey(db, tenantId, key);
+      if (existing) return { action: existing, duplicate: true };
+      const action = await createAction(db, {
+        tenantId,
+        type: "route_for_approval",
+        targetEntityId: quoteId,
+        payload: {
+          quoteId,
+          reason: typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "Routed for approval via CPQ layer",
+          source: "cpq",
+        },
+        idempotencyKey: key,
+        reversible: true,
+      });
+      return { action, duplicate: false };
+    });
+    return reply.status(outcome.duplicate ? 200 : 201).send(outcome);
+  });
+
+  /* ================= SSO (OIDC) ================= */
+
+  const ssoBaseUrl = () =>
+    (process.env.PUBLIC_BASE_URL ?? `http://localhost:${process.env.PORT ?? "3000"}`).replace(/\/+$/, "");
+
+  app.get("/api/v1/auth/sso/config", async () => {
+    const config = ssoConfigFromEnv(ssoBaseUrl());
+    return { enabled: Boolean(config), issuer: config?.issuer ?? null };
+  });
+
+  app.get("/api/v1/auth/sso/login", async (req, reply) => {
+    const config = ssoConfigFromEnv(ssoBaseUrl());
+    if (!config) {
+      return reply.status(503).send({ error: "sso_not_configured", message: "SSO is not configured on this deployment" });
+    }
+    const tenantName = ((req.query as { tenant?: string }).tenant ?? "").trim();
+    if (!tenantName) {
+      return reply.status(400).send({ error: "bad_request", message: "tenant query param is required" });
+    }
+    const tenant = await findTenantByName(adminPool, tenantName);
+    if (!tenant) {
+      return reply.status(404).send({ error: "not_found", message: "unknown workspace" });
+    }
+    const nonce = randomUUID();
+    const state = signSsoState({ tenantId: tenant.id, nonce });
+    return reply.redirect(buildAuthorizeUrl(config, state, nonce));
+  });
+
+  app.get("/api/v1/auth/sso/callback", async (req, reply) => {
+    const config = ssoConfigFromEnv(ssoBaseUrl());
+    if (!config) {
+      return reply.status(503).send({ error: "sso_not_configured", message: "SSO is not configured on this deployment" });
+    }
+    const q = req.query as { code?: string; state?: string; error?: string };
+    if (q.error || !q.code || !q.state) {
+      return reply.status(401).send({ error: "unauthorized", message: "SSO callback missing code/state" });
+    }
+    const state = verifySsoState(q.state);
+    if (!state) {
+      return reply.status(401).send({ error: "unauthorized", message: "invalid or expired SSO state" });
+    }
+    const tokenRes = await fetch(`${config.issuer}/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: q.code,
+        redirect_uri: config.redirectUri,
+        client_id: config.clientId,
+        client_secret: config.clientSecret,
+      }).toString(),
+    }).catch(() => null);
+    if (!tokenRes || !tokenRes.ok) {
+      return reply.status(401).send({ error: "unauthorized", message: "SSO token exchange failed" });
+    }
+    const tokenJson = (await tokenRes.json().catch(() => ({}))) as { id_token?: string };
+    if (!tokenJson.id_token) {
+      return reply.status(401).send({ error: "unauthorized", message: "IdP did not return an id_token" });
+    }
+    const jwksRes = await fetch(config.jwksUrl).catch(() => null);
+    if (!jwksRes || !jwksRes.ok) {
+      return reply.status(503).send({ error: "sso_jwks_unavailable", message: "could not load IdP signing keys" });
+    }
+    const jwks = (await jwksRes.json().catch(() => ({}))) as { keys?: Array<Record<string, unknown>> };
+    let claims;
+    try {
+      claims = verifyIdTokenRs256(tokenJson.id_token, jwks, {
+        issuer: config.issuer,
+        audience: config.clientId,
+        nonce: state.nonce,
+      });
+    } catch (err) {
+      return reply.status(401).send({
+        error: "unauthorized",
+        message: err instanceof Error ? err.message : "id_token verification failed",
+      });
+    }
+    const email = typeof claims.email === "string" ? claims.email.trim().toLowerCase() : "";
+    if (!email.includes("@")) {
+      return reply.status(401).send({ error: "unauthorized", message: "id_token has no email claim" });
+    }
+    const tenantId = state.tenantId;
+    let user = await adminPool.query<{ id: string; roles: string[]; token_version: number }>(
+      "SELECT id, roles, token_version FROM users WHERE tenant_id = $1 AND lower(email) = $2 LIMIT 1",
+      [tenantId, email],
+    );
+    let userRow = user.rows[0];
+    if (!userRow) {
+      const { plan } = await tenantPlanRow(tenantId);
+      const limit = planLimitsFor(plan).maxUsers;
+      if (limit !== null) {
+        const countRes = await adminPool.query<{ n: string }>(
+          "SELECT count(*)::text AS n FROM users WHERE tenant_id = $1",
+          [tenantId],
+        );
+        if (Number(countRes.rows[0]?.n ?? 0) >= limit) {
+          return reply.redirect("/login?sso_error=plan_limit");
+        }
+      }
+      const created = await createUser(adminPool, {
+        tenantId,
+        email,
+        passwordHash: await hashPassword(randomBytes(32).toString("hex")),
+        roles: rolesFromClaims(claims, config.defaultRole),
+      });
+      userRow = { id: created.id, roles: created.roles, token_version: created.tokenVersion };
+      void user;
+    }
+    const jwt = await signAccessToken({
+      tenantId,
+      userId: userRow.id,
+      roles: userRow.roles,
+      tokenVersion: userRow.token_version,
+    });
+    const fragment = new URLSearchParams({
+      token: jwt,
+      roles: userRow.roles.join(","),
+      email,
+    }).toString();
+    return reply.redirect(`/app#${fragment}`);
   });
 
   return app;

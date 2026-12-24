@@ -194,3 +194,15 @@ Ordered by dependency. Each task is one focused session, ≤5 files, with accept
   - Verify: v4 packs case; `packages/vertical-packs` tests
 - [x] K8: Integration suite parallelism — per-file tenant/email/seed-ID isolation for the 9 seed-sharing suites + migrate-once global setup + worker cap; suite passes in parallel (~30s vs ~254s serial)
   - Verify: `pnpm --filter @engine/server run test:integration` (default parallel) green on a fresh DB
+
+## Phase L — Vendor/partner portals, Einstein AI, CPQ layer, SSO (migrations 0037–0040)
+- [x] L1: Vendor portal — separate vendor users + server sessions (HS256 JWT, hashed session tokens), catalog (admin-created rows, vendor updates own price/stock/active), vendor invoices (submitted→approved→paid), purchase orders (sent→acknowledged→shipped→invoiced); `/vendor-portal` page
+  - Verify: v5 vendor case (ownership 404s, transition 409s, logout invalidates)
+- [x] L2: Partner portal — registration/login, deal registrations (admin approve creates + links a CRM deal), MDF lifecycle pending→approved→paid; `/partner-portal` page
+  - Verify: v5 partner case
+- [x] L3: Einstein AI — ai_scores table; heuristic lead scoring, win probability (intelligence scorer), next-best-action (intelligence ranker) with stored factors; latest-scores endpoint; batch compute; Forecast view AI card
+  - Verify: v5 einstein case; unit tests in `portal-ai.test.ts`
+- [x] L4: CPQ integration layer — per-tenant config (API key never returned), generate_quote / apply_discount (policy threshold auto-approve) / route_for_approval as idempotent action-runtime actions
+  - Verify: v5 cpq case
+- [x] L5: SSO (OIDC) — env-gated authorize/callback, RS256 id_token verification vs JWKS, signed state, find-or-create user (plan limit enforced), app JWT via fragment redirect; login page SSO button
+  - Verify: v5 SSO case against a mock IdP (JWKS + token endpoints); unit tests in `portal-ai.test.ts`

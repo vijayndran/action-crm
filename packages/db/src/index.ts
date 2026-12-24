@@ -26,4 +26,8 @@ export * from "./repos/chatter.js";
 export * from "./repos/territory.js";
 export * from "./repos/omnichannel.js";
 export * from "./repos/portalProfile.js";
+export * from "./repos/vendorPortal.js";
+export * from "./repos/partnerPortal.js";
+export * from "./repos/einstein.js";
+export * from "./repos/cpq.js";
 export { runMigrations } from "./migrate.js";

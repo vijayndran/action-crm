@@ -126,6 +126,7 @@ ${STYLE}
           <input id="mfa-code" name="mfaCode" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code" />
         </div>
         <button id="submit" type="submit">Sign in</button>
+        <button id="sso-login" type="button" class="secondary" onclick="var t = prompt('Workspace name:'); if (t) { window.location.href = '/api/v1/auth/sso/login?tenant=' + encodeURIComponent(t); }">Sign in with SSO</button>
         <p class="error" id="error" role="alert" hidden></p>
       </form>
       <p class="reset-link"><button type="button" class="linkish" id="reset-toggle">Forgot password?</button></p>
@@ -975,6 +976,502 @@ ${STYLE}
       status.textContent = err.message;
     }
   });
+</script>
+</body>
+</html>`;
+
+export const VENDOR_PORTAL_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Vendor Portal · Action CRM</title>
+<style>
+${STYLE}
+  .wrap { max-width: 760px; margin: 6vh auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 32px; }
+  h1 { font-size: 24px; margin: 0 0 8px; }
+  h2 { font-size: 18px; margin: 26px 0 8px; }
+  p { color: var(--muted); margin: 0 0 16px; }
+  label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 4px; }
+  input, select { width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
+  button { padding: 10px 16px; font-size: 14px; font-weight: 600; border: 0; border-radius: 8px; background: var(--primary); color: #fff; cursor: pointer; margin-top: 12px; }
+  button.outline { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; cursor: wait; }
+  table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+  th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); font-size: 14px; vertical-align: middle; }
+  td input { width: 90px; padding: 6px; margin-top: 0; }
+  .status { color: var(--muted); margin: 14px 0; }
+  .status.error { color: #b3261e; }
+  .status.ok { color: #137333; }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <h1>Vendor portal</h1>
+  <p>Manage your catalog, submit invoices, and track purchase orders for your customer workspace.</p>
+  <label for="vp-tenant">Workspace name</label>
+  <input id="vp-tenant" type="text" placeholder="Acme Sdn Bhd" />
+  <div id="vp-auth">
+    <h2>Sign in</h2>
+    <label for="vp-login-email">Email</label>
+    <input id="vp-login-email" type="email" autocomplete="username" />
+    <label for="vp-login-password">Password</label>
+    <input id="vp-login-password" type="password" autocomplete="current-password" />
+    <button type="button" id="vp-login-btn">Sign in</button>
+    <h2>Register as a vendor</h2>
+    <label for="vp-reg-email">Email</label>
+    <input id="vp-reg-email" type="email" autocomplete="username" />
+    <label for="vp-reg-password">Password (min 8 characters)</label>
+    <input id="vp-reg-password" type="password" autocomplete="new-password" />
+    <label for="vp-reg-company">Company name</label>
+    <input id="vp-reg-company" type="text" />
+    <label for="vp-reg-contact">Contact name</label>
+    <input id="vp-reg-contact" type="text" />
+    <button type="button" class="outline" id="vp-register-btn">Create vendor account</button>
+  </div>
+  <p class="status" id="vp-status" role="status"></p>
+  <div id="vp-app" hidden>
+    <p id="vp-who"></p>
+    <button type="button" class="outline" id="vp-logout-btn">Sign out</button>
+    <h2>My catalog</h2>
+    <p>Your products as listed by your customer. Edit price, stock, or active status and save.</p>
+    <table>
+      <thead><tr><th>SKU</th><th>Name</th><th>Price (USD)</th><th>Stock</th><th>Active</th><th></th></tr></thead>
+      <tbody id="vp-catalog"></tbody>
+    </table>
+    <h2>Submit an invoice</h2>
+    <label for="vp-inv-number">Invoice number</label>
+    <input id="vp-inv-number" type="text" placeholder="INV-1001" />
+    <label for="vp-inv-amount">Amount (USD)</label>
+    <input id="vp-inv-amount" type="number" min="0" step="0.01" />
+    <label for="vp-inv-due">Due date</label>
+    <input id="vp-inv-due" type="date" />
+    <button type="button" id="vp-inv-submit">Submit invoice</button>
+    <h2>My invoices</h2>
+    <div id="vp-invoices"></div>
+    <h2>Purchase orders</h2>
+    <div id="vp-pos"></div>
+  </div>
+</main>
+<script>
+  var tenantEl = document.getElementById("vp-tenant");
+  var statusEl = document.getElementById("vp-status");
+  var hdr = window.location.search.match(/[?&]tenant=([^&]+)/);
+  tenantEl.value = hdr ? decodeURIComponent(hdr[1]) : (localStorage.getItem("crm.portal.tenant") || "");
+  function setStatus(text, kind) {
+    statusEl.textContent = text || "";
+    statusEl.className = "status" + (kind ? " " + kind : "");
+  }
+  function money(v) { return v === null || v === undefined ? "—" : "$" + Number(v).toLocaleString("en-US"); }
+  async function vpApi(path, options) {
+    var opts = options || {};
+    var token = localStorage.getItem("crm.vendor.token") || "";
+    var sep = path.indexOf("?") === -1 ? "?" : "&";
+    var res = await fetch(path + sep + "tenant=" + encodeURIComponent(tenantEl.value.trim()), {
+      method: opts.method || "GET",
+      headers: Object.assign({ "Content-Type": "application/json" }, token ? { Authorization: "Bearer " + token } : {}),
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    });
+    var data = await res.json().catch(function () { return {}; });
+    if (!res.ok) throw new Error(data.message || "Request failed (" + res.status + ")");
+    return data;
+  }
+  function showApp(vendor) {
+    document.getElementById("vp-auth").hidden = true;
+    document.getElementById("vp-app").hidden = false;
+    document.getElementById("vp-who").textContent = vendor ? (vendor.companyName || vendor.email) : "";
+    loadCatalog();
+    loadInvoices();
+    loadPos();
+  }
+  function showAuth() {
+    document.getElementById("vp-auth").hidden = false;
+    document.getElementById("vp-app").hidden = true;
+  }
+  async function loadCatalog() {
+    var tbody = document.getElementById("vp-catalog");
+    tbody.innerHTML = "";
+    try {
+      var data = await vpApi("/api/v1/vendor/catalog");
+      var rows = data.products || [];
+      if (!rows.length) {
+        var tr = document.createElement("tr");
+        var td = document.createElement("td");
+        td.colSpan = 6;
+        td.textContent = "No catalog products yet — your customer assigns products to you.";
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }
+      rows.forEach(function (p) {
+        var tr = document.createElement("tr");
+        var skuTd = document.createElement("td"); skuTd.textContent = p.sku; tr.appendChild(skuTd);
+        var nameTd = document.createElement("td"); nameTd.textContent = p.name; tr.appendChild(nameTd);
+        var priceTd = document.createElement("td");
+        var priceIn = document.createElement("input"); priceIn.type = "number"; priceIn.step = "0.01"; priceIn.value = p.priceUsd; priceIn.setAttribute("aria-label", "Price for " + p.sku);
+        priceTd.appendChild(priceIn); tr.appendChild(priceTd);
+        var stockTd = document.createElement("td");
+        var stockIn = document.createElement("input"); stockIn.type = "number"; stockIn.value = p.inventoryCount; stockIn.setAttribute("aria-label", "Stock for " + p.sku);
+        stockTd.appendChild(stockIn); tr.appendChild(stockTd);
+        var activeTd = document.createElement("td");
+        var activeIn = document.createElement("input"); activeIn.type = "checkbox"; activeIn.checked = p.active; activeIn.setAttribute("aria-label", "Active for " + p.sku);
+        activeTd.appendChild(activeIn); tr.appendChild(activeTd);
+        var saveTd = document.createElement("td");
+        var save = document.createElement("button"); save.type = "button"; save.textContent = "Save";
+        save.addEventListener("click", async function () {
+          save.disabled = true;
+          try {
+            await vpApi("/api/v1/vendor/catalog/" + encodeURIComponent(p.id), {
+              method: "PATCH",
+              body: { priceUsd: Number(priceIn.value), inventoryCount: Number(stockIn.value), active: activeIn.checked },
+            });
+            setStatus("Catalog updated.", "ok");
+            loadCatalog();
+          } catch (err) {
+            save.disabled = false;
+            setStatus(err.message, "error");
+          }
+        });
+        saveTd.appendChild(save); tr.appendChild(saveTd);
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      setStatus(err.message, "error");
+    }
+  }
+  async function loadInvoices() {
+    var el = document.getElementById("vp-invoices");
+    el.innerHTML = "";
+    try {
+      var data = await vpApi("/api/v1/vendor/invoices");
+      var rows = data.invoices || [];
+      if (!rows.length) { el.textContent = "No invoices submitted yet."; return; }
+      rows.forEach(function (i) {
+        var p = document.createElement("p");
+        p.textContent = i.invoiceNumber + " · " + money(i.amountUsd) + " · " + i.status + (i.dueDate ? " · due " + i.dueDate : "");
+        el.appendChild(p);
+      });
+    } catch (err) {
+      el.textContent = err.message;
+    }
+  }
+  async function loadPos() {
+    var el = document.getElementById("vp-pos");
+    el.innerHTML = "";
+    try {
+      var data = await vpApi("/api/v1/vendor/purchase-orders");
+      var rows = data.purchaseOrders || [];
+      if (!rows.length) { el.textContent = "No purchase orders yet."; return; }
+      rows.forEach(function (po) {
+        var p = document.createElement("p");
+        p.textContent = po.poNumber + " · " + money(po.totalUsd) + " · " + po.status + (po.trackingNumber ? " · tracking " + po.trackingNumber : "");
+        el.appendChild(p);
+        var next = po.status === "sent" ? "acknowledge" : po.status === "acknowledged" ? "shipped" : po.status === "shipped" ? "invoiced" : null;
+        if (next) {
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "outline";
+          btn.textContent = next === "acknowledged" ? "Acknowledge receipt" : next === "shipped" ? "Mark shipped" : "Mark invoiced";
+          btn.addEventListener("click", async function () {
+            btn.disabled = true;
+            try {
+              await vpApi("/api/v1/vendor/purchase-orders/" + po.id, { method: "PATCH", body: { status: next } });
+              loadPos();
+            } catch (err) {
+              btn.disabled = false;
+              setStatus(err.message, "error");
+            }
+          });
+          el.appendChild(btn);
+        }
+      });
+    } catch (err) {
+      el.textContent = err.message;
+    }
+  }
+  async function afterLogin() {
+    localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
+    try {
+      var data = await vpApi("/api/v1/vendor/auth/me");
+      setStatus("");
+      showApp(data.vendor);
+    } catch (err) {
+      localStorage.removeItem("crm.vendor.token");
+      showAuth();
+      setStatus(err.message, "error");
+    }
+  }
+  document.getElementById("vp-login-btn").addEventListener("click", async function () {
+    try {
+      localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
+      var data = await vpApi("/api/v1/vendor/auth/login", {
+        method: "POST",
+        body: { email: document.getElementById("vp-login-email").value.trim(), password: document.getElementById("vp-login-password").value },
+      });
+      localStorage.setItem("crm.vendor.token", data.token);
+      setStatus("Signed in.", "ok");
+      showApp(data.vendor);
+    } catch (err) {
+      setStatus(err.message, "error");
+    }
+  });
+  document.getElementById("vp-register-btn").addEventListener("click", async function () {
+    try {
+      localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
+      await vpApi("/api/v1/vendor/auth/register", {
+        method: "POST",
+        body: {
+          email: document.getElementById("vp-reg-email").value.trim(),
+          password: document.getElementById("vp-reg-password").value,
+          companyName: document.getElementById("vp-reg-company").value.trim(),
+          contactName: document.getElementById("vp-reg-contact").value.trim() || undefined,
+        },
+      });
+      setStatus("Vendor account created — sign in above.", "ok");
+    } catch (err) {
+      setStatus(err.message, "error");
+    }
+  });
+  document.getElementById("vp-logout-btn").addEventListener("click", async function () {
+    try { await vpApi("/api/v1/vendor/auth/logout", { method: "POST" }); } catch (e) { /* session may already be gone */ }
+    localStorage.removeItem("crm.vendor.token");
+    showAuth();
+  });
+  document.getElementById("vp-inv-submit").addEventListener("click", async function () {
+    try {
+      await vpApi("/api/v1/vendor/invoices", {
+        method: "POST",
+        body: {
+          invoiceNumber: document.getElementById("vp-inv-number").value.trim(),
+          amountUsd: Number(document.getElementById("vp-inv-amount").value || 0),
+          dueDate: document.getElementById("vp-inv-due").value || undefined,
+        },
+      });
+      setStatus("Invoice submitted.", "ok");
+      loadInvoices();
+    } catch (err) {
+      setStatus(err.message, "error");
+    }
+  });
+  if (localStorage.getItem("crm.vendor.token")) afterLogin();
+</script>
+</body>
+</html>`;
+
+export const PARTNER_PORTAL_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Partner Portal · Action CRM</title>
+<style>
+${STYLE}
+  .wrap { max-width: 760px; margin: 6vh auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 32px; }
+  h1 { font-size: 24px; margin: 0 0 8px; }
+  h2 { font-size: 18px; margin: 26px 0 8px; }
+  p { color: var(--muted); margin: 0 0 16px; }
+  label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 4px; }
+  input, select { width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
+  button { padding: 10px 16px; font-size: 14px; font-weight: 600; border: 0; border-radius: 8px; background: var(--primary); color: #fff; cursor: pointer; margin-top: 12px; }
+  button.outline { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+  .status { color: var(--muted); margin: 14px 0; }
+  .status.error { color: #b3261e; }
+  .status.ok { color: #137333; }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <h1>Partner portal</h1>
+  <p>Register deals you sourced and request market development funds (MDF).</p>
+  <label for="pp2-tenant">Workspace name</label>
+  <input id="pp2-tenant" type="text" placeholder="Acme Sdn Bhd" />
+  <div id="pp2-auth">
+    <h2>Sign in</h2>
+    <label for="pp2-login-email">Email</label>
+    <input id="pp2-login-email" type="email" autocomplete="username" />
+    <label for="pp2-login-password">Password</label>
+    <input id="pp2-login-password" type="password" autocomplete="current-password" />
+    <button type="button" id="pp2-login-btn">Sign in</button>
+    <h2>Register as a partner</h2>
+    <label for="pp2-reg-company">Company name</label>
+    <input id="pp2-reg-company" type="text" />
+    <label for="pp2-reg-contact">Contact name</label>
+    <input id="pp2-reg-contact" type="text" />
+    <label for="pp2-reg-email">Email</label>
+    <input id="pp2-reg-email" type="email" autocomplete="username" />
+    <label for="pp2-reg-password">Password (min 8 characters)</label>
+    <input id="pp2-reg-password" type="password" autocomplete="new-password" />
+    <label for="pp2-reg-tier">Tier</label>
+    <select id="pp2-reg-tier"><option value="bronze">Bronze</option><option value="silver">Silver</option><option value="gold">Gold</option></select>
+    <button type="button" class="outline" id="pp2-register-btn">Create partner account</button>
+  </div>
+  <p class="status" id="pp2-status" role="status"></p>
+  <div id="pp2-app" hidden>
+    <p id="pp2-who"></p>
+    <button type="button" class="outline" id="pp2-logout-btn">Sign out</button>
+    <h2>Register a deal</h2>
+    <label for="pp2-deal-name">Deal name</label>
+    <input id="pp2-deal-name" type="text" placeholder="Acme expansion" />
+    <label for="pp2-deal-account">Account name</label>
+    <input id="pp2-deal-account" type="text" />
+    <label for="pp2-deal-amount">Expected amount (USD)</label>
+    <input id="pp2-deal-amount" type="number" min="0" step="0.01" />
+    <button type="button" id="pp2-deal-submit">Register deal</button>
+    <h2>My deal registrations</h2>
+    <div id="pp2-deals"></div>
+    <h2>Request MDF</h2>
+    <label for="pp2-mdf-amount">Amount (USD)</label>
+    <input id="pp2-mdf-amount" type="number" min="0" step="0.01" />
+    <label for="pp2-mdf-purpose">Purpose</label>
+    <input id="pp2-mdf-purpose" type="text" placeholder="Joint webinar" />
+    <button type="button" id="pp2-mdf-submit">Request funds</button>
+    <h2>My MDF requests</h2>
+    <div id="pp2-mdf-list"></div>
+  </div>
+</main>
+<script>
+  var tenantEl = document.getElementById("pp2-tenant");
+  var statusEl = document.getElementById("pp2-status");
+  var hdr = window.location.search.match(/[?&]tenant=([^&]+)/);
+  tenantEl.value = hdr ? decodeURIComponent(hdr[1]) : (localStorage.getItem("crm.portal.tenant") || "");
+  function setStatus(text, kind) {
+    statusEl.textContent = text || "";
+    statusEl.className = "status" + (kind ? " " + kind : "");
+  }
+  function money(v) { return v === null || v === undefined ? "—" : "$" + Number(v).toLocaleString("en-US"); }
+  async function ppApi(path, options) {
+    var opts = options || {};
+    var token = localStorage.getItem("crm.partner.token") || "";
+    var sep = path.indexOf("?") === -1 ? "?" : "&";
+    var res = await fetch(path + sep + "tenant=" + encodeURIComponent(tenantEl.value.trim()), {
+      method: opts.method || "GET",
+      headers: Object.assign({ "Content-Type": "application/json" }, token ? { Authorization: "Bearer " + token } : {}),
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    });
+    var data = await res.json().catch(function () { return {}; });
+    if (!res.ok) throw new Error(data.message || "Request failed (" + res.status + ")");
+    return data;
+  }
+  function showApp(partner) {
+    document.getElementById("pp2-auth").hidden = true;
+    document.getElementById("pp2-app").hidden = false;
+    document.getElementById("pp2-who").textContent = partner ? (partner.companyName + " (" + partner.tier + ")") : "";
+    loadPartnerDeals();
+    loadPartnerMdf();
+  }
+  function showAuth() {
+    document.getElementById("pp2-auth").hidden = false;
+    document.getElementById("pp2-app").hidden = true;
+  }
+  async function loadPartnerDeals() {
+    var el = document.getElementById("pp2-deals");
+    el.innerHTML = "";
+    try {
+      var data = await ppApi("/api/v1/partner/deals");
+      var rows = data.deals || [];
+      if (!rows.length) { el.textContent = "No deal registrations yet."; return; }
+      rows.forEach(function (d) {
+        var p = document.createElement("p");
+        p.textContent = d.dealName + " · " + money(d.expectedAmountUsd) + " · " + d.status + (d.crmDealId ? " · linked" : "");
+        el.appendChild(p);
+      });
+    } catch (err) { el.textContent = err.message; }
+  }
+  async function loadPartnerMdf() {
+    var el = document.getElementById("pp2-mdf-list");
+    el.innerHTML = "";
+    try {
+      var data = await ppApi("/api/v1/partner/mdf");
+      var rows = data.mdf || [];
+      if (!rows.length) { el.textContent = "No MDF requests yet."; return; }
+      rows.forEach(function (m) {
+        var p = document.createElement("p");
+        p.textContent = m.purpose + " · " + money(m.amountUsd) + " · " + m.status;
+        el.appendChild(p);
+      });
+    } catch (err) { el.textContent = err.message; }
+  }
+  async function afterLogin() {
+    localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
+    try {
+      var data = await ppApi("/api/v1/partner/auth/me");
+      setStatus("");
+      showApp(data.partner);
+    } catch (err) {
+      localStorage.removeItem("crm.partner.token");
+      showAuth();
+      setStatus(err.message, "error");
+    }
+  }
+  document.getElementById("pp2-login-btn").addEventListener("click", async function () {
+    try {
+      localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
+      var data = await ppApi("/api/v1/partner/auth/login", {
+        method: "POST",
+        body: { email: document.getElementById("pp2-login-email").value.trim(), password: document.getElementById("pp2-login-password").value },
+      });
+      localStorage.setItem("crm.partner.token", data.token);
+      setStatus("Signed in.", "ok");
+      showApp(data.partner);
+    } catch (err) {
+      setStatus(err.message, "error");
+    }
+  });
+  document.getElementById("pp2-register-btn").addEventListener("click", async function () {
+    try {
+      localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
+      await ppApi("/api/v1/partner/auth/register", {
+        method: "POST",
+        body: {
+          companyName: document.getElementById("pp2-reg-company").value.trim(),
+          contactName: document.getElementById("pp2-reg-contact").value.trim() || undefined,
+          email: document.getElementById("pp2-reg-email").value.trim(),
+          password: document.getElementById("pp2-reg-password").value,
+          tier: document.getElementById("pp2-reg-tier").value,
+        },
+      });
+      setStatus("Partner account created — sign in above.", "ok");
+    } catch (err) {
+      setStatus(err.message, "error");
+    }
+  });
+  document.getElementById("pp2-logout-btn").addEventListener("click", async function () {
+    try { await ppApi("/api/v1/partner/auth/logout", { method: "POST" }); } catch (e) { /* session may already be gone */ }
+    localStorage.removeItem("crm.partner.token");
+    showAuth();
+  });
+  document.getElementById("pp2-deal-submit").addEventListener("click", async function () {
+    try {
+      await ppApi("/api/v1/partner/deals", {
+        method: "POST",
+        body: {
+          dealName: document.getElementById("pp2-deal-name").value.trim(),
+          accountName: document.getElementById("pp2-deal-account").value.trim() || undefined,
+          expectedAmountUsd: Number(document.getElementById("pp2-deal-amount").value || 0),
+        },
+      });
+      setStatus("Deal registered.", "ok");
+      loadPartnerDeals();
+    } catch (err) {
+      setStatus(err.message, "error");
+    }
+  });
+  document.getElementById("pp2-mdf-submit").addEventListener("click", async function () {
+    try {
+      await ppApi("/api/v1/partner/mdf", {
+        method: "POST",
+        body: {
+          amountUsd: Number(document.getElementById("pp2-mdf-amount").value || 0),
+          purpose: document.getElementById("pp2-mdf-purpose").value.trim(),
+        },
+      });
+      setStatus("MDF requested.", "ok");
+      loadPartnerMdf();
+    } catch (err) {
+      setStatus(err.message, "error");
+    }
+  });
+  if (localStorage.getItem("crm.partner.token")) afterLogin();
 </script>
 </body>
 </html>`;
@@ -2470,6 +2967,14 @@ ${STYLE}
         <caption>Deals needing attention, worst health first</caption>
         <thead><tr><th scope="col">Deal</th><th scope="col">Stage</th><th scope="col">Amount</th><th scope="col">Health</th><th scope="col">Risk</th><th scope="col">Top factors</th></tr></thead>
         <tbody id="atrisk-rows"></tbody>
+      </table>
+    </section>
+    <section class="record-card" aria-labelledby="ai-scores-title">
+      <div class="record-head"><h2 id="ai-scores-title">AI scores (Einstein)</h2></div>
+      <table class="fields accounts-table">
+        <caption>Most recent lead, win-probability, and next-best-action scores</caption>
+        <thead><tr><th scope="col">Entity</th><th scope="col">Type</th><th scope="col">Score</th><th scope="col">Computed</th></tr></thead>
+        <tbody id="ai-rows"></tbody>
       </table>
     </section>
   </section>
@@ -4432,6 +4937,20 @@ ${STYLE}
   </div>
 </div>
 <script>
+  try {
+    var hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+    var hashToken = hashParams.get("token");
+    if (hashToken) {
+      localStorage.setItem("actioncrm.token", hashToken);
+      if (hashParams.get("roles")) {
+        localStorage.setItem("actioncrm.roles", JSON.stringify(hashParams.get("roles").split(",")));
+      }
+      if (hashParams.get("email")) {
+        localStorage.setItem("actioncrm.email", decodeURIComponent(hashParams.get("email")));
+      }
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+  } catch (e) { /* SSO fragment handling is best-effort */ }
   var token = localStorage.getItem("actioncrm.token");
   if (!token) { window.location.href = "/login"; }
   var roles = [];
@@ -11284,11 +11803,13 @@ ${STYLE}
         api("/api/v1/forecast/attainment?period=" + period),
         api("/api/v1/revenue/at-risk?limit=20"),
         api("/api/v1/revenue/forecast-risk"),
+        api("/api/v1/einstein/scores?limit=10").catch(function () { return { scores: [] }; }),
       ]);
       var pipe = settled[0];
       var att = settled[1];
       var risk = settled[2];
       var frisk = settled[3];
+      var aiScores = settled[4];
       document.getElementById("fk-weighted").textContent = fmtMoney(pipe.weightedUsd || 0);
       document.getElementById("fk-weighted-foot").textContent = pipe.label ? "Period " + pipe.label + " · amount × stage probability" : "Amount × stage probability";
       document.getElementById("fk-pipeline").textContent = fmtMoney(pipe.pipelineUsd || 0);
@@ -11352,6 +11873,24 @@ ${STYLE}
         var factorLabels = (d.factors || []).slice(0, 3).map(function (f) { return f.label; }).join("; ");
         tr.appendChild(el("td", "acct-meta", factorLabels || "—"));
         riskBody.appendChild(tr);
+      });
+      var aiBody = document.getElementById("ai-rows");
+      aiBody.innerHTML = "";
+      var aiList = (aiScores && aiScores.scores) || [];
+      if (!aiList.length) {
+        var aiEmpty = document.createElement("tr");
+        var aiEmptyTd = el("td", null, "No AI scores computed yet — score a lead or deal from the Einstein endpoints.");
+        aiEmptyTd.colSpan = 4;
+        aiEmpty.appendChild(aiEmptyTd);
+        aiBody.appendChild(aiEmpty);
+      }
+      aiList.forEach(function (s) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-meta", s.entityType + " " + String(s.entityId).slice(0, 8) + "…"));
+        tr.appendChild(el("td", null, s.scoreType));
+        tr.appendChild(el("td", null, String(Math.round(Number(s.score)))));
+        tr.appendChild(el("td", "acct-meta", fmtDate(s.computedAt)));
+        aiBody.appendChild(tr);
       });
     } catch (err) {
       status.textContent = "Could not load forecast. " + err.message;
