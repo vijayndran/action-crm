@@ -34,4 +34,5 @@ export * from "./repos/shares.js";
 export * from "./repos/portalExtras.js";
 export * from "./repos/portalUsers.js";
 export * from "./repos/securityGroups.js";
+export * from "./repos/refreshTokens.js";
 export { runMigrations } from "./migrate.js";

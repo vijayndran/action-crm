@@ -249,11 +249,122 @@ export const FIELD_SERVICE_PACK: VerticalPack = {
   terminology: { deal: "Job", account: "Site" },
 };
 
+export const DISTRIBUTION_PACK: VerticalPack = {
+  id: "distribution",
+  name: "Distribution & Wholesale",
+  stagePipeline: B2B_SAAS_STAGE_PIPELINE,
+  actionTypes: [
+    "send_email",
+    "book_meeting",
+    "generate_quote",
+    "follow_up",
+    "reorder_reminder",
+    "credit_review",
+    "bulk_quote",
+  ],
+  discountMatrix: [
+    { maxDiscountPct: 5, approver: "seller" },
+    { maxDiscountPct: 15, approver: "approver" },
+    { maxDiscountPct: 100, approver: "admin" },
+  ],
+  fields: [
+    { entityType: "deal", key: "stage", type: "enum", required: true, options: B2B_SAAS_STAGE_PIPELINE },
+    { entityType: "deal", key: "amountUsd", type: "currency" },
+    { entityType: "deal", key: "marginPct", type: "number" },
+    { entityType: "deal", key: "caseQuantity", type: "number" },
+    { entityType: "deal", key: "lastOrderDate", type: "date" },
+    { entityType: "account", key: "distributorTier", type: "enum", options: ["retail", "wholesale", "master"] },
+    { entityType: "account", key: "paymentTerms", type: "enum", options: ["net15", "net30", "net60"] },
+    { entityType: "account", key: "creditLimitUsd", type: "currency" },
+    { entityType: "person", key: "title", type: "text" },
+  ],
+  suggestionRules: [
+    { action: "reorder_reminder", when: { field: "lastOrderDate", withinDays: 30 }, reason: "Last order was {days} days ago — reorder window", weight: 0.6 },
+    { action: "credit_review", when: { field: "creditLimitUsd", lte: 10000 }, reason: "Credit limit is at or under $10,000 — review before large orders", weight: 0.5 },
+  ],
+  terminology: { deal: "Order", account: "Account" },
+};
+
+export const HEALTHCARE_PACK: VerticalPack = {
+  id: "healthcare",
+  name: "Healthcare Providers",
+  stagePipeline: B2B_SAAS_STAGE_PIPELINE,
+  actionTypes: [
+    "send_email",
+    "book_meeting",
+    "generate_quote",
+    "follow_up",
+    "credential_renewal",
+    "compliance_review",
+    "escalate_risk",
+  ],
+  discountMatrix: [
+    { maxDiscountPct: 5, approver: "seller" },
+    { maxDiscountPct: 15, approver: "approver" },
+    { maxDiscountPct: 100, approver: "admin" },
+  ],
+  fields: [
+    { entityType: "deal", key: "stage", type: "enum", required: true, options: B2B_SAAS_STAGE_PIPELINE },
+    { entityType: "deal", key: "amountUsd", type: "currency" },
+    { entityType: "deal", key: "caseVolumeUsd", type: "currency" },
+    { entityType: "deal", key: "patientCount", type: "number" },
+    { entityType: "deal", key: "complianceReview", type: "enum", options: ["none", "requested", "approved"] },
+    { entityType: "account", key: "facilityType", type: "enum", options: ["hospital", "clinic", "pharmacy", "payer"] },
+    { entityType: "account", key: "credentialStatus", type: "enum", options: ["pending", "verified", "suspended"] },
+    { entityType: "account", key: "credentialExpiryDate", type: "date" },
+    { entityType: "person", key: "title", type: "text" },
+  ],
+  suggestionRules: [
+    { action: "credential_renewal", when: { field: "credentialExpiryDate", withinDays: 60 }, reason: "Credentials expire in {days} days", weight: 0.75 },
+    { action: "compliance_review", when: { field: "complianceReview", equals: "requested" }, reason: "Compliance review requested", weight: 0.6 },
+  ],
+  terminology: { deal: "Case", account: "Facility" },
+};
+
+export const LOGISTICS_PACK: VerticalPack = {
+  id: "logistics",
+  name: "Logistics & Freight",
+  stagePipeline: B2B_SAAS_STAGE_PIPELINE,
+  actionTypes: [
+    "send_email",
+    "book_meeting",
+    "generate_quote",
+    "follow_up",
+    "book_shipment",
+    "track_shipment",
+    "renewal_quote",
+  ],
+  discountMatrix: [
+    { maxDiscountPct: 10, approver: "seller" },
+    { maxDiscountPct: 20, approver: "approver" },
+    { maxDiscountPct: 100, approver: "admin" },
+  ],
+  fields: [
+    { entityType: "deal", key: "stage", type: "enum", required: true, options: B2B_SAAS_STAGE_PIPELINE },
+    { entityType: "deal", key: "amountUsd", type: "currency" },
+    { entityType: "deal", key: "laneOrigin", type: "text" },
+    { entityType: "deal", key: "laneDestination", type: "text" },
+    { entityType: "deal", key: "shipmentCount", type: "number" },
+    { entityType: "deal", key: "serviceLevel", type: "enum", options: ["standard", "express", "freight"] },
+    { entityType: "deal", key: "nextShipmentDate", type: "date" },
+    { entityType: "account", key: "carrierTier", type: "enum", options: ["standard", "preferred", "strategic"] },
+    { entityType: "person", key: "title", type: "text" },
+  ],
+  suggestionRules: [
+    { action: "book_shipment", when: { field: "nextShipmentDate", withinDays: 7 }, reason: "Next shipment due in {days} days", weight: 0.7 },
+    { action: "follow_up", when: { field: "serviceLevel", equals: "express" }, reason: "Express lane — confirm capacity", weight: 0.5 },
+  ],
+  terminology: { deal: "Shipment", account: "Shipper" },
+};
+
 const PACKS = new Map<string, VerticalPack>([
   [B2B_SAAS_PACK.id, B2B_SAAS_PACK],
   [AGENCY_PACK.id, AGENCY_PACK],
   [FINTECH_PACK.id, FINTECH_PACK],
   [FIELD_SERVICE_PACK.id, FIELD_SERVICE_PACK],
+  [DISTRIBUTION_PACK.id, DISTRIBUTION_PACK],
+  [HEALTHCARE_PACK.id, HEALTHCARE_PACK],
+  [LOGISTICS_PACK.id, LOGISTICS_PACK],
 ]);
 
 export function getPack(id: string): VerticalPack {

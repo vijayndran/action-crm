@@ -20,6 +20,7 @@ export const EntityType = z.enum([
   "quote",
   "project",
   "task",
+  "work_order",
 ]);
 export type EntityType = z.infer<typeof EntityType>;
 

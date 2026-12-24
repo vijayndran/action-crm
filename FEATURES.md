@@ -75,6 +75,8 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Portal quote signing + document control | Built | Typed-name signatures recorded per quote; document download logging, expiry filtering/enforcement (410) |
 | Record shares + inbound sync | Built | Additive per-record user shares (CRUD + shared-with-me); key-authenticated inbound upsert by external source/id (`CRM_SYNC_KEY`, tenant via portal param) |
 | CPQ HTTP routing | Built | Per-tenant external CPQ endpoint from config (falls back to mock when unset); tenant resolved from the quoted deal |
+| Refresh tokens (rotating, reuse-detecting) | Built | Login/signup/SSO issue 30-day refresh tokens (hashed at rest); rotation on use; replay of a rotated token revokes all user tokens; password change/reset revokes all |
+| Field-service work orders | Built | Work-order entity with technician scheduling, double-booking conflict detection (409 with conflicting id), status lifecycle, dispatch-by-day grouping, calendar integration, `#workorders` view |
 | Campaign send throttle | Built | Optional per-minute cap per campaign; approval sends up to the rolling-minute allowance and defers the rest (re-approve to continue) |
 | Projects & tasks | Built | Project/task entities with status/priority/assignee/due dates; project detail aggregates task counts |
 | Calendar | Built | Month aggregation across activities, case dues, task dues, and expected deal closes |
@@ -132,7 +134,7 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | B2B SaaS pack | Built | Seats, renewal date, MRR, churn risk, plan tier, ARR; renewal_quote + churn_save actions; discount approval matrix |
 | UAV / field services demo tenant | Built | AeroSpan Drones: 5,000 accounts, 5,543 deals, territories, fleet products |
 | Renewal War Room | Built | Renewal window KPIs, blockers, stakeholder playbook, escalation actions |
-| Vertical packs beyond B2B SaaS | Partial | Agency, Fintech & Insurance, and Field Service packs defined, tested, and tenant-selectable (`PUT /api/v1/admin/pack`); distribution/healthcare/logistics packs not yet defined |
+| Vertical packs beyond B2B SaaS | Built | Agency, Fintech & Insurance, Field Service, Distribution, Healthcare, and Logistics packs defined, tested, and tenant-selectable (`PUT /api/v1/admin/pack`) |
 
 ## 5. Workspace-admin specific (the SaaS customer's admin)
 
@@ -153,7 +155,7 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 
 | Feature | Status | Notes |
 |---|---|---|
-| Migrations harness | Built | 43 migrations |
+| Migrations harness | Built | 44 migrations |
 | Deterministic demo seeding | Built | scripts/seed-uav-tenant.mjs |
 | Structured logging (LOG_LEVEL) | Built | Silent in tests |
 | Process metrics endpoint (/metrics) | Built | Request/error/latency counters per route |
@@ -162,7 +164,7 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Tenant provisioning / self-signup | Built | `/api/v1/auth/signup` creates a trial workspace + admin; admins add team via `POST /api/v1/users` |
 | Billing / subscription management / plan enforcement | Partial | Plan limits enforced (users/webhooks); customer subscription tracking built; payment collection not integrated |
 | SSO / SAML | Built | OIDC + SAML 2.0 SP both env-gated; signature verification enforced with IdP cert (unsigned mode is dev-only) |
-| Token revocation / refresh tokens | Partial | Token-version revocation built (migration 0020); no refresh-token flow |
+| Token revocation / refresh tokens | Built | Token-version revocation (migration 0020) + rotating refresh tokens with reuse detection (migration 0044); SPA auto-refreshes on 401 |
 | API rate limiting beyond login | Built | Per tenant+IP fixed window on `/api/v1/*` (`RATE_LIMIT_MAX`/`RATE_LIMIT_WINDOW_MS`) |
 | Backups / retention policy tooling | Gap |
 

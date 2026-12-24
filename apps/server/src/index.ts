@@ -159,6 +159,10 @@ import {
   addGroupMember,
   removeGroupMember,
   isUserInGroup,
+  createRefreshToken,
+  findRefreshTokenByHash,
+  revokeRefreshToken,
+  revokeAllUserRefreshTokens,
   type KnowledgeStatus,
   createVendorUser,
   findVendorSecurityByEmail,
@@ -1626,6 +1630,18 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     });
   }
 
+  /** Issue a rotating refresh token (plaintext returned once, hash stored). */
+  async function issueRefreshToken(tenantId: string, userId: string): Promise<string> {
+    const plaintext = randomBytes(32).toString("hex");
+    await createRefreshToken(adminPool, {
+      tenantId,
+      userId,
+      tokenHash: createHash("sha256").update(plaintext).digest("hex"),
+      expiresAt: new Date(Date.now() + 30 * 86_400_000),
+    });
+    return plaintext;
+  }
+
   /** Shared portal login completion: MFA challenge or full session token. */
   async function issuePortalSession(
     db: Queryable,
@@ -1997,6 +2013,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       routePath.startsWith("/api/v1/vendor/") ||
       routePath.startsWith("/api/v1/partner/") ||
       routePath.startsWith("/api/v1/auth/sso/") ||
+      routePath === "/api/v1/auth/refresh" ||
+      routePath === "/api/v1/auth/logout" ||
       routePath.startsWith("/api/v1/auth/saml/") ||
       routePath.startsWith("/api/v1/integrations/sync/") ||
       routePath.startsWith("/portal") ||
@@ -2902,8 +2920,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       roles: user.roles,
       tokenVersion: user.tokenVersion,
     });
+    const refreshToken = await issueRefreshToken(user.tenantId, user.id);
     return {
       token,
+      refreshToken,
       tenantId: user.tenantId,
       locale,
       localeProfile,
@@ -2968,8 +2988,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       roles: user.roles,
       tokenVersion: user.tokenVersion,
     });
+    const refreshToken = await issueRefreshToken(tenantId, user.id);
     return reply.status(201).send({
       token,
+      refreshToken,
       tenantId,
       locale: "MY",
       localeProfile,
@@ -3031,11 +3053,65 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       `UPDATE users SET password_hash = $1, token_version = token_version + 1 WHERE id = $2`,
       [passwordHash, row.user_id],
     );
+    const ownerRow = await adminPool.query<{ tenant_id: string }>(
+      "SELECT tenant_id FROM users WHERE id = $1",
+      [row.user_id],
+    );
+    if (ownerRow.rows[0]) {
+      await revokeAllUserRefreshTokens(adminPool, ownerRow.rows[0].tenant_id, row.user_id);
+    }
     await adminPool.query(
       `DELETE FROM login_attempts WHERE email = (SELECT lower(email) FROM users WHERE id = $1)`,
       [row.user_id],
     );
     return { ok: true };
+  });
+
+  app.post("/api/v1/auth/refresh", async (req, reply) => {
+    const body = (req.body ?? {}) as { refreshToken?: unknown };
+    const presented = typeof body.refreshToken === "string" ? body.refreshToken : "";
+    if (!presented) {
+      return reply.status(400).send({ error: "bad_request", message: "refreshToken is required" });
+    }
+    const hash = createHash("sha256").update(presented).digest("hex");
+    const record = await findRefreshTokenByHash(adminPool, hash);
+    if (!record) {
+      return reply.status(401).send({ error: "unauthorized", message: "invalid refresh token" });
+    }
+    if (record.revokedAt) {
+      // Reuse of a rotated/revoked token: treat as theft, kill every session token.
+      await revokeAllUserRefreshTokens(adminPool, record.tenantId, record.userId);
+      return reply.status(401).send({ error: "unauthorized", message: "refresh token reuse detected; sign in again" });
+    }
+    if (new Date(record.expiresAt).getTime() <= Date.now()) {
+      return reply.status(401).send({ error: "unauthorized", message: "refresh token expired" });
+    }
+    const userRes = await adminPool.query<{ id: string; roles: string[]; token_version: number; tenant_id: string }>(
+      "SELECT id, roles, token_version, tenant_id FROM users WHERE id = $1 AND tenant_id = $2",
+      [record.userId, record.tenantId],
+    );
+    const user = userRes.rows[0];
+    if (!user) {
+      return reply.status(401).send({ error: "unauthorized", message: "user no longer exists" });
+    }
+    await revokeRefreshToken(adminPool, hash);
+    const token = await signAccessToken({
+      tenantId: user.tenant_id,
+      userId: user.id,
+      roles: user.roles,
+      tokenVersion: user.token_version,
+    });
+    const refreshToken = await issueRefreshToken(user.tenant_id, user.id);
+    return { token, refreshToken, tenantId: user.tenant_id };
+  });
+
+  app.post("/api/v1/auth/logout", async (req) => {
+    const body = (req.body ?? {}) as { refreshToken?: unknown };
+    const presented = typeof body.refreshToken === "string" ? body.refreshToken : "";
+    if (presented) {
+      await revokeRefreshToken(adminPool, createHash("sha256").update(presented).digest("hex"));
+    }
+    return { loggedOut: true };
   });
 
   app.get("/api/v1/me/mfa", async (req) => {
@@ -3186,6 +3262,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         [passwordHash, userId],
       ),
     );
+    await revokeAllUserRefreshTokens(adminPool, req.ctx.tenantId, userId);
     return { ok: true };
   });
 
@@ -13327,8 +13404,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       roles: userRow.roles,
       tokenVersion: userRow.token_version,
     });
+    const ssoRefresh = await issueRefreshToken(tenantId, userRow.id);
     const fragment = new URLSearchParams({
       token: jwt,
+      refreshToken: ssoRefresh,
       roles: userRow.roles.join(","),
       email,
     }).toString();
@@ -14331,7 +14410,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       roles: userRow.roles,
       tokenVersion: userRow.tokenVersion,
     });
-    const fragment = new URLSearchParams({ token: jwt, roles: userRow.roles.join(","), email }).toString();
+    const samlRefresh = await issueRefreshToken(relay.tenantId, userRow.id);
+    const fragment = new URLSearchParams({ token: jwt, refreshToken: samlRefresh, roles: userRow.roles.join(","), email }).toString();
     return reply.redirect(`/app#${fragment}`);
   });
 
@@ -14784,6 +14864,23 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         });
       }
 
+      const workOrders = await listEntities(db, tenantId, "work_order", { order: "desc", limit: 500 });
+      const woFields = await currentFieldsForType(db, tenantId, "work_order", ["title", "scheduledAt", "status"]);
+      for (const wo of workOrders) {
+        const f = woFields.get(wo.id) ?? new Map<string, unknown>();
+        const woStatus = String(f.get("status") ?? "scheduled");
+        if (woStatus === "completed" || woStatus === "cancelled") continue;
+        const when = datePart(f.get("scheduledAt"));
+        if (!when || !inMonth(when)) continue;
+        out.push({
+          date: when,
+          kind: "work_order",
+          title: String(f.get("title") ?? wo.name ?? "Work order"),
+          entityType: "work_order",
+          entityId: wo.id,
+        });
+      }
+
       const { deals } = await loadEnrichedDeals(db, tenantId);
       for (const d of deals) {
         if (d.stage === "closed" || d.stage === "lost") continue;
@@ -15103,6 +15200,362 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       return reply.status(400).send({ error: "bad_request", message: "security group not found" });
     }
     return outcome;
+  });
+
+  /* ================= Field service: work orders ================= */
+
+  const WORK_ORDER_STATUSES = ["scheduled", "dispatched", "in_progress", "completed", "cancelled"];
+  const WO_TRANSITIONS: Record<string, string[]> = {
+    scheduled: ["dispatched", "cancelled"],
+    dispatched: ["in_progress", "cancelled"],
+    in_progress: ["completed", "cancelled"],
+    completed: [],
+    cancelled: [],
+  };
+
+  const workOrderOut = async (db: Queryable, tenantId: string, entity: EntityRecord) => {
+    const fields = new Map(
+      (await listCurrentFields(db, tenantId, entity.id)).map((f) => [f.field, f.value]),
+    );
+    return {
+      id: entity.id,
+      title: String(fields.get("title") ?? entity.name ?? "Work order"),
+      status: String(fields.get("status") ?? "scheduled"),
+      priority: String(fields.get("priority") ?? "medium"),
+      accountId: typeof fields.get("accountId") === "string" ? (fields.get("accountId") as string) : null,
+      dealId: typeof fields.get("dealId") === "string" ? (fields.get("dealId") as string) : null,
+      technicianId: typeof fields.get("technicianId") === "string" ? (fields.get("technicianId") as string) : null,
+      scheduledAt: typeof fields.get("scheduledAt") === "string" ? (fields.get("scheduledAt") as string) : null,
+      scheduledEnd: typeof fields.get("scheduledEnd") === "string" ? (fields.get("scheduledEnd") as string) : null,
+      durationHours: typeof fields.get("durationHours") === "number" ? (fields.get("durationHours") as number) : null,
+      address: typeof fields.get("address") === "string" ? (fields.get("address") as string) : null,
+      description: typeof fields.get("description") === "string" ? (fields.get("description") as string) : null,
+      createdAt: entity.createdAt,
+    };
+  };
+
+  async function findWorkOrderConflict(
+    db: Queryable,
+    tenantId: string,
+    technicianId: string,
+    startIso: string,
+    endIso: string,
+    excludeId?: string,
+  ): Promise<string | null> {
+    const startMs = new Date(startIso).getTime();
+    const endMs = new Date(endIso).getTime();
+    const all = await listEntities(db, tenantId, "work_order", { limit: 500 });
+    const fieldsByWo = await currentFieldsForType(db, tenantId, "work_order", ["technicianId", "scheduledAt", "scheduledEnd", "status"]);
+    for (const wo of all) {
+      if (wo.id === excludeId) continue;
+      const f = fieldsByWo.get(wo.id) ?? new Map<string, unknown>();
+      if (f.get("technicianId") !== technicianId) continue;
+      const status = String(f.get("status") ?? "scheduled");
+      if (status === "completed" || status === "cancelled") continue;
+      const otherStart = typeof f.get("scheduledAt") === "string" ? new Date(f.get("scheduledAt") as string).getTime() : NaN;
+      const otherEnd = typeof f.get("scheduledEnd") === "string" ? new Date(f.get("scheduledEnd") as string).getTime() : NaN;
+      if (Number.isNaN(otherStart) || Number.isNaN(otherEnd)) continue;
+      if (startMs < otherEnd && otherStart < endMs) return wo.id;
+    }
+    return null;
+  }
+
+  const woTimeWindow = (scheduledAt: string, durationHours: number) => {
+    const start = new Date(scheduledAt);
+    const end = new Date(start.getTime() + durationHours * 3_600_000);
+    return { startIso: start.toISOString(), endIso: end.toISOString() };
+  };
+
+  app.get("/api/v1/work-orders/dispatch", async (req, reply) => {
+    const q = req.query as { date?: string };
+    const date = (q.date ?? isoDate(new Date())).trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return reply.status(400).send({ error: "bad_request", message: "date=YYYY-MM-DD is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const data = await withTenant(pool, tenantId, async (db) => {
+      const all = await listEntities(db, tenantId, "work_order", { order: "asc", limit: 500 });
+      const fieldsByWo = await currentFieldsForType(db, tenantId, "work_order", ["scheduledAt", "technicianId", "status"]);
+      const usersRes = await db.query<{ id: string; email: string }>(
+        "SELECT id, email FROM users WHERE tenant_id = $1",
+        [tenantId],
+      );
+      const emails = new Map(usersRes.rows.map((r) => [r.id, r.email]));
+      const byTech = new Map<string, Awaited<ReturnType<typeof workOrderOut>>[]>();
+      const unassigned: Awaited<ReturnType<typeof workOrderOut>>[] = [];
+      for (const wo of all) {
+        const f = fieldsByWo.get(wo.id) ?? new Map<string, unknown>();
+        const when = typeof f.get("scheduledAt") === "string" ? (f.get("scheduledAt") as string).slice(0, 10) : null;
+        if (when !== date) continue;
+        const out = await workOrderOut(db, tenantId, wo);
+        const tech = typeof f.get("technicianId") === "string" ? (f.get("technicianId") as string) : null;
+        if (tech) {
+          const list = byTech.get(tech) ?? [];
+          list.push(out);
+          byTech.set(tech, list);
+        } else {
+          unassigned.push(out);
+        }
+      }
+      return {
+        date,
+        technicians: [...byTech.entries()].map(([technicianId, orders]) => ({
+          technicianId,
+          email: emails.get(technicianId) ?? technicianId,
+          orders,
+        })),
+        unassigned,
+      };
+    });
+    return data;
+  });
+
+  app.post("/api/v1/work-orders", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as {
+      title?: unknown; accountId?: unknown; dealId?: unknown; technicianId?: unknown;
+      scheduledAt?: unknown; durationHours?: unknown; priority?: unknown; address?: unknown; description?: unknown;
+    };
+    const title = typeof body.title === "string" ? body.title.trim() : "";
+    if (!title) {
+      return reply.status(400).send({ error: "bad_request", message: "title is required" });
+    }
+    const priority = body.priority === undefined ? "medium" : typeof body.priority === "string" && TASK_PRIORITIES.includes(body.priority) ? body.priority : null;
+    if (!priority) {
+      return reply.status(400).send({ error: "bad_request", message: `priority must be one of: ${TASK_PRIORITIES.join(", ")}` });
+    }
+    const durationHours =
+      body.durationHours === undefined ? 1 : typeof body.durationHours === "number" && Number.isFinite(body.durationHours) && body.durationHours > 0 && body.durationHours <= 24 ? body.durationHours : null;
+    if (durationHours === null) {
+      return reply.status(400).send({ error: "bad_request", message: "durationHours must be a number 0..24" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const accountId = typeof body.accountId === "string" && body.accountId ? body.accountId : null;
+      if (accountId) {
+        const account = await getEntity(db, tenantId, accountId);
+        if (!account || account.entityType !== "account") throw Object.assign(new Error("linked account not found"), { statusCode: 400 });
+      }
+      const dealId = typeof body.dealId === "string" && body.dealId ? body.dealId : null;
+      if (dealId) {
+        const deal = await getEntity(db, tenantId, dealId);
+        if (!deal || deal.entityType !== "deal") throw Object.assign(new Error("linked deal not found"), { statusCode: 400 });
+      }
+      const technicianId = typeof body.technicianId === "string" && body.technicianId ? body.technicianId : null;
+      if (technicianId) {
+        const tech = await db.query<{ id: string }>(
+          "SELECT id FROM users WHERE tenant_id = $1 AND id = $2",
+          [tenantId, technicianId],
+        );
+        if (!tech.rows[0]) throw Object.assign(new Error("technician not found in tenant"), { statusCode: 400 });
+      }
+      const scheduledAt = typeof body.scheduledAt === "string" && body.scheduledAt ? body.scheduledAt : null;
+      let scheduledEnd: string | null = null;
+      if (scheduledAt) {
+        if (Number.isNaN(new Date(scheduledAt).getTime())) {
+          throw Object.assign(new Error("scheduledAt must be an ISO timestamp"), { statusCode: 400 });
+        }
+        const w = woTimeWindow(scheduledAt, durationHours);
+        scheduledEnd = w.endIso;
+        if (technicianId) {
+          const conflict = await findWorkOrderConflict(db, tenantId, technicianId, w.startIso, w.endIso);
+          if (conflict) return { conflict };
+        }
+      }
+      const entity = await createEntity(db, { tenantId, entityType: "work_order", name: title });
+      const base = { tenantId, entityId: entity.id, sourceId: `ui:${entity.id}`, confidence: 1, model: "ui/create", promptVersion: "v1" };
+      await setField(db, { ...base, field: "title", value: title });
+      await setField(db, { ...base, field: "status", value: scheduledAt ? "scheduled" : "scheduled" });
+      await setField(db, { ...base, field: "priority", value: priority });
+      await setField(db, { ...base, field: "durationHours", value: durationHours });
+      if (accountId) await setField(db, { ...base, field: "accountId", value: accountId });
+      if (dealId) await setField(db, { ...base, field: "dealId", value: dealId });
+      if (technicianId) await setField(db, { ...base, field: "technicianId", value: technicianId });
+      if (scheduledAt) await setField(db, { ...base, field: "scheduledAt", value: new Date(scheduledAt).toISOString() });
+      if (scheduledEnd) await setField(db, { ...base, field: "scheduledEnd", value: scheduledEnd });
+      if (typeof body.address === "string" && body.address.trim()) await setField(db, { ...base, field: "address", value: body.address.trim() });
+      if (typeof body.description === "string" && body.description.trim()) await setField(db, { ...base, field: "description", value: body.description.trim() });
+      return { workOrder: await workOrderOut(db, tenantId, entity) };
+    });
+    if ("conflict" in outcome && outcome.conflict) {
+      return reply.status(409).send({ error: "conflict", message: "technician already has a work order overlapping this slot", conflictingId: outcome.conflict });
+    }
+    return reply.status(201).send({ workOrder: "workOrder" in outcome ? outcome.workOrder : null });
+  });
+
+  app.get("/api/v1/work-orders", async (req, reply) => {
+    const q = req.query as { status?: string; technicianId?: string; from?: string; to?: string; limit?: string };
+    if (q.status !== undefined && !WORK_ORDER_STATUSES.includes(q.status)) {
+      return reply.status(400).send({ error: "bad_request", message: `status must be one of: ${WORK_ORDER_STATUSES.join(", ")}` });
+    }
+    const limit = Math.min(200, Math.max(1, Number(q.limit ?? 100) || 100));
+    const tenantId = req.ctx.tenantId;
+    const orders = await withTenant(pool, tenantId, async (db) => {
+      const all = await listEntities(db, tenantId, "work_order", { order: "desc", limit: 500 });
+      const fieldsByWo = await currentFieldsForType(db, tenantId, "work_order", ["status", "technicianId", "scheduledAt"]);
+      const out = [];
+      for (const wo of all) {
+        const f = fieldsByWo.get(wo.id) ?? new Map<string, unknown>();
+        if (q.status && f.get("status") !== q.status) continue;
+        if (q.technicianId && f.get("technicianId") !== q.technicianId) continue;
+        const when = typeof f.get("scheduledAt") === "string" ? (f.get("scheduledAt") as string).slice(0, 10) : null;
+        if (q.from && (!when || when < q.from)) continue;
+        if (q.to && (!when || when > q.to)) continue;
+        out.push(await workOrderOut(db, tenantId, wo));
+        if (out.length >= limit) break;
+      }
+      return out;
+    });
+    return { workOrders: orders };
+  });
+
+  app.get("/api/v1/work-orders/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid work order id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const order = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, id);
+      if (!entity || entity.entityType !== "work_order") return null;
+      return workOrderOut(db, tenantId, entity);
+    });
+    if (!order) {
+      return reply.status(404).send({ error: "not_found", message: "work order not found" });
+    }
+    return { workOrder: order };
+  });
+
+  app.patch("/api/v1/work-orders/:id", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid work order id" });
+    }
+    const body = (req.body ?? {}) as { status?: unknown; priority?: unknown; address?: unknown; description?: unknown; title?: unknown };
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, id);
+      if (!entity || entity.entityType !== "work_order") return { notFound: true as const };
+      const current = new Map(
+        (await listCurrentFields(db, tenantId, id)).map((f) => [f.field, f.value]),
+      );
+      const updates: Array<[string, unknown]> = [];
+      if (body.status !== undefined) {
+        if (typeof body.status !== "string" || !WORK_ORDER_STATUSES.includes(body.status)) {
+          return { badStatus: true as const };
+        }
+        const from = String(current.get("status") ?? "scheduled");
+        if (!WO_TRANSITIONS[from]?.includes(body.status) && from !== body.status) {
+          return { invalid: { from, to: body.status, allowed: WO_TRANSITIONS[from] ?? [] } };
+        }
+        updates.push(["status", body.status]);
+      }
+      if (body.priority !== undefined) {
+        if (typeof body.priority !== "string" || !TASK_PRIORITIES.includes(body.priority)) {
+          return { badPriority: true as const };
+        }
+        updates.push(["priority", body.priority]);
+      }
+      if (typeof body.address === "string") updates.push(["address", body.address]);
+      if (typeof body.description === "string") updates.push(["description", body.description]);
+      if (typeof body.title === "string" && body.title.trim()) updates.push(["title", body.title.trim()]);
+      if (!updates.length) return { empty: true as const };
+      for (const [key, value] of updates) {
+        await setField(db, { tenantId, entityId: id, field: key, value, sourceId: `ui:${id}`, confidence: 1, model: "ui/update", promptVersion: "v1" });
+      }
+      return { workOrder: await workOrderOut(db, tenantId, entity) };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "work order not found" });
+    }
+    if ("badStatus" in outcome && outcome.badStatus) {
+      return reply.status(400).send({ error: "bad_request", message: `status must be one of: ${WORK_ORDER_STATUSES.join(", ")}` });
+    }
+    if ("badPriority" in outcome && outcome.badPriority) {
+      return reply.status(400).send({ error: "bad_request", message: `priority must be one of: ${TASK_PRIORITIES.join(", ")}` });
+    }
+    if ("empty" in outcome && outcome.empty) {
+      return reply.status(400).send({ error: "bad_request", message: "nothing to update" });
+    }
+    if ("invalid" in outcome && outcome.invalid) {
+      return reply.status(409).send({
+        error: "conflict",
+        message: `cannot move work order from ${outcome.invalid.from} to ${outcome.invalid.to}`,
+        allowed: outcome.invalid.allowed,
+      });
+    }
+    return { workOrder: "workOrder" in outcome ? outcome.workOrder : null };
+  });
+
+  app.post("/api/v1/work-orders/:id/schedule", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid work order id" });
+    }
+    const body = (req.body ?? {}) as { scheduledAt?: unknown; durationHours?: unknown; technicianId?: unknown };
+    const scheduledAt = typeof body.scheduledAt === "string" ? body.scheduledAt : "";
+    if (!scheduledAt || Number.isNaN(new Date(scheduledAt).getTime())) {
+      return reply.status(400).send({ error: "bad_request", message: "scheduledAt (ISO timestamp) is required" });
+    }
+    const durationHours =
+      body.durationHours === undefined ? 1 : typeof body.durationHours === "number" && Number.isFinite(body.durationHours) && body.durationHours > 0 && body.durationHours <= 24 ? body.durationHours : null;
+    if (durationHours === null) {
+      return reply.status(400).send({ error: "bad_request", message: "durationHours must be a number 0..24" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, id);
+      if (!entity || entity.entityType !== "work_order") return { notFound: true as const };
+      const current = new Map(
+        (await listCurrentFields(db, tenantId, id)).map((f) => [f.field, f.value]),
+      );
+      const status = String(current.get("status") ?? "scheduled");
+      if (status === "completed" || status === "cancelled") {
+        return { conflict: `work order is ${status} and cannot be rescheduled` };
+      }
+      const technicianId =
+        typeof body.technicianId === "string" && body.technicianId
+          ? body.technicianId
+          : typeof current.get("technicianId") === "string"
+            ? (current.get("technicianId") as string)
+            : null;
+      if (body.technicianId !== undefined && typeof body.technicianId === "string" && body.technicianId) {
+        const tech = await db.query<{ id: string }>(
+          "SELECT id FROM users WHERE tenant_id = $1 AND id = $2",
+          [tenantId, body.technicianId],
+        );
+        if (!tech.rows[0]) return { badTech: true as const };
+      }
+      const { startIso, endIso } = woTimeWindow(scheduledAt, durationHours);
+      if (technicianId) {
+        const conflict = await findWorkOrderConflict(db, tenantId, technicianId, startIso, endIso, id);
+        if (conflict) return { overlap: conflict };
+      }
+      const base = { tenantId, entityId: id, sourceId: `ui:${id}`, confidence: 1, model: "ui/schedule", promptVersion: "v1" };
+      await setField(db, { ...base, field: "scheduledAt", value: startIso });
+      await setField(db, { ...base, field: "scheduledEnd", value: endIso });
+      await setField(db, { ...base, field: "durationHours", value: durationHours });
+      if (technicianId) await setField(db, { ...base, field: "technicianId", value: technicianId });
+      if (status === "scheduled") {
+        await setField(db, { ...base, field: "status", value: "scheduled" });
+      }
+      return { workOrder: await workOrderOut(db, tenantId, entity) };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "work order not found" });
+    }
+    if ("badTech" in outcome && outcome.badTech) {
+      return reply.status(400).send({ error: "bad_request", message: "technician not found in tenant" });
+    }
+    if ("conflict" in outcome && outcome.conflict) {
+      return reply.status(409).send({ error: "conflict", message: outcome.conflict });
+    }
+    if ("overlap" in outcome && outcome.overlap) {
+      return reply.status(409).send({ error: "conflict", message: "technician already has a work order overlapping this slot", conflictingId: outcome.overlap });
+    }
+    return { workOrder: "workOrder" in outcome ? outcome.workOrder : null };
   });
 
   return app;

@@ -202,6 +202,7 @@ ${STYLE}
         return;
       }
       localStorage.setItem("actioncrm.token", data.token);
+      if (data.refreshToken) localStorage.setItem("actioncrm.refresh", data.refreshToken);
       localStorage.setItem("actioncrm.email", data.user ? data.user.email : "");
       localStorage.setItem("actioncrm.roles", JSON.stringify(data.user && data.user.roles ? data.user.roles : []));
       localStorage.setItem("actioncrm.locale", JSON.stringify(data.localeProfile || null));
@@ -266,6 +267,7 @@ ${STYLE}
         return;
       }
       localStorage.setItem("actioncrm.token", data.token);
+      if (data.refreshToken) localStorage.setItem("actioncrm.refresh", data.refreshToken);
       localStorage.setItem("actioncrm.email", data.user ? data.user.email : "");
       localStorage.setItem("actioncrm.roles", JSON.stringify(data.user && data.user.roles ? data.user.roles : []));
       localStorage.setItem("actioncrm.locale", JSON.stringify(data.localeProfile || null));
@@ -2570,6 +2572,7 @@ ${STYLE}
 <button type="button" class="nav-btn" data-view="knowledge">Knowledge</button>
 <button type="button" class="nav-btn" data-view="chatter">Chatter</button>
 <button type="button" class="nav-btn" data-view="projects">Projects</button>
+<button type="button" class="nav-btn" data-view="workorders">Work orders</button>
 <button type="button" class="nav-btn" data-view="calendar">Calendar</button>
 <button type="button" class="nav-btn" data-view="help">Help</button>
       <button type="button" class="nav-btn" data-view="settings" id="nav-settings" hidden>Settings</button>
@@ -3540,6 +3543,30 @@ ${STYLE}
       <tbody id="cal-grid"></tbody>
     </table>
     <p class="hint">Activities · Cases · Tasks · Deals — click an item to open its record.</p>
+  </section>
+  <section class="view" id="view-workorders" hidden>
+    <h1 tabindex="-1">Work orders</h1>
+    <p class="page-sub">Field service jobs with technician scheduling. Overlapping bookings for the same technician are rejected.</p>
+    <p class="status" id="wo-status" role="status"></p>
+    <section class="record-card" aria-labelledby="wo-create-title">
+      <div class="record-head"><h2 id="wo-create-title">New work order</h2></div>
+      <div class="brief-body">
+        <div class="form-grid">
+          <div><label for="wo-title">Title</label><input id="wo-title" type="text" placeholder="Install at site" /></div>
+          <div><label for="wo-account">Account</label><select id="wo-account" class="stage-move"><option value="">None</option></select></div>
+          <div><label for="wo-tech">Technician</label><select id="wo-tech" class="stage-move"><option value="">Unassigned</option></select></div>
+          <div><label for="wo-when">Scheduled at</label><input id="wo-when" type="datetime-local" /></div>
+          <div><label for="wo-duration">Duration (hours)</label><input id="wo-duration" type="number" min="0.25" step="0.25" value="1" /></div>
+          <div><label for="wo-priority">Priority</label><select id="wo-priority" class="stage-move"><option value="low">Low</option><option value="medium" selected>Medium</option><option value="high">High</option><option value="urgent">Urgent</option></select></div>
+        </div>
+        <div class="actions"><button type="button" class="btn primary" id="wo-create-btn">Create work order</button></div>
+      </div>
+    </section>
+    <table class="fields accounts-table">
+      <caption>Work orders</caption>
+      <thead><tr><th scope="col">Title</th><th scope="col">Technician</th><th scope="col">Scheduled</th><th scope="col">Priority</th><th scope="col">Status</th></tr></thead>
+      <tbody id="wo-rows"></tbody>
+    </table>
   </section>
   <section class="view" id="view-orders" hidden>
     <header class="page-head">
@@ -5340,6 +5367,9 @@ ${STYLE}
     var hashToken = hashParams.get("token");
     if (hashToken) {
       localStorage.setItem("actioncrm.token", hashToken);
+      if (hashParams.get("refreshToken")) {
+        localStorage.setItem("actioncrm.refresh", hashParams.get("refreshToken"));
+      }
       if (hashParams.get("roles")) {
         localStorage.setItem("actioncrm.roles", JSON.stringify(hashParams.get("roles").split(",")));
       }
@@ -5361,23 +5391,63 @@ ${STYLE}
 
   function clearSession() {
     localStorage.removeItem("actioncrm.token");
+    localStorage.removeItem("actioncrm.refresh");
     localStorage.removeItem("actioncrm.email");
     localStorage.removeItem("actioncrm.roles");
   }
-  document.getElementById("signout").addEventListener("click", function () {
+  document.getElementById("signout").addEventListener("click", async function () {
+    var rt = localStorage.getItem("actioncrm.refresh");
+    if (rt) {
+      try {
+        await fetch("/api/v1/auth/logout", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ refreshToken: rt }) });
+      } catch (e) { /* logout is best-effort */ }
+    }
     clearSession();
     window.location.href = "/login";
   });
 
+  var refreshInFlight = null;
+  function tryRefreshToken() {
+    var rt = localStorage.getItem("actioncrm.refresh");
+    if (!rt) return Promise.resolve(false);
+    if (!refreshInFlight) {
+      refreshInFlight = fetch("/api/v1/auth/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refreshToken: rt }),
+      })
+        .then(async function (res) {
+          if (!res.ok) return false;
+          var d = await res.json().catch(function () { return {}; });
+          if (!d.token) return false;
+          localStorage.setItem("actioncrm.token", d.token);
+          token = d.token;
+          if (d.refreshToken) localStorage.setItem("actioncrm.refresh", d.refreshToken);
+          return true;
+        })
+        .catch(function () { return false; })
+        .then(function (v) { refreshInFlight = null; return v; });
+    }
+    return refreshInFlight;
+  }
+
   async function api(path, options) {
     var opts = options || {};
-    var headers = Object.assign(
-      { Authorization: "Bearer " + token, "Content-Type": "application/json" },
-      opts.headers || {},
-    );
-    var res = await fetch(path, Object.assign({}, opts, { headers: headers }));
+    async function doFetch() {
+      var currentToken = localStorage.getItem("actioncrm.token") || token;
+      var headers = Object.assign(
+        { Authorization: "Bearer " + currentToken, "Content-Type": "application/json" },
+        opts.headers || {},
+      );
+      return fetch(path, Object.assign({}, opts, { headers: headers }));
+    }
+    var res = await doFetch();
+    if (res.status === 401) {
+      var refreshed = await tryRefreshToken();
+      if (refreshed) res = await doFetch();
+      if (res.status === 401) { clearSession(); window.location.href = "/login"; throw new Error("unauthorized"); }
+    }
     var data = await res.json().catch(function () { return {}; });
-    if (res.status === 401) { clearSession(); window.location.href = "/login"; throw new Error("unauthorized"); }
     if (!res.ok) { throw new Error(data.message || "The request failed (" + res.status + "). Try again."); }
     return data;
   }
@@ -5465,8 +5535,8 @@ ${STYLE}
     return wrap;
   }
 
-  var VIEWS = ["home", "dashboard", "accounts", "account", "deal", "simulator", "warroom", "inbox", "cases", "leads", "contracts", "documents", "targets", "quotes", "approvals", "pipeline", "orders", "calls", "campaigns", "campaign", "people", "activity", "audit", "reports", "capture", "forecast", "gamification", "subscriptions", "knowledge", "chatter", "projects", "calendar", "help", "settings", "notfound"];
-  var VIEW_TITLES = { home: "Home", dashboard: "Dashboard", accounts: "Accounts", account: "Account record", deal: "Deal detail", simulator: "Deal Desk Simulator", warroom: "Renewal War Room", cases: "Cases", leads: "Leads", contracts: "Contracts", documents: "Documents", targets: "Targets", quotes: "Quotes", inbox: "Action inbox", approvals: "Approvals", pipeline: "Pipeline", people: "People", activity: "Activity", help: "Help", settings: "Settings", orders: "Orders", calls: "Calls", campaigns: "Campaigns", campaign: "Campaign detail", audit: "Audit log", reports: "Reports", capture: "Capture review", forecast: "Forecast & risk", gamification: "Gamification", subscriptions: "Subscriptions", knowledge: "Knowledge base", chatter: "Chatter", projects: "Projects & tasks", calendar: "Calendar", notfound: "Not found" };
+  var VIEWS = ["home", "dashboard", "accounts", "account", "deal", "simulator", "warroom", "inbox", "cases", "leads", "contracts", "documents", "targets", "quotes", "approvals", "pipeline", "orders", "calls", "campaigns", "campaign", "people", "activity", "audit", "reports", "capture", "forecast", "gamification", "subscriptions", "knowledge", "chatter", "projects", "workorders", "calendar", "help", "settings", "notfound"];
+  var VIEW_TITLES = { home: "Home", dashboard: "Dashboard", accounts: "Accounts", account: "Account record", deal: "Deal detail", simulator: "Deal Desk Simulator", warroom: "Renewal War Room", cases: "Cases", leads: "Leads", contracts: "Contracts", documents: "Documents", targets: "Targets", quotes: "Quotes", inbox: "Action inbox", approvals: "Approvals", pipeline: "Pipeline", people: "People", activity: "Activity", help: "Help", settings: "Settings", orders: "Orders", calls: "Calls", campaigns: "Campaigns", campaign: "Campaign detail", audit: "Audit log", reports: "Reports", capture: "Capture review", forecast: "Forecast & risk", gamification: "Gamification", subscriptions: "Subscriptions", knowledge: "Knowledge base", chatter: "Chatter", projects: "Projects & tasks", workorders: "Work orders", calendar: "Calendar", notfound: "Not found" };
   function showView(name) {
     VIEWS.forEach(function (v) {
       document.getElementById("view-" + v).hidden = v !== name;
@@ -13808,6 +13878,7 @@ ${STYLE}
               else if (ev.entityType === "account") window.location.hash = "account/" + encodeURIComponent(ev.entityId);
               else if (ev.entityType === "case") window.location.hash = "cases";
               else if (ev.entityType === "task") window.location.hash = "projects";
+              else if (ev.entityType === "work_order") window.location.hash = "workorders";
               else window.location.hash = "activity";
             });
             td.appendChild(chip);
@@ -14047,6 +14118,112 @@ ${STYLE}
     }
   });
 
+  // ---- Work orders (field service) -------------------------------------------------
+  async function loadWorkOrders() {
+    var statusEl = document.getElementById("wo-status");
+    try {
+      var settled = await Promise.all([
+        api("/api/v1/work-orders?limit=100"),
+        api("/api/v1/accounts?limit=100"),
+        api("/api/v1/users"),
+      ]);
+      var accSel = document.getElementById("wo-account");
+      accSel.innerHTML = "";
+      var noneOptW = document.createElement("option");
+      noneOptW.value = "";
+      noneOptW.textContent = "None";
+      accSel.appendChild(noneOptW);
+      (settled[1].accounts || []).forEach(function (a) {
+        var opt = document.createElement("option");
+        opt.value = a.id;
+        opt.textContent = a.name || a.id;
+        accSel.appendChild(opt);
+      });
+      var techSel = document.getElementById("wo-tech");
+      techSel.innerHTML = "";
+      var noneTech = document.createElement("option");
+      noneTech.value = "";
+      noneTech.textContent = "Unassigned";
+      techSel.appendChild(noneTech);
+      var emailById = {};
+      (settled[2].users || []).forEach(function (u) {
+        emailById[u.id] = u.email;
+        var opt = document.createElement("option");
+        opt.value = u.id;
+        opt.textContent = u.email;
+        techSel.appendChild(opt);
+      });
+      var tbody = document.getElementById("wo-rows");
+      tbody.innerHTML = "";
+      var orders = settled[0].workOrders || [];
+      if (!orders.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No work orders yet.");
+        emptyTd.colSpan = 5;
+        emptyTr.appendChild(emptyTd);
+        tbody.appendChild(emptyTr);
+      }
+      orders.forEach(function (o) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", o.title));
+        tr.appendChild(el("td", null, o.technicianId ? (emailById[o.technicianId] || o.technicianId) : "Unassigned"));
+        tr.appendChild(el("td", "acct-meta", o.scheduledAt ? fmtDate(o.scheduledAt) + " " + new Date(o.scheduledAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "—"));
+        tr.appendChild(el("td", null, capitalize(o.priority || "medium")));
+        var td = document.createElement("td");
+        var sel = document.createElement("select");
+        sel.className = "stage-move";
+        sel.setAttribute("aria-label", "Status for " + o.title);
+        ["scheduled", "dispatched", "in_progress", "completed", "cancelled"].forEach(function (s) {
+          var opt = document.createElement("option");
+          opt.value = s;
+          opt.textContent = s.replace(/_/g, " ");
+          if (s === o.status) opt.selected = true;
+          sel.appendChild(opt);
+        });
+        sel.addEventListener("change", async function () {
+          try {
+            await api("/api/v1/work-orders/" + o.id, { method: "PATCH", body: JSON.stringify({ status: sel.value }) });
+            loadWorkOrders();
+          } catch (err) {
+            window.alert("Could not update work order: " + err.message);
+            loadWorkOrders();
+          }
+        });
+        td.appendChild(sel);
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      });
+      statusEl.hidden = true;
+    } catch (err) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Could not load work orders. " + err.message;
+    }
+  }
+  document.getElementById("wo-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("wo-status");
+    var whenRaw = document.getElementById("wo-when").value;
+    try {
+      await api("/api/v1/work-orders", {
+        method: "POST",
+        body: JSON.stringify({
+          title: document.getElementById("wo-title").value.trim(),
+          accountId: document.getElementById("wo-account").value || undefined,
+          technicianId: document.getElementById("wo-tech").value || undefined,
+          scheduledAt: whenRaw ? new Date(whenRaw).toISOString() : undefined,
+          durationHours: Number(document.getElementById("wo-duration").value || 1),
+          priority: document.getElementById("wo-priority").value,
+        }),
+      });
+      document.getElementById("wo-title").value = "";
+      loadWorkOrders();
+    } catch (err) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Could not create work order: " + err.message;
+    }
+  });
+
   function route() {
     var hash = (window.location.hash || "").replace(/^#/, "");
     if (hash.charAt(0) === "/") hash = hash.slice(1);
@@ -14114,6 +14291,7 @@ ${STYLE}
     else if (view === "knowledge") loadKnowledge();
     else if (view === "chatter") loadChatter();
     else if (view === "projects") loadProjects();
+    else if (view === "workorders") loadWorkOrders();
     else if (view === "calendar") loadCalendar();
     else if (view === "settings") { document.getElementById("admin-settings").hidden = !isAdmin; document.getElementById("migration-settings").hidden = !isAdmin; document.getElementById("integration-settings").hidden = !isAdmin; document.getElementById("plan-settings").hidden = !isAdmin; document.getElementById("collab-settings").hidden = !isAdmin; loadIntegrations(); loadPlanSettings(); loadCollabSettings(); loadStudioGroups(); }
   }

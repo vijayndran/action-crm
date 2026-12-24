@@ -229,3 +229,10 @@ Ordered by dependency. Each task is one focused session, ≤5 files, with accept
 - [x] N5: Security groups — groups/members, record restriction stamp, enforcement on account/deal/case detail reads (members/owner/admins only)
 - [x] N6: Customer portal auth — portal_users/sessions linked to person records; register/login/logout/me + reset/verify/MFA via shared portal-security loop; session-aware portal APIs with email-match fallback; portal landing auth card
   - Verify: `tests/integration/v7.test.ts` (all six gaps); full parallel suite green
+
+## Phase O — Packs, refresh tokens, work orders (migration 0044)
+- [x] O1: Distribution, Healthcare, and Logistics vertical packs (data + generic pack property tests cover them) — every FEATURES-listed pack now defined and selectable
+- [x] O2: Refresh tokens — hashed rotating tokens issued at login/signup/SSO, reuse detection revokes all user tokens, password change/reset revokes all, SPA refresh-on-401 with single-flight + retry
+  - Verify: v8 refresh case (rotation, reuse kill-all, logout revoke)
+- [x] O3: Field-service work orders — work_order entity, scheduling with double-booking conflict detection, status lifecycle (scheduled→dispatched→in_progress→completed/cancelled), dispatch-by-day grouping, calendar kind, `#workorders` view
+  - Verify: v8 work-order case (conflict 409, transitions, dispatch, calendar)
