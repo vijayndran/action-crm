@@ -183,6 +183,20 @@ import {
   listOmniConversations,
   addOmniMessage,
   listOmniMessages,
+  softDeleteEntity,
+  restoreEntity,
+  listTrashedEntities,
+  permanentDeleteEntity,
+  listEntityFieldHistory,
+  createPriceBook,
+  listPriceBooks,
+  getPriceBook,
+  deletePriceBook,
+  upsertPriceBookEntry,
+  listPriceBookEntries,
+  deletePriceBookEntry,
+  dismissDuplicatePair,
+  listDismissedPairs,
   createChatterGroup,
   listChatterGroupsForUser,
   getChatterGroup,
@@ -376,6 +390,8 @@ import { RoutingCpqProvider } from "./cpqProvider.js";
 import { optimizeRoute } from "./fieldService.js";
 import { DEAL_FEATURE_NAMES, LEAD_FEATURE_NAMES, predictLogistic, trainLogistic, type TrainRow } from "./ml.js";
 import { matchesSegment, nextDueAt, parseCadenceSteps, parseSegmentConditions } from "./cadences.js";
+import { parseForecastCategory, summarizeByCategory } from "./forecastCategories.js";
+import { findDuplicateClusters, type DedupeRecord } from "./dedupe.js";
 import { evaluateConfiguration } from "./cpq.js";
 import Fastify from "fastify";
 import type { FastifyInstance, FastifyRequest } from "fastify";
@@ -15470,8 +15486,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     const outcome = await withTenant(pool, tenantId, async (db) => {
       const entity = await getEntity(db, tenantId, entityId);
       if (!entity) return { notFound: true as const };
-      const defs = await db.query<{ key: string; type: string; validation: unknown }>(
-        `SELECT key, type, validation FROM custom_field_defs
+      const defs = await db.query<{ key: string; type: string; validation: unknown; required: boolean }>(
+        `SELECT key, type, validation, required FROM custom_field_defs
          WHERE tenant_id = $1 AND entity_type = $2`,
         [tenantId, entity.entityType],
       );
@@ -15481,6 +15497,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         const key = rawKey.startsWith("custom.") ? rawKey.slice("custom.".length) : rawKey;
         const def = defByKey.get(key);
         if (!def) return { unknownField: key };
+        const err = validateValueAgainstDef(def, value);
+        if (err) return { invalidField: key, message: err };
         writes.push({ key, value });
       }
       for (const w of writes) {
@@ -15503,6 +15521,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
     if ("unknownField" in outcome && outcome.unknownField) {
       return reply.status(400).send({ error: "bad_request", message: `unknown custom field for this record type: ${outcome.unknownField}` });
+    }
+    if ("invalidField" in outcome && outcome.invalidField) {
+      return reply.status(400).send({ error: "bad_request", message: outcome.message });
     }
     return { fields: "fields" in outcome ? outcome.fields : [] };
   });
@@ -16893,6 +16914,407 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     return result;
   });
 
+  /* ================= Recycle bin, history, forecast categories, price books, duplicates, mass ops ================= */
+  async function entityFieldsOf(
+    db: Queryable,
+    tenantId: string,
+    type: string,
+    entityId: string,
+  ): Promise<Map<string, unknown>> {
+    return (await currentFieldsForType(db, tenantId, type)).get(entityId) ?? new Map<string, unknown>();
+  }
+
+  app.get("/api/v1/recycle-bin", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const records = await withTenant(pool, tenantId, (db) => listTrashedEntities(db, tenantId, 100));
+    return { records };
+  });
+
+  app.post("/api/v1/recycle-bin/:id/restore", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid record id" });
+    const tenantId = req.ctx.tenantId;
+    const restored = await withTenant(pool, tenantId, (db) => restoreEntity(db, tenantId, id));
+    if (!restored) return reply.status(404).send({ error: "not_found", message: "trashed record not found" });
+    return { ok: true };
+  });
+
+  app.delete("/api/v1/recycle-bin/:id/permanent", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid record id" });
+    const tenantId = req.ctx.tenantId;
+    const deleted = await withTenant(pool, tenantId, (db) => permanentDeleteEntity(db, tenantId, id));
+    if (!deleted) return reply.status(404).send({ error: "not_found", message: "trashed record not found" });
+    return { ok: true };
+  });
+
+  app.get("/api/v1/records/:entityId/history", async (req, reply) => {
+    const { entityId } = req.params as { entityId: string };
+    if (!TenantId.safeParse(entityId).success) return reply.status(400).send({ error: "bad_request", message: "invalid entity id" });
+    const q = req.query as { field?: string };
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, entityId);
+      if (!entity) return null;
+      return listEntityFieldHistory(db, tenantId, entityId, q.field ? { field: q.field } : {});
+    });
+    if (!outcome) return reply.status(404).send({ error: "not_found", message: "record not found" });
+    return { history: outcome };
+  });
+
+  app.get("/api/v1/forecast/categories", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const categories = await withTenant(pool, tenantId, async (db) => {
+      const deals = await listEntities(db, tenantId, "deal", { limit: 1000 });
+      const byEntity = await currentFieldsForType(db, tenantId, "deal");
+      const items = deals.map((deal) => {
+        const fields = byEntity.get(deal.id) ?? new Map<string, unknown>();
+        const { ctx } = dealContextFromFields(deal, fields);
+        return {
+          stage: ctx.stage,
+          amountUsd: ctx.amountUsd ?? null,
+          daysSinceReply: ctx.daysSinceReply,
+          category: parseForecastCategory(fields.get("forecastCategory")),
+        };
+      });
+      return summarizeByCategory(items);
+    });
+    return { categories };
+  });
+
+  app.put("/api/v1/deals/:id/forecast-category", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid deal id" });
+    const body = (req.body ?? {}) as { category?: unknown };
+    const category = parseForecastCategory(body.category);
+    if (!category) return reply.status(400).send({ error: "bad_request", message: "category must be one of: pipeline, best_case, commit, closed, omitted" });
+    const tenantId = req.ctx.tenantId;
+    const ok = await withTenant(pool, tenantId, async (db) => {
+      const deal = await getEntity(db, tenantId, id);
+      if (!deal || deal.entityType !== "deal") return false;
+      await setField(db, {
+        tenantId,
+        entityId: id,
+        field: "forecastCategory",
+        value: category,
+        sourceId: `ui:${id}`,
+        confidence: 1,
+        model: "forecast/categories",
+        promptVersion: "v1",
+      });
+      return true;
+    });
+    if (!ok) return reply.status(404).send({ error: "not_found", message: "deal not found" });
+    return { category };
+  });
+
+  app.post("/api/v1/price-books", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { name?: unknown; currency?: unknown };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) return reply.status(400).send({ error: "bad_request", message: "name is required" });
+    const tenantId = req.ctx.tenantId;
+    const priceBook = await withTenant(pool, tenantId, (db) =>
+      createPriceBook(db, {
+        tenantId,
+        name,
+        currency: typeof body.currency === "string" && body.currency.trim() ? body.currency.trim() : undefined,
+        createdBy: req.ctx.userId,
+      }),
+    );
+    return reply.status(201).send({ priceBook });
+  });
+
+  app.get("/api/v1/price-books", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const priceBooks = await withTenant(pool, tenantId, (db) => listPriceBooks(db, tenantId));
+    return { priceBooks };
+  });
+
+  app.get("/api/v1/price-books/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid price book id" });
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const priceBook = await getPriceBook(db, tenantId, id);
+      if (!priceBook) return null;
+      const entries = await listPriceBookEntries(db, tenantId, id);
+      return { priceBook, entries };
+    });
+    if (!outcome) return reply.status(404).send({ error: "not_found", message: "price book not found" });
+    return outcome;
+  });
+
+  app.delete("/api/v1/price-books/:id", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid price book id" });
+    const tenantId = req.ctx.tenantId;
+    const deleted = await withTenant(pool, tenantId, (db) => deletePriceBook(db, tenantId, id));
+    if (!deleted) return reply.status(404).send({ error: "not_found", message: "price book not found" });
+    return { ok: true };
+  });
+
+  app.post("/api/v1/price-books/:id/entries", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid price book id" });
+    const body = (req.body ?? {}) as { productId?: unknown; unitPriceUsd?: unknown };
+    const productId = typeof body.productId === "string" ? body.productId : "";
+    const unitPriceUsd = typeof body.unitPriceUsd === "number" ? body.unitPriceUsd : NaN;
+    if (!TenantId.safeParse(productId).success || !Number.isFinite(unitPriceUsd) || unitPriceUsd < 0) {
+      return reply.status(400).send({ error: "bad_request", message: "productId and a non-negative unitPriceUsd are required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const priceBook = await getPriceBook(db, tenantId, id);
+      if (!priceBook) return { noBook: true as const };
+      const product = await getProductById(db, tenantId, productId);
+      if (!product) return { noProduct: true as const };
+      const entry = await upsertPriceBookEntry(db, { tenantId, priceBookId: id, productId, unitPriceUsd });
+      return { entry };
+    });
+    if ("noBook" in outcome) return reply.status(404).send({ error: "not_found", message: "price book not found" });
+    if ("noProduct" in outcome) return reply.status(404).send({ error: "not_found", message: "product not found" });
+    return reply.status(201).send({ entry: outcome.entry });
+  });
+
+  app.delete("/api/v1/price-books/entries/:entryId", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { entryId } = req.params as { entryId: string };
+    if (!TenantId.safeParse(entryId).success) return reply.status(400).send({ error: "bad_request", message: "invalid entry id" });
+    const tenantId = req.ctx.tenantId;
+    const deleted = await withTenant(pool, tenantId, (db) => deletePriceBookEntry(db, tenantId, entryId));
+    if (!deleted) return reply.status(404).send({ error: "not_found", message: "price book entry not found" });
+    return { ok: true };
+  });
+
+  const DUPLICATE_TYPES = ["person", "account", "lead", "deal"];
+
+  app.get("/api/v1/duplicates", async (req, reply) => {
+    const q = req.query as { type?: string };
+    const type = q.type && DUPLICATE_TYPES.includes(q.type) ? q.type : "person";
+    if (q.type && !DUPLICATE_TYPES.includes(q.type)) {
+      return reply.status(400).send({ error: "bad_request", message: `type must be one of: ${DUPLICATE_TYPES.join(", ")}` });
+    }
+    const tenantId = req.ctx.tenantId;
+    const clusters = await withTenant(pool, tenantId, async (db) => {
+      const entities = await listEntities(db, tenantId, type as EntityType, { limit: 500 });
+      const byEntity = await currentFieldsForType(db, tenantId, type);
+      const records: DedupeRecord[] = entities.map((e) => ({
+        id: e.id,
+        entityType: type,
+        name: e.name,
+        fields: byEntity.get(e.id) ?? new Map<string, unknown>(),
+      }));
+      const dismissed = await listDismissedPairs(db, tenantId);
+      const dismissedSet = new Set(dismissed.map((p) => `${p.entityA}|${p.entityB}`));
+      const found = findDuplicateClusters(records, { dismissedPairs: dismissedSet });
+      const nameById = new Map(entities.map((e) => [e.id, e.name]));
+      return found.map((c) => ({
+        ...c,
+        records: c.entityIds.map((id) => ({ id, name: nameById.get(id) ?? null })),
+      }));
+    });
+    return { clusters };
+  });
+
+  app.post("/api/v1/duplicates/dismiss", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { entityA?: unknown; entityB?: unknown };
+    const entityA = typeof body.entityA === "string" ? body.entityA : "";
+    const entityB = typeof body.entityB === "string" ? body.entityB : "";
+    if (!TenantId.safeParse(entityA).success || !TenantId.safeParse(entityB).success || entityA === entityB) {
+      return reply.status(400).send({ error: "bad_request", message: "entityA and entityB must be two distinct record ids" });
+    }
+    const tenantId = req.ctx.tenantId;
+    await withTenant(pool, tenantId, (db) =>
+      dismissDuplicatePair(db, { tenantId, entityA, entityB, dismissedBy: req.ctx.userId }),
+    );
+    return { ok: true };
+  });
+
+  app.post("/api/v1/duplicates/merge", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { primaryId?: unknown; duplicateIds?: unknown };
+    const primaryId = typeof body.primaryId === "string" ? body.primaryId : "";
+    const duplicateIds = Array.isArray(body.duplicateIds)
+      ? body.duplicateIds.filter((v): v is string => typeof v === "string" && TenantId.safeParse(v).success)
+      : [];
+    if (!TenantId.safeParse(primaryId).success || duplicateIds.length === 0 || duplicateIds.length > 20 || duplicateIds.includes(primaryId)) {
+      return reply.status(400).send({ error: "bad_request", message: "primaryId and 1..20 duplicateIds (excluding primary) are required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const primary = await getEntity(db, tenantId, primaryId);
+      if (!primary) return { notFound: true as const };
+      const primaryFields = await entityFieldsOf(db, tenantId, primary.entityType, primaryId);
+      for (const dupId of duplicateIds) {
+        const dup = await getEntity(db, tenantId, dupId);
+        if (!dup || dup.entityType !== primary.entityType) return { badType: true as const };
+        const dupFields = await entityFieldsOf(db, tenantId, primary.entityType, dupId);
+        for (const [k, v] of dupFields) {
+          if (!primaryFields.has(k)) {
+            await setField(db, {
+              tenantId,
+              entityId: primaryId,
+              field: k,
+              value: v,
+              sourceId: `merge:${dupId}`,
+              confidence: 1,
+              model: "dedupe/merge",
+              promptVersion: "v1",
+            });
+            primaryFields.set(k, v);
+          }
+        }
+        await db.query(
+          `UPDATE actions SET target_entity_id = $3 WHERE tenant_id = $1 AND target_entity_id = $2`,
+          [tenantId, dupId, primaryId],
+        );
+        await softDeleteEntity(db, tenantId, dupId);
+      }
+      return { merged: duplicateIds.length };
+    });
+    if ("notFound" in outcome) return reply.status(404).send({ error: "not_found", message: "primary record not found" });
+    if ("badType" in outcome) return reply.status(400).send({ error: "bad_request", message: "all duplicates must exist and share the primary record type" });
+    return { merged: outcome.merged };
+  });
+
+  async function resolveMassTargetIds(
+    db: Queryable,
+    tenantId: string,
+    key: string,
+    body: { entityIds?: unknown; segmentId?: unknown },
+  ): Promise<{ ids: string[] } | { status: number; error: string; message: string }> {
+    const resolved = await resolveModuleKey(db, tenantId, key);
+    if (!resolved) return { status: 404, error: "not_found", message: `unknown module: ${key}` };
+    let ids: string[] = [];
+    if (typeof body.segmentId === "string" && body.segmentId) {
+      const segment = await getSegment(db, tenantId, body.segmentId);
+      if (!segment) return { status: 404, error: "not_found", message: "segment not found" };
+      if (segment.entityType !== key) return { status: 400, error: "bad_request", message: "segment entity type does not match entityType" };
+      ids = await evaluateSegmentIds(db, tenantId, segment);
+    } else if (Array.isArray(body.entityIds)) {
+      if (!body.entityIds.every((v) => typeof v === "string" && TenantId.safeParse(v).success)) {
+        return { status: 400, error: "bad_request", message: "entityIds must be record ids" };
+      }
+      ids = body.entityIds as string[];
+    } else {
+      return { status: 400, error: "bad_request", message: "entityIds[] or segmentId is required" };
+    }
+    if (ids.length > 500) return { status: 400, error: "bad_request", message: "at most 500 records per mass operation" };
+    return { ids };
+  }
+
+  app.post("/api/v1/mass-update", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { entityType?: unknown; entityIds?: unknown; segmentId?: unknown; field?: unknown; value?: unknown };
+    const key = typeof body.entityType === "string" ? body.entityType : "";
+    const field = typeof body.field === "string" ? body.field.trim() : "";
+    if (!key || !field || body.value === undefined) {
+      return reply.status(400).send({ error: "bad_request", message: "entityType, field and value are required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const resolved = await resolveMassTargetIds(db, tenantId, key, body);
+      if ("status" in resolved) return resolved;
+      const defs = await db.query<StudioDefRow>(
+        `SELECT key, type, validation, required FROM custom_field_defs WHERE tenant_id = $1 AND entity_type = $2`,
+        [tenantId, key],
+      );
+      const bare = field.startsWith("custom.") ? field.slice("custom.".length) : field;
+      const def = defs.rows.find((d) => d.key === bare);
+      if (def) {
+        const err = validateValueAgainstDef(def, body.value);
+        if (err) return { status: 400, error: "bad_request", message: err };
+      }
+      const storedKey = def ? `custom.${bare}` : field;
+      let updated = 0;
+      for (const id of resolved.ids) {
+        const entity = await getEntity(db, tenantId, id);
+        if (!entity || entity.entityType !== key) continue;
+        await setField(db, {
+          tenantId,
+          entityId: id,
+          field: storedKey,
+          value: body.value,
+          sourceId: `mass:${key}`,
+          confidence: 1,
+          model: "mass/update",
+          promptVersion: "v1",
+        });
+        updated++;
+      }
+      return { updated };
+    });
+    if ("status" in outcome) return reply.status(outcome.status).send({ error: outcome.error, message: outcome.message });
+    return { updated: outcome.updated };
+  });
+
+  app.post("/api/v1/mass-delete", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { entityType?: unknown; entityIds?: unknown; segmentId?: unknown };
+    const key = typeof body.entityType === "string" ? body.entityType : "";
+    if (!key) return reply.status(400).send({ error: "bad_request", message: "entityType is required" });
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const resolved = await resolveMassTargetIds(db, tenantId, key, body);
+      if ("status" in resolved) return resolved;
+      let deleted = 0;
+      for (const id of resolved.ids) {
+        const entity = await getEntity(db, tenantId, id);
+        if (!entity || entity.entityType !== key) continue;
+        if (await softDeleteEntity(db, tenantId, id)) deleted++;
+      }
+      return { deleted };
+    });
+    if ("status" in outcome) return reply.status(outcome.status).send({ error: outcome.error, message: outcome.message });
+    return { deleted: outcome.deleted };
+  });
+
+  app.post("/api/v1/mass-transfer", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { entityType?: unknown; entityIds?: unknown; segmentId?: unknown; toUserId?: unknown };
+    const key = typeof body.entityType === "string" ? body.entityType : "";
+    const toUserId = typeof body.toUserId === "string" ? body.toUserId : "";
+    if (!key || !TenantId.safeParse(toUserId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "entityType and a valid toUserId are required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const userRes = await db.query<{ id: string }>(
+        `SELECT id FROM users WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, toUserId],
+      );
+      if (!userRes.rows[0]) return { status: 400, error: "bad_request", message: "target user not found in this workspace" };
+      const resolved = await resolveMassTargetIds(db, tenantId, key, body);
+      if ("status" in resolved) return resolved;
+      let transferred = 0;
+      for (const id of resolved.ids) {
+        const entity = await getEntity(db, tenantId, id);
+        if (!entity || entity.entityType !== key) continue;
+        await setField(db, {
+          tenantId,
+          entityId: id,
+          field: "ownerId",
+          value: toUserId,
+          sourceId: `mass-transfer:${key}`,
+          confidence: 1,
+          model: "mass/transfer",
+          promptVersion: "v1",
+        });
+        transferred++;
+      }
+      return { transferred };
+    });
+    if ("status" in outcome) return reply.status(outcome.status).send({ error: outcome.error, message: outcome.message });
+    return { transferred: outcome.transferred };
+  });
+
   /* ================= Segments & cadences ================= */
   const SEGMENT_ENTITY_TYPES = ["lead", "deal", "person", "account", "case", "order", "contract", "activity"];
 
@@ -17150,22 +17572,70 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     };
   }
 
+  interface StudioDefRow {
+    key: string;
+    type: string;
+    validation: unknown;
+    required: boolean;
+  }
+
+  function validateValueAgainstDef(def: StudioDefRow, value: unknown): string | null {
+    if (value === null || value === undefined || value === "") {
+      return def.required ? `field ${def.key} is required` : null;
+    }
+    switch (def.type) {
+      case "number":
+      case "currency":
+        if (typeof value === "number" && Number.isFinite(value)) return null;
+        if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) return null;
+        return `field ${def.key} must be a number`;
+      case "date":
+        return typeof value === "string" && Number.isFinite(Date.parse(value)) ? null : `field ${def.key} must be a valid date`;
+      case "bool":
+        return typeof value === "boolean" ? null : `field ${def.key} must be true or false`;
+      case "enum": {
+        const options = (def.validation as { options?: unknown } | null)?.options;
+        const opts = Array.isArray(options) ? options.filter((o): o is string => typeof o === "string") : [];
+        if (opts.length === 0) return typeof value === "string" ? null : `field ${def.key} must be one of the configured options`;
+        return typeof value === "string" && opts.includes(value) ? null : `field ${def.key} must be one of: ${opts.join(", ")}`;
+      }
+      default:
+        return typeof value === "string" ? null : `field ${def.key} must be text`;
+    }
+  }
+
   async function validatedModuleWrites(
     db: Queryable,
     tenantId: string,
     key: string,
     raw: Record<string, unknown>,
-  ): Promise<Array<{ storedKey: string; value: unknown }> | { unknownField: string }> {
-    const defs = await db.query<{ key: string }>(
-      `SELECT key FROM custom_field_defs WHERE tenant_id = $1 AND entity_type = $2`,
+    opts?: { requireRequired?: boolean },
+  ): Promise<
+    Array<{ storedKey: string; value: unknown }> | { unknownField: string } | { invalidField: string; message: string }
+  > {
+    const defs = await db.query<StudioDefRow>(
+      `SELECT key, type, validation, required FROM custom_field_defs WHERE tenant_id = $1 AND entity_type = $2`,
       [tenantId, key],
     );
-    const defKeys = new Set(defs.rows.map((d) => d.key));
+    const defByKey = new Map(defs.rows.map((d) => [d.key, d]));
     const writes: Array<{ storedKey: string; value: unknown }> = [];
     for (const [k, v] of Object.entries(raw)) {
       const bare = k.startsWith("custom.") ? k.slice("custom.".length) : k;
-      if (defKeys.size > 0 && !defKeys.has(bare)) return { unknownField: bare };
-      writes.push({ storedKey: defKeys.size > 0 ? `custom.${bare}` : k, value: v });
+      const def = defByKey.get(bare);
+      if (defByKey.size > 0 && !def) return { unknownField: bare };
+      if (def) {
+        const err = validateValueAgainstDef(def, v);
+        if (err) return { invalidField: bare, message: err };
+      }
+      writes.push({ storedKey: defByKey.size > 0 ? `custom.${bare}` : k, value: v });
+    }
+    if (opts?.requireRequired) {
+      for (const def of defs.rows) {
+        if (!def.required) continue;
+        if (!writes.some((w) => w.storedKey === `custom.${def.key}`)) {
+          return { invalidField: def.key, message: `field ${def.key} is required` };
+        }
+      }
     }
     return writes;
   }
@@ -17285,8 +17755,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     const outcome = await withTenant(pool, tenantId, async (db) => {
       const resolved = await resolveModuleKey(db, tenantId, key);
       if (!resolved) return { notFound: true as const };
-      const writes = await validatedModuleWrites(db, tenantId, key, rawFields);
+      const writes = await validatedModuleWrites(db, tenantId, key, rawFields, { requireRequired: true });
       if ("unknownField" in writes) return { unknownField: writes.unknownField };
+      if ("invalidField" in writes) return { invalidField: writes.invalidField, message: writes.message };
       const entity = await createEntity(db, { tenantId, entityType: key as EntityType, name });
       await setField(db, { tenantId, entityId: entity.id, field: "name", value: name, sourceId: `modules:${key}`, confidence: 1, model: "modules/api", promptVersion: "v1" });
       for (const w of writes) {
@@ -17297,6 +17768,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     });
     if ("notFound" in outcome) return reply.status(404).send({ error: "not_found", message: `unknown module: ${key}` });
     if ("unknownField" in outcome) return reply.status(400).send({ error: "bad_request", message: `unknown field for module ${key}: ${outcome.unknownField}` });
+    if ("invalidField" in outcome) return reply.status(400).send({ error: "bad_request", message: outcome.message });
     return reply.status(201).send({ record: outcome.record });
   });
 
@@ -17332,6 +17804,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       if (!entity || entity.entityType !== key) return { notFound: true as const };
       const writes = await validatedModuleWrites(db, tenantId, key, rawFields);
       if ("unknownField" in writes) return { unknownField: writes.unknownField };
+      if ("invalidField" in writes) return { invalidField: writes.invalidField, message: writes.message };
       if (newName) {
         await db.query(`UPDATE entities SET name = $3 WHERE tenant_id = $1 AND id = $2`, [tenantId, id, newName]);
         await setField(db, { tenantId, entityId: id, field: "name", value: newName, sourceId: `modules:${key}`, confidence: 1, model: "modules/api", promptVersion: "v1" });
@@ -17345,6 +17818,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     });
     if ("notFound" in outcome) return reply.status(404).send({ error: "not_found", message: "record not found" });
     if ("unknownField" in outcome) return reply.status(400).send({ error: "bad_request", message: `unknown field for module ${key}: ${outcome.unknownField}` });
+    if ("invalidField" in outcome) return reply.status(400).send({ error: "bad_request", message: outcome.message });
     return { record: outcome.record };
   });
 
@@ -17358,8 +17832,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       if (!resolved) return { notFound: true as const };
       const entity = await getEntity(db, tenantId, id);
       if (!entity || entity.entityType !== key) return { notFound: true as const };
-      await db.query(`UPDATE actions SET target_entity_id = NULL WHERE tenant_id = $1 AND target_entity_id = $2`, [tenantId, id]);
-      await db.query(`DELETE FROM entities WHERE tenant_id = $1 AND id = $2`, [tenantId, id]);
+      await softDeleteEntity(db, tenantId, id);
       return { ok: true as const };
     });
     if ("notFound" in outcome) return reply.status(404).send({ error: "not_found", message: "record not found" });

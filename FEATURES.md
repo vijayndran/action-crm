@@ -91,7 +91,7 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Campaign send throttle | Built | Optional per-minute cap per campaign; approval sends up to the rolling-minute allowance and defers the rest (re-approve to continue) |
 | Projects & tasks | Built | Project/task entities with status/priority/assignee/due dates; project detail aggregates task counts |
 | Calendar | Built | Month aggregation across activities, case dues, task dues, and expected deal closes |
-| Studio (custom field builder) | Built | Field-def CRUD per record type (admin), values set via `PATCH /records/:id/fields` with provenance |
+| Studio (custom field builder) | Built | Field-def CRUD per record type (admin), values set via `PATCH /records/:id/fields` with provenance; defs now enforced on write — type checks (number/date/bool), enum options, and `required` on module-record create |
 | Security groups (restrictive ACL) | Built | Groups + members; grouped records readable only by members/owner/admins on detail endpoints |
 | Customer portal auth | Built | Contact-linked accounts with verification, reset, TOTP MFA, sessions; session-scoped portal APIs with legacy email-match fallback |
 | CSV import: contacts, accounts, deals | Built | Header auto-mapping for Salesforce, HubSpot, Dynamics, Pipedrive, Zoho, Freshsales exports; dry-run; dedupe; import provenance |
@@ -230,3 +230,14 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Omnichannel inbound | Built | WhatsApp-style signed-key webhook (`OMNI_WEBHOOK_KEY`, `x-omni-key`) creates conversations and links chatter posts to people by email; public live-chat widget page (`/live-chat`) with session + polling; unified inbox (`GET /api/v1/omnichannel/inbox`) merges chatter + omni messages; replies recorded as outbound messages (provider delivery needs credentials) |
 | Mobile | Built (PWA) | Installable PWA (manifest + service worker) is the mobile experience; no native iOS/Android apps |
 | ML scoring | Built | Logistic-regression training on labeled deals/leads (`POST /api/v1/einstein/models/train`, ≥3 per class, models stored in `ai_models`); `POST /api/v1/einstein/models/predict` writes `win_probability`/`lead_score` with per-feature contributions and supersedes heuristic scores when a model exists |
+
+## 11. Quick-wins parity tier (migration 0052)
+
+| Feature | Status | Notes |
+|---|---|---|
+| Recycle bin | Built | Module-record deletes soft-delete (`entities.deleted_at`); Settings panel lists trash with restore and permanent delete (admin); purging helper in repo |
+| Record field history | Built | `GET /api/v1/records/:id/history` returns every field version (current + superseded) with provenance, newest first; History button on module records |
+| Forecast categories | Built | Pipeline / Best Case / Commit / Closed / Omitted derived from stage + days-since-reply (`GET /api/v1/forecast/categories`), per-deal override via `PUT /deals/:id/forecast-category`; chips in Forecast view |
+| Price books | Built | Named price books with per-product entry prices (Settings panel); entries list catalog price alongside book price |
+| Mass operations | Built | `POST /api/v1/mass-update` (field validation vs Studio defs), `/mass-delete` (soft-delete to recycle bin), `/mass-transfer` (ownerId reassignment); targets by id list or segment, ≤500 |
+| Duplicate management | Built | `GET /api/v1/duplicates?type=` clusters by email/phone/name similarity; dismiss persists per pair (excluded from future scans); merge folds missing fields into the primary record, retargets actions, and trashes duplicates |

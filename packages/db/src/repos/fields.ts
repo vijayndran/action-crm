@@ -170,3 +170,79 @@ export async function explainField(
   );
   return { field: current, history: res.rows.map(mapField) };
 }
+
+export interface FieldHistoryRecord {
+  id: string;
+  field: string;
+  value: unknown;
+  sourceId: string | null;
+  confidence: number | null;
+  model: string | null;
+  promptVersion: string | null;
+  observedAt: string;
+  superseded: boolean;
+}
+
+interface FieldHistoryRow {
+  id: string;
+  field: string;
+  value: unknown;
+  source_id: string | null;
+  confidence: string | number | null;
+  model: string | null;
+  prompt_version: string | null;
+  observed_at: Date;
+  superseded: boolean;
+}
+
+function mapFieldHistory(row: FieldHistoryRow): FieldHistoryRecord {
+  return {
+    id: row.id,
+    field: row.field,
+    value: row.value,
+    sourceId: row.source_id,
+    confidence: row.confidence === null ? null : Number(row.confidence),
+    model: row.model,
+    promptVersion: row.prompt_version,
+    observedAt: row.observed_at.toISOString(),
+    superseded: row.superseded,
+  };
+}
+
+export interface ListEntityFieldHistoryOptions {
+  field?: string;
+}
+
+/**
+ * All versions of an entity's fields (current + superseded), newest first.
+ * Superseded = a newer row exists with supersedes = this id (inverse of
+ * CURRENT_PREDICATE).
+ */
+export async function listEntityFieldHistory(
+  db: Queryable,
+  tenantId: string,
+  entityId: string,
+  options: ListEntityFieldHistoryOptions = {},
+): Promise<FieldHistoryRecord[]> {
+  const params: unknown[] = [tenantId, entityId];
+  let where = "ef.tenant_id = $1 AND ef.entity_id = $2";
+  if (options.field) {
+    params.push(options.field);
+    where += ` AND ef.field = $${params.length}`;
+  }
+  const res = await db.query<FieldHistoryRow>(
+    `SELECT ef.id, ef.field, ef.value, ef.source_id, ef.confidence, ef.model, ef.prompt_version, ef.observed_at,
+       EXISTS (
+         SELECT 1 FROM entity_fields newer
+         WHERE newer.tenant_id = ef.tenant_id
+           AND newer.entity_id = ef.entity_id
+           AND newer.field = ef.field
+           AND newer.supersedes = ef.id
+       ) AS superseded
+     FROM entity_fields ef
+     WHERE ${where}
+     ORDER BY ef.observed_at DESC, superseded ASC, ef.created_at DESC`,
+    params,
+  );
+  return res.rows.map(mapFieldHistory);
+}

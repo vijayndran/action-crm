@@ -59,7 +59,7 @@ export async function getEntity(
   id: string,
 ): Promise<EntityRecord | null> {
   const res = await db.query<EntityRow>(
-    `SELECT ${ENTITY_COLUMNS} FROM entities WHERE tenant_id = $1 AND id = $2`,
+    `SELECT ${ENTITY_COLUMNS} FROM entities WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
     [tenantId, id],
   );
   const row = res.rows[0];
@@ -78,7 +78,7 @@ export async function findEntityIdByFieldValue(
     `SELECT ef.entity_id
      FROM entity_fields ef
      JOIN entities e ON e.id = ef.entity_id
-     WHERE ef.tenant_id = $1 AND e.entity_type = $2 AND ef.field = $3 AND ef.value = $4::jsonb
+     WHERE ef.tenant_id = $1 AND e.entity_type = $2 AND ef.field = $3 AND ef.value = $4::jsonb AND e.deleted_at IS NULL
        AND NOT EXISTS (
          SELECT 1 FROM entity_fields newer
          WHERE newer.tenant_id = ef.tenant_id
@@ -107,7 +107,7 @@ export async function listEntities(
   options: ListEntitiesOptions = {},
 ): Promise<EntityRecord[]> {
   const params: unknown[] = [tenantId];
-  let where = "tenant_id = $1";
+  let where = "tenant_id = $1 AND deleted_at IS NULL";
   if (entityType) {
     params.push(entityType);
     where += ` AND entity_type = $${params.length}`;

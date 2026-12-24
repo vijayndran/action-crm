@@ -3322,6 +3322,7 @@ ${STYLE}
         <div class="kpi-foot"><span id="fk-atrisk-foot">High/critical health</span></div>
       </div>
     </div>
+    <div id="fc-summary"></div>
     <section class="record-card" aria-labelledby="forecast-stages-title">
       <div class="record-head"><h2 id="forecast-stages-title">Weighted pipeline by stage</h2></div>
       <div class="brief-body" id="forecast-stages"></div>
@@ -5477,9 +5478,63 @@ ${STYLE}
       <p class="setting-status" id="mod-rec-status" role="status"></p>
       <table class="fields accounts-table">
         <caption>Module records</caption>
-        <thead><tr><th scope="col">Name</th><th scope="col">Fields</th><th scope="col">Updated</th></tr></thead>
+        <thead><tr><th scope="col">Name</th><th scope="col">Fields</th><th scope="col">Updated</th><th scope="col" class="right">Actions</th></tr></thead>
         <tbody id="mod-rec-rows"></tbody>
       </table>
+      <h2>Recycle bin</h2>
+      <p class="hint" style="margin-bottom:8px">Deleted records across the workspace. Restore a record to put it back, or delete it permanently — permanent deletion cannot be undone.</p>
+      <div class="actions"><button type="button" class="btn" id="trash-reload-btn">Reload recycle bin</button></div>
+      <p class="setting-status" id="trash-status" role="status"></p>
+      <table class="fields accounts-table">
+        <caption>Recycle bin</caption>
+        <thead><tr><th scope="col">Type</th><th scope="col">Name</th><th scope="col">Deleted</th><th scope="col" class="right">Actions</th></tr></thead>
+        <tbody id="trash-rows"></tbody>
+      </table>
+      <h2>Duplicates</h2>
+      <p class="hint" style="margin-bottom:8px">Scan a record type for likely duplicates. Merge keeps the first record and folds the rest into it; dismissing a pair stops it being flagged again.</p>
+      <div class="form-grid">
+        <div><label for="dup-type">Type</label><select id="dup-type" class="stage-move"><option value="person">Person</option><option value="account">Account</option><option value="lead">Lead</option><option value="deal">Deal</option></select></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="dup-scan-btn">Scan for duplicates</button></div>
+      <p class="setting-status" id="dup-status" role="status"></p>
+      <div id="dup-clusters"></div>
+      <h2>Price books</h2>
+      <p class="hint" style="margin-bottom:8px">Named price lists per currency. Open a book to set per-product prices that differ from catalog prices.</p>
+      <div class="form-grid">
+        <div><label for="pb-name">Name</label><input id="pb-name" type="text" placeholder="Enterprise USD" /></div>
+        <div><label for="pb-currency">Currency</label><input id="pb-currency" type="text" value="USD" placeholder="USD" /></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="pb-create-btn">Create price book</button></div>
+      <p class="setting-status" id="pb-status" role="status"></p>
+      <table class="fields accounts-table">
+        <caption>Price books</caption>
+        <thead><tr><th scope="col">Name</th><th scope="col">Currency</th><th scope="col" class="right">Actions</th></tr></thead>
+        <tbody id="pb-rows"></tbody>
+      </table>
+      <h3 id="pb-detail-title">Price book detail</h3>
+      <div class="form-grid">
+        <div><label for="pb-product-sel">Product</label><select id="pb-product-sel" class="stage-move"></select></div>
+        <div><label for="pb-entry-price">Book price (USD)</label><input id="pb-entry-price" type="number" min="0" step="0.01" placeholder="100" /></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="pb-add-entry-btn">Add entry</button></div>
+      <table class="fields accounts-table">
+        <caption>Price book entries</caption>
+        <thead><tr><th scope="col">Product</th><th scope="col">SKU</th><th scope="col">Book price</th><th scope="col">Catalog price</th><th scope="col" class="right">Action</th></tr></thead>
+        <tbody id="pb-entry-rows"></tbody>
+      </table>
+      <h2>Data tools</h2>
+      <p class="hint" style="margin-bottom:8px">Mass update, delete, or transfer records. Paste one record UUID per line, or give a segment ID instead. Delete and transfer ask for confirmation.</p>
+      <div class="form-grid">
+        <div><label for="mass-type">Entity type / module key</label><input id="mass-type" type="text" placeholder="person" /></div>
+        <div><label for="mass-action">Action</label><select id="mass-action" class="stage-move"><option value="update">Update</option><option value="delete">Delete</option><option value="transfer">Transfer</option></select></div>
+        <div><label for="mass-ids">Record IDs (one per line)</label><textarea id="mass-ids" rows="3" placeholder="One record UUID per line"></textarea></div>
+        <div><label for="mass-segment">Segment ID (alternative to IDs)</label><input id="mass-segment" type="text" placeholder="Segment UUID" /></div>
+        <div><label for="mass-field">Field (update only)</label><input id="mass-field" type="text" placeholder="status" /></div>
+        <div><label for="mass-value">Value (update only)</label><input id="mass-value" type="text" placeholder="New value" /></div>
+        <div><label for="mass-user">User ID (transfer only)</label><input id="mass-user" type="text" placeholder="User UUID" /></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="mass-apply-btn">Apply</button></div>
+      <p class="setting-status" id="mass-status" role="status"></p>
       <h2>Territories</h2>
       <p class="hint" style="margin-bottom:8px">Territories auto-assign matching accounts and leads to an owner (first matching territory wins). Criteria are JSON: [{"field":"region","op":"equals","value":"North"}]. Ops: equals, contains, gte, lte — all conditions must match.</p>
       <div class="form-grid">
@@ -12657,6 +12712,27 @@ ${STYLE}
       status.textContent = "Could not load forecast. " + err.message;
       status.className = "status error";
     }
+    try {
+      var fcData = await api("/api/v1/forecast/categories");
+      var fcEl = document.getElementById("fc-summary");
+      if (fcEl) {
+        var cats = fcData.categories || {};
+        var fcDefs = [
+          ["pipeline", "Pipeline"],
+          ["best_case", "Best Case"],
+          ["commit", "Commit"],
+          ["closed", "Closed"],
+          ["omitted", "Omitted"],
+        ];
+        fcEl.innerHTML = "";
+        fcDefs.forEach(function (def, idx) {
+          if (idx > 0) fcEl.appendChild(document.createTextNode(" · "));
+          var cat = cats[def[0]] || {};
+          var chip = el("span", "chip", def[1] + " " + fmtMoney(cat.totalUsd || 0) + " (" + (cat.count || 0) + ")");
+          fcEl.appendChild(chip);
+        });
+      }
+    } catch (e) { /* forecast categories are best-effort */ }
   }
   document.getElementById("forecast-period").addEventListener("change", loadForecastRisk);
   document.getElementById("forecast-refresh-btn").addEventListener("click", loadForecastRisk);
@@ -13739,7 +13815,7 @@ ${STYLE}
       if (!records.length) {
         var emptyTr = document.createElement("tr");
         var emptyTd = el("td", null, "No records yet.");
-        emptyTd.colSpan = 3;
+        emptyTd.colSpan = 4;
         emptyTr.appendChild(emptyTd);
         tbody.appendChild(emptyTr);
         return;
@@ -13749,6 +13825,36 @@ ${STYLE}
         tr.appendChild(el("td", "acct-name", r.name || ""));
         tr.appendChild(el("td", "acct-meta", JSON.stringify(r.fields || {})));
         tr.appendChild(el("td", "acct-meta", fmtDate(r.updatedAt)));
+        var td = document.createElement("td");
+        td.className = "right";
+        var histBtn = document.createElement("button");
+        histBtn.type = "button";
+        histBtn.className = "btn";
+        histBtn.textContent = "History";
+        histBtn.addEventListener("click", async function () {
+          var statusEl = document.getElementById("mod-rec-status");
+          try {
+            var histData = await api("/api/v1/records/" + encodeURIComponent(r.id) + "/history");
+            var histEntries = histData.history || [];
+            var histLines = histEntries.slice(0, 12).map(function (h) {
+              var when = h.observedAt ? fmtDate(h.observedAt) : "—";
+              return h.field + " = " + JSON.stringify(h.value) + " (" + when + ")";
+            });
+            if (!histLines.length) histLines = ["No history for this record yet."];
+            if (statusEl) {
+              statusEl.className = "setting-status";
+              statusEl.style.whiteSpace = "pre-line";
+              statusEl.textContent = histLines.join("\\n");
+            }
+          } catch (err) {
+            if (statusEl) {
+              statusEl.className = "setting-status error";
+              statusEl.textContent = "Could not load history: " + err.message;
+            }
+          }
+        });
+        td.appendChild(histBtn);
+        tr.appendChild(td);
         tbody.appendChild(tr);
       });
     } catch (e) { /* module records are best-effort */ }
@@ -13808,6 +13914,258 @@ ${STYLE}
         tbody.appendChild(tr);
       });
     } catch (e) { /* custom modules are best-effort */ }
+  }
+  async function loadTrash() {
+    var tbody = document.getElementById("trash-rows");
+    if (!tbody) return;
+    tbody.innerHTML = "";
+    try {
+      var data = await api("/api/v1/recycle-bin");
+      var records = data.records || [];
+      if (!records.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "Recycle bin is empty.");
+        emptyTd.colSpan = 4;
+        emptyTr.appendChild(emptyTd);
+        tbody.appendChild(emptyTr);
+        return;
+      }
+      records.forEach(function (r) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", null, r.entityType || "—"));
+        tr.appendChild(el("td", "acct-name", r.name || r.id || ""));
+        tr.appendChild(el("td", "acct-meta", fmtDate(r.deletedAt)));
+        var td = document.createElement("td");
+        td.className = "right";
+        var restoreBtn = document.createElement("button");
+        restoreBtn.type = "button";
+        restoreBtn.className = "btn";
+        restoreBtn.textContent = "Restore";
+        restoreBtn.addEventListener("click", async function () {
+          restoreBtn.disabled = true;
+          try {
+            await api("/api/v1/recycle-bin/" + encodeURIComponent(r.id) + "/restore", { method: "POST" });
+            loadTrash();
+          } catch (err) {
+            restoreBtn.disabled = false;
+            window.alert("Could not restore record: " + err.message);
+          }
+        });
+        var permBtn = document.createElement("button");
+        permBtn.type = "button";
+        permBtn.className = "btn danger";
+        permBtn.textContent = "Delete permanently";
+        permBtn.addEventListener("click", async function () {
+          if (!window.confirm("Delete " + (r.name || r.id) + " permanently? This cannot be undone.")) return;
+          permBtn.disabled = true;
+          try {
+            await api("/api/v1/recycle-bin/" + encodeURIComponent(r.id) + "/permanent", { method: "DELETE" });
+            loadTrash();
+          } catch (err) {
+            permBtn.disabled = false;
+            window.alert("Could not delete record permanently: " + err.message);
+          }
+        });
+        td.appendChild(restoreBtn);
+        td.appendChild(document.createTextNode(" "));
+        td.appendChild(permBtn);
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      });
+    } catch (e) { /* recycle bin is best-effort */ }
+  }
+  async function loadDuplicates() {
+    var statusEl = document.getElementById("dup-status");
+    var container = document.getElementById("dup-clusters");
+    if (!container) return;
+    container.innerHTML = "";
+    var typeEl = document.getElementById("dup-type");
+    var dupType = typeEl ? typeEl.value : "person";
+    if (statusEl) {
+      statusEl.className = "setting-status";
+      statusEl.textContent = "Scanning…";
+    }
+    try {
+      var data = await api("/api/v1/duplicates?type=" + encodeURIComponent(dupType));
+      var clusters = data.clusters || [];
+      if (statusEl) {
+        statusEl.className = "setting-status ok";
+        statusEl.textContent = clusters.length ? clusters.length + " duplicate cluster(s) found." : "No duplicates found.";
+      }
+      if (!clusters.length) {
+        container.appendChild(el("p", "hint", "No duplicate clusters."));
+        return;
+      }
+      clusters.forEach(function (cluster) {
+        var records = cluster.records || [];
+        if (!records.length && cluster.entityIds) {
+          records = cluster.entityIds.map(function (entityId) { return { id: entityId, name: entityId }; });
+        }
+        var block = document.createElement("div");
+        block.className = "record-card";
+        var headParts = [cluster.entityType || dupType];
+        if (cluster.score !== undefined && cluster.score !== null) headParts.push("score " + cluster.score);
+        if (cluster.reason) headParts.push(cluster.reason);
+        block.appendChild(el("p", "acct-name", headParts.filter(Boolean).join(" · ")));
+        records.forEach(function (rec, idx) {
+          var label = (idx === 0 ? "Primary: " : "") + (rec.name || rec.id || "") + " (" + (rec.id || "") + ")";
+          block.appendChild(el("p", "acct-meta", label));
+        });
+        var mergeBtn = document.createElement("button");
+        mergeBtn.type = "button";
+        mergeBtn.className = "btn primary";
+        mergeBtn.textContent = "Merge into first";
+        mergeBtn.addEventListener("click", async function () {
+          if (records.length < 2) return;
+          mergeBtn.disabled = true;
+          try {
+            await api("/api/v1/duplicates/merge", {
+              method: "POST",
+              body: JSON.stringify({
+                primaryId: records[0].id,
+                duplicateIds: records.slice(1).map(function (rec) { return rec.id; }),
+              }),
+            });
+            loadDuplicates();
+          } catch (err) {
+            mergeBtn.disabled = false;
+            if (statusEl) {
+              statusEl.className = "setting-status error";
+              statusEl.textContent = "Could not merge duplicates: " + err.message;
+            }
+          }
+        });
+        var dismissBtn = document.createElement("button");
+        dismissBtn.type = "button";
+        dismissBtn.className = "btn";
+        dismissBtn.textContent = "Dismiss pair";
+        dismissBtn.addEventListener("click", async function () {
+          if (records.length < 2) return;
+          dismissBtn.disabled = true;
+          try {
+            await api("/api/v1/duplicates/dismiss", {
+              method: "POST",
+              body: JSON.stringify({ entityA: records[0].id, entityB: records[1].id }),
+            });
+            loadDuplicates();
+          } catch (err) {
+            dismissBtn.disabled = false;
+            if (statusEl) {
+              statusEl.className = "setting-status error";
+              statusEl.textContent = "Could not dismiss duplicates: " + err.message;
+            }
+          }
+        });
+        block.appendChild(mergeBtn);
+        block.appendChild(document.createTextNode(" "));
+        block.appendChild(dismissBtn);
+        container.appendChild(block);
+      });
+    } catch (err) {
+      if (statusEl) {
+        statusEl.className = "setting-status error";
+        statusEl.textContent = "Could not scan duplicates: " + err.message;
+      }
+    }
+  }
+  var currentPriceBookId = null;
+  async function loadPriceBookDetail(priceBookId) {
+    currentPriceBookId = priceBookId;
+    var titleEl = document.getElementById("pb-detail-title");
+    var tbody = document.getElementById("pb-entry-rows");
+    if (!tbody) return;
+    tbody.innerHTML = "";
+    if (!priceBookId) {
+      if (titleEl) titleEl.textContent = "Price book detail";
+      return;
+    }
+    try {
+      var data = await api("/api/v1/price-books/" + encodeURIComponent(priceBookId));
+      var book = data.priceBook || {};
+      if (titleEl) titleEl.textContent = book.name ? "Price book: " + book.name : "Price book detail";
+      var entries = data.entries || [];
+      if (!entries.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No entries yet.");
+        emptyTd.colSpan = 5;
+        emptyTr.appendChild(emptyTd);
+        tbody.appendChild(emptyTr);
+        return;
+      }
+      entries.forEach(function (entry) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", entry.productName || entry.productId || ""));
+        tr.appendChild(el("td", "acct-meta", entry.sku || "—"));
+        tr.appendChild(el("td", null, fmtMoney(entry.unitPriceUsd)));
+        tr.appendChild(el("td", "acct-meta", fmtMoney(entry.catalogPriceUsd)));
+        var td = document.createElement("td");
+        td.className = "right";
+        var delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn danger";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", async function () {
+          if (!window.confirm("Remove " + (entry.productName || entry.sku || "this product") + " from this price book?")) return;
+          try {
+            await api("/api/v1/price-books/entries/" + encodeURIComponent(entry.id), { method: "DELETE" });
+            loadPriceBookDetail(priceBookId);
+          } catch (err) {
+            window.alert("Could not delete entry: " + err.message);
+          }
+        });
+        td.appendChild(delBtn);
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      });
+    } catch (e) { /* price book detail is best-effort */ }
+  }
+  async function loadPriceBooks() {
+    var tbody = document.getElementById("pb-rows");
+    if (!tbody) return;
+    tbody.innerHTML = "";
+    try {
+      var data = await api("/api/v1/price-books");
+      var books = data.priceBooks || [];
+      if (!books.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No price books yet.");
+        emptyTd.colSpan = 3;
+        emptyTr.appendChild(emptyTd);
+        tbody.appendChild(emptyTr);
+        return;
+      }
+      books.forEach(function (book) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", book.name || ""));
+        tr.appendChild(el("td", null, book.currency || "USD"));
+        var td = document.createElement("td");
+        td.className = "right";
+        var viewBtn = document.createElement("button");
+        viewBtn.type = "button";
+        viewBtn.className = "btn";
+        viewBtn.textContent = "View";
+        viewBtn.addEventListener("click", function () { loadPriceBookDetail(book.id); });
+        var delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn danger";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", async function () {
+          if (!window.confirm("Delete price book " + (book.name || book.id) + "?")) return;
+          try {
+            await api("/api/v1/price-books/" + encodeURIComponent(book.id), { method: "DELETE" });
+            if (currentPriceBookId === book.id) loadPriceBookDetail(null);
+            loadPriceBooks();
+          } catch (err) {
+            window.alert("Could not delete price book: " + err.message);
+          }
+        });
+        td.appendChild(viewBtn);
+        td.appendChild(document.createTextNode(" "));
+        td.appendChild(delBtn);
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      });
+    } catch (e) { /* price books are best-effort */ }
   }
   async function loadCollabSettings() {
     if (!isAdmin) return;
@@ -14135,6 +14493,22 @@ ${STYLE}
       });
     } catch (e) { /* cadences are best-effort */ }
     try { await loadModules(); } catch (e) { /* custom modules are best-effort */ }
+    try { await loadTrash(); } catch (e) { /* recycle bin is best-effort */ }
+    try { await loadPriceBooks(); } catch (e) { /* price books are best-effort */ }
+    try {
+      var pbProductsData = await api("/api/v1/products?limit=200");
+      var pbProductSel = document.getElementById("pb-product-sel");
+      if (pbProductSel) {
+        pbProductSel.innerHTML = "";
+        (pbProductsData.products || []).forEach(function (p) {
+          var opt = document.createElement("option");
+          opt.value = p.id;
+          var pbPrice = p.unitPriceUsd !== undefined ? p.unitPriceUsd : p.priceUsd;
+          opt.textContent = (p.name || p.id) + (p.sku ? " · " + p.sku : "") + (pbPrice !== undefined && pbPrice !== null ? " · " + fmtMoney(pbPrice) : "");
+          pbProductSel.appendChild(opt);
+        });
+      }
+    } catch (e) { /* products for price books are best-effort */ }
   }
   document.getElementById("cpq-rule-create-btn").addEventListener("click", async function () {
     var statusEl = document.getElementById("cpq-rule-status");
@@ -14484,6 +14858,111 @@ ${STYLE}
     } catch (err) {
       statusEl.className = "setting-status error";
       statusEl.textContent = "Could not add record: " + err.message;
+    }
+  });
+  document.getElementById("trash-reload-btn").addEventListener("click", function () { loadTrash(); });
+  document.getElementById("dup-scan-btn").addEventListener("click", function () { loadDuplicates(); });
+  document.getElementById("pb-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("pb-status");
+    try {
+      await api("/api/v1/price-books", {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("pb-name").value.trim(),
+          currency: document.getElementById("pb-currency").value.trim() || "USD",
+        }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Price book created.";
+      loadPriceBooks();
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not create price book: " + err.message;
+    }
+  });
+  document.getElementById("pb-add-entry-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("pb-status");
+    if (!currentPriceBookId) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Open a price book with View first.";
+      return;
+    }
+    var productId = document.getElementById("pb-product-sel").value;
+    var entryPriceRaw = document.getElementById("pb-entry-price").value.trim();
+    if (!productId || !entryPriceRaw) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Choose a product and a book price first.";
+      return;
+    }
+    try {
+      await api("/api/v1/price-books/" + encodeURIComponent(currentPriceBookId) + "/entries", {
+        method: "POST",
+        body: JSON.stringify({ productId: productId, unitPriceUsd: Number(entryPriceRaw) }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Entry added.";
+      loadPriceBookDetail(currentPriceBookId);
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not add entry: " + err.message;
+    }
+  });
+  document.getElementById("mass-apply-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("mass-status");
+    var entityType = document.getElementById("mass-type").value.trim();
+    var action = document.getElementById("mass-action").value;
+    var entityIds = document.getElementById("mass-ids").value.split("\\n").map(function (line) { return line.trim(); }).filter(Boolean);
+    var segmentId = document.getElementById("mass-segment").value.trim();
+    var field = document.getElementById("mass-field").value.trim();
+    var value = document.getElementById("mass-value").value;
+    var toUserId = document.getElementById("mass-user").value.trim();
+    if (!entityType) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Add an entity type (module key, e.g. person) first.";
+      return;
+    }
+    if (!entityIds.length && !segmentId) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Add at least one record ID or a segment ID.";
+      return;
+    }
+    if (action === "update" && !field) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Add a field to update first.";
+      return;
+    }
+    if (action === "transfer" && !toUserId) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Add a user ID to transfer to first.";
+      return;
+    }
+    if (action === "delete" && !window.confirm("Delete the selected " + entityType + " record(s)? This cannot be undone.")) return;
+    if (action === "transfer" && !window.confirm("Transfer the selected " + entityType + " record(s) to the given user?")) return;
+    try {
+      var data = null;
+      if (action === "delete") {
+        var deletePayload = { entityType: entityType, entityIds: entityIds };
+        if (segmentId) deletePayload.segmentId = segmentId;
+        data = await api("/api/v1/mass-delete", { method: "POST", body: JSON.stringify(deletePayload) });
+        statusEl.className = "setting-status ok";
+        statusEl.textContent = "Deleted " + (data.deleted !== undefined ? data.deleted : entityIds.length) + " record(s).";
+      } else if (action === "transfer") {
+        var transferPayload = { entityType: entityType, entityIds: entityIds, toUserId: toUserId };
+        if (segmentId) transferPayload.segmentId = segmentId;
+        data = await api("/api/v1/mass-transfer", { method: "POST", body: JSON.stringify(transferPayload) });
+        statusEl.className = "setting-status ok";
+        statusEl.textContent = "Transferred " + (data.transferred !== undefined ? data.transferred : entityIds.length) + " record(s).";
+      } else {
+        var updatePayload = { entityType: entityType, field: field, value: value };
+        if (entityIds.length) updatePayload.entityIds = entityIds;
+        if (segmentId) updatePayload.segmentId = segmentId;
+        data = await api("/api/v1/mass-update", { method: "POST", body: JSON.stringify(updatePayload) });
+        statusEl.className = "setting-status ok";
+        statusEl.textContent = "Updated " + (data.updated !== undefined ? data.updated : entityIds.length) + " record(s).";
+      }
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not apply mass action: " + err.message;
     }
   });
 

@@ -269,3 +269,12 @@ Ordered by dependency. Each task is one focused session, ≤5 files, with accept
 - [x] S4: Omnichannel inbound (WhatsApp-style webhook w/ `OMNI_WEBHOOK_KEY` + chatter linking, public `/live-chat` widget, unified inbox timeline); mobile remains the installable PWA
 - [x] S5: ML training - logistic regression (`trainLogistic`/`predictLogistic`), `ai_models` store, train/predict endpoints writing Einstein scores with feature contributions
   - Verify: `tests/integration/v12.test.ts` (segments/cadences/modules/omnichannel/ML) + `tests/integration/v13.test.ts` (CPQ/inventory/fulfill/backorder); full parallel suite green (129 tests, 30 files)
+
+## Phase T - Quick-wins parity tier (migration 0052)
+- [x] T1: Recycle bin - soft delete via `entities.deleted_at` (list/get/find filters exclude trashed), restore + permanent delete endpoints and Settings panel
+- [x] T2: Record field history endpoint over the provenance model (`listEntityFieldHistory`, current-favoring tiebreak) + module-records History button
+- [x] T3: Studio validation enforcement on writes - type/enum checks in `PATCH /records/:id/fields`, required-on-create for module records
+- [x] T4: Forecast categories (pipeline/best_case/commit/closed/omitted) with per-deal override field and Forecast-view chips
+- [x] T5: Price books (books + per-product entries, catalog comparison in UI)
+- [x] T6: Mass update/delete/transfer (segment- or list-targeted, ≤500, validated) + duplicate scan/dismiss/merge (email/phone/name similarity, merge folds fields and trashes duplicates)
+  - Verify: `tests/integration/v14.test.ts` (7 tests); unit `forecastCategories.test.ts` + `dedupe.test.ts`; full parallel suite green (136 tests, 31 files)

@@ -42,4 +42,7 @@ export * from "./repos/aiModels.js";
 export * from "./repos/cadences.js";
 export * from "./repos/customModules.js";
 export * from "./repos/omniConversations.js";
+export * from "./repos/recycleBin.js";
+export * from "./repos/priceBooks.js";
+export * from "./repos/duplicates.js";
 export { runMigrations } from "./migrate.js";

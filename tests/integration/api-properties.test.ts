@@ -68,13 +68,14 @@ describe.skipIf(!shouldRun)("API-wide properties (integration)", () => {
       TENANT_B,
     ]);
     await adminPool.query(
-      "INSERT INTO tenants (id, name) VALUES ($1, 'Property A'), ($2, 'Property B')",
+      "INSERT INTO tenants (id, name) VALUES ($1, 'Property A'), ($2, 'Property B') ON CONFLICT (id) DO NOTHING",
       [TENANT_A, TENANT_B],
     );
     await adminPool.query(
       `INSERT INTO entities (id, tenant_id, entity_type, name) VALUES
          ($1, $3, 'account', 'Probe Alpha Corp'),
-         ($2, $4, 'account', 'Probe Beta Corp')`,
+         ($2, $4, 'account', 'Probe Beta Corp')
+       ON CONFLICT (id) DO NOTHING`,
       [ACCOUNT_A, ACCOUNT_B, TENANT_A, TENANT_B],
     );
     await ensureUser("prop-a@uat.test", "prop-pw", ["seller"], TENANT_A);
