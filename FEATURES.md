@@ -177,7 +177,7 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | SSO / SAML | Built | OIDC + SAML 2.0 SP both env-gated; signature verification enforced with IdP cert (unsigned mode is dev-only) |
 | Token revocation / refresh tokens | Built | Token-version revocation (migration 0020) + rotating refresh tokens with reuse detection (migration 0044); SPA auto-refreshes on 401 |
 | API rate limiting beyond login | Built | Per tenant+IP fixed window on `/api/v1/*` (`RATE_LIMIT_MAX`/`RATE_LIMIT_WINDOW_MS`) |
-| Backups / retention policy tooling | Gap |
+| Backups / retention policy tooling | Partial | Manual `scripts/backup-postgres.ps1` (pg_dump custom format + retention pruning) exists; no scheduling, restore-drill automation, or retention-policy engine |
 
 ## 7. Security and compliance
 
@@ -201,8 +201,8 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | CPQ (internal) | Built |
 | Stripe payment adapter | Built (needs credentials) |
 | Twilio telephony adapter | Built (needs credentials) |
-| Outbound email provider | Stub | Dev console sender |
-| Salesforce/ERP sync | Gap |
+| Outbound email provider | Built (needs credentials) | HTTP provider via `EMAIL_API_URL`/`EMAIL_API_KEY` used by campaigns, digests, portal security, and notifications; dev console sender when unset |
+| Salesforce/ERP sync | Partial | Generic inbound upsert sync + outbound signed webhooks + CPQ HTTP routing exist; native vendor-specific connectors (Salesforce/Oracle/NetSuite) do not |
 | Outbound webhooks + Slack/Teams incoming webhooks (integration hub) | Built | Signed, retried, dead-lettered; secret returned once on create |
 | Slack slash commands (conversational actions) | Built | Deterministic grammar + approval policy; full Slack/Teams OAuth app deferred |
 | LLM providers | Built via gateway |
