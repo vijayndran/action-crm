@@ -27,7 +27,7 @@ export async function upsertCpqConfig(
 ): Promise<CpqConfigRecord> {
   const res = await db.query<CpqRow>(
     `INSERT INTO cpq_configs (tenant_id, endpoint_url, api_key, field_mappings)
-     VALUES ($1, $2, $3, $4::jsonb)
+     VALUES ($1, $2, $3, COALESCE($4::jsonb, '{}'::jsonb))
      ON CONFLICT (tenant_id) DO UPDATE SET
        endpoint_url = COALESCE($2, cpq_configs.endpoint_url),
        api_key = COALESCE($3, cpq_configs.api_key),

@@ -8,6 +8,7 @@ export interface ChatterPostRecord {
   recordType: string;
   recordId: string;
   content: string;
+  attachments: string[];
   createdAt: string;
   editedAt: string | null;
   comments: ChatterCommentRecord[];
@@ -32,6 +33,7 @@ interface PostRow {
   record_type: string;
   record_id: string;
   content: string;
+  attachments: string[];
   created_at: Date;
   edited_at: Date | null;
 }
@@ -47,7 +49,7 @@ interface CommentRow {
 }
 
 const POST_COLUMNS =
-  "p.id, p.tenant_id, p.author_id, u.email AS author_email, p.record_type, p.record_id, p.content, p.created_at, p.edited_at";
+  "p.id, p.tenant_id, p.author_id, u.email AS author_email, p.record_type, p.record_id, p.content, p.attachments, p.created_at, p.edited_at";
 const COMMENT_COLUMNS =
   "c.id, c.tenant_id, c.post_id, c.author_id, u.email AS author_email, c.content, c.created_at";
 
@@ -112,6 +114,7 @@ function mapPostBase(row: PostRow): Omit<ChatterPostRecord, "comments" | "mentio
     recordType: row.record_type,
     recordId: row.record_id,
     content: row.content,
+    attachments: Array.isArray(row.attachments) ? row.attachments : [],
     createdAt: row.created_at.toISOString(),
     editedAt: row.edited_at ? row.edited_at.toISOString() : null,
   };
@@ -125,14 +128,15 @@ export async function createChatterPost(
     recordType: string;
     recordId: string;
     content: string;
+    attachments?: string[];
     mentionUserIds?: string[];
   },
 ): Promise<ChatterPostRecord> {
   const res = await db.query<PostRow>(
-    `INSERT INTO chatter_posts (tenant_id, author_id, record_type, record_id, content)
-     VALUES ($1, $2, $3, $4, $5)
-     RETURNING id, tenant_id, author_id, NULL AS author_email, record_type, record_id, content, created_at, edited_at`,
-    [input.tenantId, input.authorId, input.recordType, input.recordId, input.content],
+    `INSERT INTO chatter_posts (tenant_id, author_id, record_type, record_id, content, attachments)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+     RETURNING id, tenant_id, author_id, NULL AS author_email, record_type, record_id, content, attachments, created_at, edited_at`,
+    [input.tenantId, input.authorId, input.recordType, input.recordId, input.content, JSON.stringify(input.attachments ?? [])],
   );
   const row = res.rows[0];
   if (!row) throw new Error("createChatterPost: no row returned");

@@ -12,7 +12,16 @@ export interface VendorUserRecord {
   contactName: string | null;
   role: string;
   status: VendorStatus;
+  emailVerified: boolean;
+  totpEnabled: boolean;
   createdAt: string;
+}
+
+export interface VendorSecurityRow extends VendorUserRecord {
+  passwordHash: string;
+  totpSecret: string | null;
+  totpLastStep: number | null;
+  resetExpiresAt: string | null;
 }
 
 interface VendorUserRow {
@@ -24,6 +33,11 @@ interface VendorUserRow {
   contact_name: string | null;
   role: string;
   status: VendorStatus;
+  email_verified: boolean;
+  totp_secret: string | null;
+  totp_enabled: boolean;
+  totp_last_step: number | null;
+  reset_expires_at: Date | null;
   created_at: Date;
 }
 
@@ -36,23 +50,119 @@ function mapVendorUser(row: VendorUserRow): VendorUserRecord {
     contactName: row.contact_name,
     role: row.role,
     status: row.status,
+    emailVerified: row.email_verified,
+    totpEnabled: row.totp_enabled,
     createdAt: row.created_at.toISOString(),
   };
 }
 
+function mapVendorSecurity(row: VendorUserRow): VendorSecurityRow {
+  return {
+    ...mapVendorUser(row),
+    passwordHash: row.password_hash,
+    totpSecret: row.totp_secret,
+    totpLastStep: row.totp_last_step,
+    resetExpiresAt: row.reset_expires_at ? row.reset_expires_at.toISOString() : null,
+  };
+}
+
 const VENDOR_COLUMNS =
-  "id, tenant_id, email, password_hash, company_name, contact_name, role, status, created_at";
+  "id, tenant_id, email, password_hash, company_name, contact_name, role, status, email_verified, totp_secret, totp_enabled, totp_last_step, reset_expires_at, created_at";
 
 export async function createVendorUser(
   db: Queryable,
-  input: { tenantId: string; email: string; passwordHash: string; companyName: string; contactName?: string | null },
+  input: {
+    tenantId: string; email: string; passwordHash: string; companyName: string;
+    contactName?: string | null; verificationTokenHash?: string | null;
+  },
 ): Promise<VendorUserRecord | null> {
   const res = await db.query<VendorUserRow>(
-    `INSERT INTO vendor_users (tenant_id, email, password_hash, company_name, contact_name)
-     VALUES ($1, $2, $3, $4, $5)
+    `INSERT INTO vendor_users
+       (tenant_id, email, password_hash, company_name, contact_name, email_verified, verification_token_hash)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
      ON CONFLICT (tenant_id, email) DO NOTHING
      RETURNING ${VENDOR_COLUMNS}`,
-    [input.tenantId, input.email, input.passwordHash, input.companyName, input.contactName ?? null],
+    [
+      input.tenantId, input.email, input.passwordHash, input.companyName, input.contactName ?? null,
+      !input.verificationTokenHash, input.verificationTokenHash ?? null,
+    ],
+  );
+  const row = res.rows[0];
+  return row ? mapVendorUser(row) : null;
+}
+
+export async function findVendorSecurityByEmail(
+  db: Queryable,
+  tenantId: string,
+  email: string,
+): Promise<VendorSecurityRow | null> {
+  const res = await db.query<VendorUserRow>(
+    `SELECT ${VENDOR_COLUMNS} FROM vendor_users
+     WHERE tenant_id = $1 AND lower(email) = lower($2)`,
+    [tenantId, email],
+  );
+  const row = res.rows[0];
+  return row ? mapVendorSecurity(row) : null;
+}
+
+/** Cross-tenant lookup by token hash (runs on the admin pool pre-tenant). */
+export async function findVendorByTokenHash(
+  db: Queryable,
+  column: "reset_token_hash" | "verification_token_hash",
+  tokenHash: string,
+): Promise<VendorSecurityRow | null> {
+  const res = await db.query<VendorUserRow>(
+    `SELECT ${VENDOR_COLUMNS} FROM vendor_users WHERE ${column} = $1 LIMIT 1`,
+    [tokenHash],
+  );
+  const row = res.rows[0];
+  return row ? mapVendorSecurity(row) : null;
+}
+
+export async function updateVendorSecurity(
+  db: Queryable,
+  tenantId: string,
+  id: string,
+  patch: {
+    passwordHash?: string;
+    emailVerified?: boolean;
+    verificationTokenHash?: string | null;
+    resetTokenHash?: string | null;
+    resetExpiresAt?: Date | null;
+    totpSecret?: string | null;
+    totpEnabled?: boolean;
+    totpLastStep?: number | null;
+  },
+): Promise<VendorUserRecord | null> {
+  const res = await db.query<VendorUserRow>(
+    `UPDATE vendor_users SET
+       password_hash = COALESCE($3, password_hash),
+       email_verified = COALESCE($4, email_verified),
+       verification_token_hash = CASE WHEN $5 THEN $6 ELSE verification_token_hash END,
+       reset_token_hash = CASE WHEN $7 THEN $8 ELSE reset_token_hash END,
+       reset_expires_at = CASE WHEN $9 THEN $10::timestamptz ELSE reset_expires_at END,
+       totp_secret = CASE WHEN $11 THEN $12 ELSE totp_secret END,
+       totp_enabled = COALESCE($13, totp_enabled),
+       totp_last_step = CASE WHEN $14 THEN $15 ELSE totp_last_step END
+     WHERE tenant_id = $1 AND id = $2
+     RETURNING ${VENDOR_COLUMNS}`,
+    [
+      tenantId,
+      id,
+      patch.passwordHash ?? null,
+      patch.emailVerified ?? null,
+      patch.verificationTokenHash !== undefined,
+      patch.verificationTokenHash ?? null,
+      patch.resetTokenHash !== undefined,
+      patch.resetTokenHash ?? null,
+      patch.resetExpiresAt !== undefined,
+      patch.resetExpiresAt ? patch.resetExpiresAt.toISOString() : null,
+      patch.totpSecret !== undefined,
+      patch.totpSecret ?? null,
+      patch.totpEnabled ?? null,
+      patch.totpLastStep !== undefined,
+      patch.totpLastStep ?? null,
+    ],
   );
   const row = res.rows[0];
   return row ? mapVendorUser(row) : null;
@@ -133,6 +243,7 @@ export interface VendorCatalogProductRecord {
   currency: string;
   active: boolean;
   inventoryCount: number;
+  pendingPriceUsd: number | null;
   updatedAt: string;
 }
 
@@ -148,6 +259,7 @@ interface CatalogRow {
   currency: string;
   active: boolean;
   inventory_count: number;
+  pending_price_usd: string | number | null;
   updated_at: Date;
 }
 
@@ -164,12 +276,13 @@ function mapCatalog(row: CatalogRow): VendorCatalogProductRecord {
     currency: row.currency,
     active: row.active,
     inventoryCount: row.inventory_count,
+    pendingPriceUsd: row.pending_price_usd === null ? null : Number(row.pending_price_usd),
     updatedAt: row.updated_at.toISOString(),
   };
 }
 
 const CATALOG_COLUMNS =
-  "id, tenant_id, vendor_user_id, sku, name, description, price_usd, cost_usd, currency, active, inventory_count, updated_at";
+  "id, tenant_id, vendor_user_id, sku, name, description, price_usd, cost_usd, currency, active, inventory_count, pending_price_usd, updated_at";
 
 export async function createVendorCatalogProduct(
   db: Queryable,
@@ -454,6 +567,55 @@ export async function getPurchaseOrder(
   );
   const row = res.rows[0];
   return row ? mapPo(row) : null;
+}
+
+export async function setPendingPrice(
+  db: Queryable,
+  tenantId: string,
+  id: string,
+  pendingPriceUsd: number,
+  pendingPriceBy: string,
+): Promise<VendorCatalogProductRecord | null> {
+  const res = await db.query<CatalogRow>(
+    `UPDATE vendor_catalog_products SET
+       pending_price_usd = $3, pending_price_by = $4, pending_at = now(), updated_at = now()
+     WHERE tenant_id = $1 AND id = $2
+     RETURNING ${CATALOG_COLUMNS}`,
+    [tenantId, id, pendingPriceUsd, pendingPriceBy],
+  );
+  const row = res.rows[0];
+  return row ? mapCatalog(row) : null;
+}
+
+export async function decidePendingPrice(
+  db: Queryable,
+  tenantId: string,
+  id: string,
+  approve: boolean,
+): Promise<VendorCatalogProductRecord | null> {
+  const res = await db.query<CatalogRow>(
+    `UPDATE vendor_catalog_products SET
+       price_usd = CASE WHEN $3 THEN COALESCE(pending_price_usd, price_usd) ELSE price_usd END,
+       pending_price_usd = NULL, pending_price_by = NULL, pending_at = NULL, updated_at = now()
+     WHERE tenant_id = $1 AND id = $2 AND pending_price_usd IS NOT NULL
+     RETURNING ${CATALOG_COLUMNS}`,
+    [tenantId, id, approve],
+  );
+  const row = res.rows[0];
+  return row ? mapCatalog(row) : null;
+}
+
+export async function listPendingPriceProducts(
+  db: Queryable,
+  tenantId: string,
+): Promise<VendorCatalogProductRecord[]> {
+  const res = await db.query<CatalogRow>(
+    `SELECT ${CATALOG_COLUMNS} FROM vendor_catalog_products
+     WHERE tenant_id = $1 AND pending_price_usd IS NOT NULL
+     ORDER BY pending_at ASC`,
+    [tenantId],
+  );
+  return res.rows.map(mapCatalog);
 }
 
 export async function setPurchaseOrderStatus(

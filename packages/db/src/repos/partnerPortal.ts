@@ -13,7 +13,16 @@ export interface PartnerRecord {
   email: string;
   tier: PartnerTier;
   status: PartnerStatus;
+  emailVerified: boolean;
+  totpEnabled: boolean;
   createdAt: string;
+}
+
+export interface PartnerSecurityRow extends PartnerRecord {
+  passwordHash: string;
+  totpSecret: string | null;
+  totpLastStep: number | null;
+  resetExpiresAt: string | null;
 }
 
 interface PartnerRow {
@@ -25,6 +34,11 @@ interface PartnerRow {
   password_hash: string;
   tier: PartnerTier;
   status: PartnerStatus;
+  email_verified: boolean;
+  totp_secret: string | null;
+  totp_enabled: boolean;
+  totp_last_step: number | null;
+  reset_expires_at: Date | null;
   created_at: Date;
 }
 
@@ -37,28 +51,119 @@ function mapPartner(row: PartnerRow): PartnerRecord {
     email: row.email,
     tier: row.tier,
     status: row.status,
+    emailVerified: row.email_verified,
+    totpEnabled: row.totp_enabled,
     createdAt: row.created_at.toISOString(),
   };
 }
 
+function mapPartnerSecurity(row: PartnerRow): PartnerSecurityRow {
+  return {
+    ...mapPartner(row),
+    passwordHash: row.password_hash,
+    totpSecret: row.totp_secret,
+    totpLastStep: row.totp_last_step,
+    resetExpiresAt: row.reset_expires_at ? row.reset_expires_at.toISOString() : null,
+  };
+}
+
 const PARTNER_COLUMNS =
-  "id, tenant_id, company_name, contact_name, email, password_hash, tier, status, created_at";
+  "id, tenant_id, company_name, contact_name, email, password_hash, tier, status, email_verified, totp_secret, totp_enabled, totp_last_step, reset_expires_at, created_at";
 
 export async function createPartner(
   db: Queryable,
   input: {
     tenantId: string; companyName: string; contactName?: string | null;
     email: string; passwordHash: string; tier?: PartnerTier;
+    verificationTokenHash?: string | null;
   },
 ): Promise<PartnerRecord | null> {
   const res = await db.query<PartnerRow>(
-    `INSERT INTO partners (tenant_id, company_name, contact_name, email, password_hash, tier)
-     VALUES ($1, $2, $3, $4, $5, $6)
+    `INSERT INTO partners
+       (tenant_id, company_name, contact_name, email, password_hash, tier, email_verified, verification_token_hash)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
      ON CONFLICT (tenant_id, email) DO NOTHING
      RETURNING ${PARTNER_COLUMNS}`,
     [
       input.tenantId, input.companyName, input.contactName ?? null,
       input.email, input.passwordHash, input.tier ?? "bronze",
+      !input.verificationTokenHash, input.verificationTokenHash ?? null,
+    ],
+  );
+  const row = res.rows[0];
+  return row ? mapPartner(row) : null;
+}
+
+export async function findPartnerSecurityByEmail(
+  db: Queryable,
+  tenantId: string,
+  email: string,
+): Promise<PartnerSecurityRow | null> {
+  const res = await db.query<PartnerRow>(
+    `SELECT ${PARTNER_COLUMNS} FROM partners
+     WHERE tenant_id = $1 AND lower(email) = lower($2)`,
+    [tenantId, email],
+  );
+  const row = res.rows[0];
+  return row ? mapPartnerSecurity(row) : null;
+}
+
+export async function findPartnerByTokenHash(
+  db: Queryable,
+  column: "reset_token_hash" | "verification_token_hash",
+  tokenHash: string,
+): Promise<PartnerSecurityRow | null> {
+  const res = await db.query<PartnerRow>(
+    `SELECT ${PARTNER_COLUMNS} FROM partners WHERE ${column} = $1 LIMIT 1`,
+    [tokenHash],
+  );
+  const row = res.rows[0];
+  return row ? mapPartnerSecurity(row) : null;
+}
+
+export async function updatePartnerSecurity(
+  db: Queryable,
+  tenantId: string,
+  id: string,
+  patch: {
+    passwordHash?: string;
+    emailVerified?: boolean;
+    verificationTokenHash?: string | null;
+    resetTokenHash?: string | null;
+    resetExpiresAt?: Date | null;
+    totpSecret?: string | null;
+    totpEnabled?: boolean;
+    totpLastStep?: number | null;
+  },
+): Promise<PartnerRecord | null> {
+  const res = await db.query<PartnerRow>(
+    `UPDATE partners SET
+       password_hash = COALESCE($3, password_hash),
+       email_verified = COALESCE($4, email_verified),
+       verification_token_hash = CASE WHEN $5 THEN $6 ELSE verification_token_hash END,
+       reset_token_hash = CASE WHEN $7 THEN $8 ELSE reset_token_hash END,
+       reset_expires_at = CASE WHEN $9 THEN $10::timestamptz ELSE reset_expires_at END,
+       totp_secret = CASE WHEN $11 THEN $12 ELSE totp_secret END,
+       totp_enabled = COALESCE($13, totp_enabled),
+       totp_last_step = CASE WHEN $14 THEN $15 ELSE totp_last_step END
+     WHERE tenant_id = $1 AND id = $2
+     RETURNING ${PARTNER_COLUMNS}`,
+    [
+      tenantId,
+      id,
+      patch.passwordHash ?? null,
+      patch.emailVerified ?? null,
+      patch.verificationTokenHash !== undefined,
+      patch.verificationTokenHash ?? null,
+      patch.resetTokenHash !== undefined,
+      patch.resetTokenHash ?? null,
+      patch.resetExpiresAt !== undefined,
+      patch.resetExpiresAt ? patch.resetExpiresAt.toISOString() : null,
+      patch.totpSecret !== undefined,
+      patch.totpSecret ?? null,
+      patch.totpEnabled ?? null,
+      patch.totpLastStep !== undefined,
+      patch.totpLastStep ?? null,
     ],
   );
   const row = res.rows[0];

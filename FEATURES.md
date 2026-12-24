@@ -64,6 +64,17 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Einstein AI scores (lead score, win probability, next-best-action) | Built | Heuristic, explainable factors stored per score; batch compute; forecast view shows recent scores |
 | CPQ integration layer (config + gated actions) | Built | Per-tenant CPQ config (key never returned); generate_quote / apply_discount (threshold auto-approve) / route_for_approval via action-runtime with idempotency |
 | SSO (OIDC) sign-in + provisioning | Built | Authorization-code flow, RS256 id_token verified against JWKS, signed state; find-or-create user in tenant (plan limit applies); env-gated (`SSO_ISSUER_URL/CLIENT_ID/CLIENT_SECRET`), 503 when unconfigured |
+| SAML 2.0 SSO (SP metadata, login, ACS) | Built | `@node-saml/node-saml` SP; signature enforced when `SAML_IDP_CERT` set (`SAML_ALLOW_UNSIGNED=true` dev-only escape hatch); same find-or-create provisioning; metadata at `/api/v1/auth/saml/metadata` |
+| Portal account security (verify, reset, TOTP MFA) | Built | Vendor + partner: email verification tokens, enumeration-safe password reset (revokes sessions), TOTP MFA with replay protection, env-gated verification requirement |
+| Vendor catalog ops (CSV import, price approvals) | Built | Own-SKU updates only; >20% price moves pend for admin approval |
+| Partner commissions | Built | Tier rates (gold 10% / silver 7% / bronze 5%) on approved deals; earned when linked CRM deal closes |
+| KB versions, ratings, attachments | Built | Pre-edit snapshots with history endpoint; helpful/not-helpful ratings; attachment URLs |
+| Territory hierarchy, quotas, transfer | Built | Parent/child territories with subtree rollups; per-period quotas + attainment; account transfer between territories |
+| Omnichannel least-busy + SLA escalation | Built | `least_busy` assignee picks fewest-open-cases candidate; admin escalation creates idempotent `escalate_risk` actions for breached cases |
+| Einstein real-time rescore | Built | Win-probability + next-best-action recomputed on every deal stage change |
+| Portal quote signing + document control | Built | Typed-name signatures recorded per quote; document download logging, expiry filtering/enforcement (410) |
+| Record shares + inbound sync | Built | Additive per-record user shares (CRUD + shared-with-me); key-authenticated inbound upsert by external source/id (`CRM_SYNC_KEY`, tenant via portal param) |
+| CPQ HTTP routing | Built | Per-tenant external CPQ endpoint from config (falls back to mock when unset); tenant resolved from the quoted deal |
 | CSV import: contacts, accounts, deals | Built | Header auto-mapping for Salesforce, HubSpot, Dynamics, Pipedrive, Zoho, Freshsales exports; dry-run; dedupe; import provenance |
 | Per-tenant policy settings (renewal watch days, churn-save) | Built | Persisted and read by the inbox engine |
 | Per-tenant localization (LIoN) | Built | 10 ASEAN country profiles; locale-aware number/date/time formatting; USD remains the stored unit |
@@ -136,7 +147,7 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 
 | Feature | Status | Notes |
 |---|---|---|
-| Migrations harness | Built | 40 migrations |
+| Migrations harness | Built | 42 migrations |
 | Deterministic demo seeding | Built | scripts/seed-uav-tenant.mjs |
 | Structured logging (LOG_LEVEL) | Built | Silent in tests |
 | Process metrics endpoint (/metrics) | Built | Request/error/latency counters per route |
@@ -144,7 +155,7 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Production auth guards | Built | JWT_SECRET required in production; dev identity headers off by default there |
 | Tenant provisioning / self-signup | Built | `/api/v1/auth/signup` creates a trial workspace + admin; admins add team via `POST /api/v1/users` |
 | Billing / subscription management / plan enforcement | Partial | Plan limits enforced (users/webhooks); customer subscription tracking built; payment collection not integrated |
-| SSO / SAML | Partial | OIDC SSO built (env-gated); SAML not implemented |
+| SSO / SAML | Built | OIDC + SAML 2.0 SP both env-gated; signature verification enforced with IdP cert (unsigned mode is dev-only) |
 | Token revocation / refresh tokens | Partial | Token-version revocation built (migration 0020); no refresh-token flow |
 | API rate limiting beyond login | Built | Per tenant+IP fixed window on `/api/v1/*` (`RATE_LIMIT_MAX`/`RATE_LIMIT_WINDOW_MS`) |
 | Backups / retention policy tooling | Gap |

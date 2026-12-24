@@ -692,6 +692,38 @@ ${STYLE}
           row.appendChild(accept);
           row.appendChild(decline);
           card.appendChild(row);
+          var signRow = document.createElement("div");
+          signRow.className = "row";
+          var signInput = document.createElement("input");
+          signInput.type = "text";
+          signInput.placeholder = "Type your name to sign";
+          signInput.setAttribute("aria-label", "Typed signature for " + (q.name || "quote"));
+          var signBtn = document.createElement("button");
+          signBtn.type = "button";
+          signBtn.className = "outline";
+          signBtn.textContent = "Sign";
+          signBtn.addEventListener("click", async function () {
+            var typedName = signInput.value.trim();
+            if (!typedName) return;
+            signBtn.disabled = true;
+            try {
+              var sres = await fetch("/api/v1/portal/quotes/" + encodeURIComponent(q.id) + "/sign?tenant=" + encodeURIComponent(tenantEl.value.trim()), {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ email: emailEl.value.trim().toLowerCase(), typedName: typedName }),
+              });
+              var sdata = await sres.json().catch(function () { return {}; });
+              if (!sres.ok) throw new Error(sdata.message || "Could not sign");
+              signBtn.textContent = "Signed";
+              signInput.disabled = true;
+            } catch (err) {
+              signBtn.disabled = false;
+              document.getElementById("pq-status").textContent = err.message;
+            }
+          });
+          signRow.appendChild(signInput);
+          signRow.appendChild(signBtn);
+          card.appendChild(signRow);
         }
         list.appendChild(card);
       });
@@ -1018,6 +1050,12 @@ ${STYLE}
     <label for="vp-login-password">Password</label>
     <input id="vp-login-password" type="password" autocomplete="current-password" />
     <button type="button" id="vp-login-btn">Sign in</button>
+    <div id="vp-mfa-box" hidden>
+      <label for="vp-mfa-code">Authenticator code</label>
+      <input id="vp-mfa-code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code" />
+      <button type="button" id="vp-mfa-verify-btn">Verify code</button>
+    </div>
+    <p><button type="button" class="outline" id="vp-reset-btn">Forgot password? Email me a reset link</button></p>
     <h2>Register as a vendor</h2>
     <label for="vp-reg-email">Email</label>
     <input id="vp-reg-email" type="email" autocomplete="username" />
@@ -1033,6 +1071,13 @@ ${STYLE}
   <div id="vp-app" hidden>
     <p id="vp-who"></p>
     <button type="button" class="outline" id="vp-logout-btn">Sign out</button>
+    <h2>Two-factor authentication</h2>
+    <p id="vp-mfa-secret" class="status"></p>
+    <button type="button" class="outline" id="vp-mfa-enroll-btn">Enroll authenticator</button>
+    <label for="vp-mfa-confirm-code">Confirm with a code from your app</label>
+    <input id="vp-mfa-confirm-code" type="text" inputmode="numeric" placeholder="6-digit code" />
+    <button type="button" id="vp-mfa-confirm-btn">Turn on MFA</button>
+    <button type="button" class="outline" id="vp-mfa-disable-btn">Turn off MFA</button>
     <h2>My catalog</h2>
     <p>Your products as listed by your customer. Edit price, stock, or active status and save.</p>
     <table>
@@ -1201,12 +1246,32 @@ ${STYLE}
       setStatus(err.message, "error");
     }
   }
+  var vpChallenge = "";
   document.getElementById("vp-login-btn").addEventListener("click", async function () {
     try {
       localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
       var data = await vpApi("/api/v1/vendor/auth/login", {
         method: "POST",
         body: { email: document.getElementById("vp-login-email").value.trim(), password: document.getElementById("vp-login-password").value },
+      });
+      if (data.mfaRequired) {
+        vpChallenge = data.challengeToken;
+        document.getElementById("vp-mfa-box").hidden = false;
+        setStatus("Enter your authenticator code to finish signing in.");
+        return;
+      }
+      localStorage.setItem("crm.vendor.token", data.token);
+      setStatus("Signed in.", "ok");
+      showApp(data.vendor);
+    } catch (err) {
+      setStatus(err.message, "error");
+    }
+  });
+  document.getElementById("vp-mfa-verify-btn").addEventListener("click", async function () {
+    try {
+      var data = await vpApi("/api/v1/vendor/auth/mfa", {
+        method: "POST",
+        body: { challengeToken: vpChallenge, code: document.getElementById("vp-mfa-code").value.trim() },
       });
       localStorage.setItem("crm.vendor.token", data.token);
       setStatus("Signed in.", "ok");
@@ -1215,6 +1280,73 @@ ${STYLE}
       setStatus(err.message, "error");
     }
   });
+  document.getElementById("vp-reset-btn").addEventListener("click", async function () {
+    try {
+      localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
+      await vpApi("/api/v1/vendor/auth/request-reset", {
+        method: "POST",
+        body: { email: document.getElementById("vp-login-email").value.trim() },
+      });
+      setStatus("If an account exists for that email, a reset link is on its way.", "ok");
+    } catch (err) {
+      setStatus(err.message, "error");
+    }
+  });
+  document.getElementById("vp-mfa-enroll-btn").addEventListener("click", async function () {
+    try {
+      var data = await vpApi("/api/v1/vendor/auth/mfa/enroll", { method: "POST" });
+      document.getElementById("vp-mfa-secret").textContent = "Secret: " + data.secret + " · " + data.otpauthUrl;
+    } catch (err) {
+      setStatus(err.message, "error");
+    }
+  });
+  document.getElementById("vp-mfa-confirm-btn").addEventListener("click", async function () {
+    try {
+      await vpApi("/api/v1/vendor/auth/mfa/confirm", { method: "POST", body: { code: document.getElementById("vp-mfa-confirm-code").value.trim() } });
+      setStatus("MFA is on.", "ok");
+    } catch (err) {
+      setStatus(err.message, "error");
+    }
+  });
+  document.getElementById("vp-mfa-disable-btn").addEventListener("click", async function () {
+    var pw = prompt("Enter your password to turn off MFA:");
+    if (!pw) return;
+    try {
+      await vpApi("/api/v1/vendor/auth/mfa/disable", { method: "POST", body: { password: pw } });
+      setStatus("MFA is off.", "ok");
+    } catch (err) {
+      setStatus(err.message, "error");
+    }
+  });
+  async function handleVendorHashActions() {
+    var hash =window.location.hash.replace(/^#/, "");
+    var params = new URLSearchParams(hash);
+    var verify = params.get("verify");
+    var reset = params.get("reset");
+    if (verify) {
+      try {
+        await vpApi("/api/v1/vendor/auth/verify-email", { method: "POST", body: { token: verify } });
+        setStatus("Email verified — you can sign in.", "ok");
+      } catch (err) {
+        setStatus(err.message, "error");
+      }
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+      return;
+    }
+    if (reset) {
+      var pw = prompt("Enter a new password (min 8 characters):");
+      if (pw) {
+        try {
+          await vpApi("/api/v1/vendor/auth/reset", { method: "POST", body: { token: reset, password: pw } });
+          setStatus("Password updated — sign in with it.", "ok");
+        } catch (err) {
+          setStatus(err.message, "error");
+        }
+      }
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+  }
+  handleVendorHashActions();
   document.getElementById("vp-register-btn").addEventListener("click", async function () {
     try {
       localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
@@ -1292,6 +1424,7 @@ ${STYLE}
     <label for="pp2-login-password">Password</label>
     <input id="pp2-login-password" type="password" autocomplete="current-password" />
     <button type="button" id="pp2-login-btn">Sign in</button>
+    <p><button type="button" class="outline" id="pp2-reset-btn">Forgot password? Email me a reset link</button></p>
     <h2>Register as a partner</h2>
     <label for="pp2-reg-company">Company name</label>
     <input id="pp2-reg-company" type="text" />
@@ -1410,6 +1543,15 @@ ${STYLE}
         method: "POST",
         body: { email: document.getElementById("pp2-login-email").value.trim(), password: document.getElementById("pp2-login-password").value },
       });
+      if (data.mfaRequired) {
+        var code = prompt("Enter your authenticator code:");
+        if (!code) return;
+        var mfaData = await ppApi("/api/v1/partner/auth/mfa", { method: "POST", body: { challengeToken: data.challengeToken, code: code.trim() } });
+        localStorage.setItem("crm.partner.token", mfaData.token);
+        setStatus("Signed in.", "ok");
+        showApp(mfaData.partner);
+        return;
+      }
       localStorage.setItem("crm.partner.token", data.token);
       setStatus("Signed in.", "ok");
       showApp(data.partner);
@@ -1417,6 +1559,46 @@ ${STYLE}
       setStatus(err.message, "error");
     }
   });
+  document.getElementById("pp2-reset-btn").addEventListener("click", async function () {
+    try {
+      localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
+      await ppApi("/api/v1/partner/auth/request-reset", {
+        method: "POST",
+        body: { email: document.getElementById("pp2-login-email").value.trim() },
+      });
+      setStatus("If an account exists for that email, a reset link is on its way.", "ok");
+    } catch (err) {
+      setStatus(err.message, "error");
+    }
+  });
+  async function handlePartnerHashActions() {
+    var params = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+    var verify = params.get("verify");
+    var reset = params.get("reset");
+    if (verify) {
+      try {
+        await ppApi("/api/v1/partner/auth/verify-email", { method: "POST", body: { token: verify } });
+        setStatus("Email verified — you can sign in.", "ok");
+      } catch (err) {
+        setStatus(err.message, "error");
+      }
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+      return;
+    }
+    if (reset) {
+      var pw = prompt("Enter a new password (min 8 characters):");
+      if (pw) {
+        try {
+          await ppApi("/api/v1/partner/auth/reset", { method: "POST", body: { token: reset, password: pw } });
+          setStatus("Password updated — sign in with it.", "ok");
+        } catch (err) {
+          setStatus(err.message, "error");
+        }
+      }
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+  }
+  handlePartnerHashActions();
   document.getElementById("pp2-register-btn").addEventListener("click", async function () {
     try {
       localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
@@ -3144,6 +3326,7 @@ ${STYLE}
           <div><label for="kb-title">Title</label><input id="kb-title" type="text" placeholder="How renewals work" /></div>
           <div><label for="kb-category">Category</label><input id="kb-category" type="text" placeholder="Billing" /></div>
           <div><label for="kb-tags">Tags (comma separated)</label><input id="kb-tags" type="text" placeholder="renewal, billing" /></div>
+          <div><label for="kb-attachments-input">Attachment URLs (comma separated)</label><input id="kb-attachments-input" type="text" placeholder="https://example.com/guide.pdf" /></div>
         </div>
         <label for="kb-content">Content</label>
         <textarea id="kb-content" rows="5" placeholder="Write the article…"></textarea>
@@ -3157,7 +3340,16 @@ ${STYLE}
     </table>
     <div id="kb-detail" class="record-card" hidden>
       <div class="record-head"><h2 id="kb-detail-title">Article</h2></div>
-      <div class="brief-body"><pre id="kb-detail-content" style="white-space:pre-wrap;font-family:inherit;margin:0"></pre></div>
+      <div class="brief-body">
+        <pre id="kb-detail-content" style="white-space:pre-wrap;font-family:inherit;margin:0"></pre>
+        <div id="kb-attachments"></div>
+        <p class="acct-meta" id="kb-rating-summary"></p>
+        <div class="actions">
+          <button type="button" class="btn" id="kb-rate-up">Helpful</button>
+          <button type="button" class="btn outline" id="kb-rate-down">Not helpful</button>
+        </div>
+        <div id="kb-versions"></div>
+      </div>
     </div>
   </section>
   <section class="view" id="view-chatter" hidden>
@@ -4860,6 +5052,8 @@ ${STYLE}
         <div><label for="terr-type">Type</label><select id="terr-type" class="stage-move"><option value="region">Region</option><option value="industry">Industry</option><option value="size">Size</option><option value="custom">Custom</option></select></div>
         <div><label for="terr-owner">Owner</label><select id="terr-owner" class="stage-move"><option value="">First rep instead</option></select></div>
         <div><label for="terr-criteria">Criteria (JSON)</label><input id="terr-criteria" type="text" placeholder='[{"field":"region","op":"equals","value":"North"}]' /></div>
+        <div><label for="terr-parent">Parent territory</label><select id="terr-parent" class="stage-move"><option value="">None (root)</option></select></div>
+        <div><label for="terr-quota">Monthly quota (USD, optional)</label><input id="terr-quota" type="number" min="0" step="0.01" placeholder="100000" /></div>
       </div>
       <div class="actions"><button type="button" class="btn primary" id="terr-create-btn">Create territory</button></div>
       <p class="setting-status" id="terr-status" role="status"></p>
@@ -4877,6 +5071,10 @@ ${STYLE}
         <button type="button" class="btn" id="terr-add-rep-btn">Add rep</button>
         <button type="button" class="btn" id="terr-assign-btn">Assign account to territory</button>
       </div>
+      <div class="form-grid">
+        <div><label for="terr-transfer-to">Transfer selected account to territory</label><select id="terr-transfer-to" class="stage-move"></select></div>
+      </div>
+      <div class="actions"><button type="button" class="btn" id="terr-transfer-btn">Transfer account</button></div>
       <h2>Case queues, routing &amp; SLA</h2>
       <p class="hint" style="margin-bottom:8px">Queues own first-response and resolution targets. Assignment rules are evaluated on case creation (lowest priority number first): user, queue-only, or round-robin across listed users. SLA clocks start at case creation.</p>
       <div class="form-grid">
@@ -12605,6 +12803,20 @@ ${STYLE}
           document.getElementById("kb-detail").hidden = false;
           document.getElementById("kb-detail-title").textContent = a.title;
           document.getElementById("kb-detail-content").textContent = a.content;
+          kbCurrentId = a.id;
+          var attEl = document.getElementById("kb-attachments");
+          attEl.innerHTML = "";
+          (a.attachments || []).forEach(function (u) {
+            var link = document.createElement("a");
+            link.href = u;
+            link.target = "_blank";
+            link.rel = "noopener";
+            link.textContent = u;
+            attEl.appendChild(link);
+            attEl.appendChild(document.createElement("br"));
+          });
+          loadKbRating(a.id);
+          loadKbVersions(a.id);
         });
         td.appendChild(viewBtn);
         td.appendChild(document.createTextNode(" "));
@@ -12654,6 +12866,47 @@ ${STYLE}
   document.getElementById("kb-q").addEventListener("keydown", function (event) {
     if (event.key === "Enter") loadKnowledge();
   });
+  var kbCurrentId = "";
+  async function loadKbRating(articleId) {
+    try {
+      var data = await api("/api/v1/knowledge/articles/" + articleId + "/rating-summary");
+      var s = data.summary || { helpful: 0, notHelpful: 0 };
+      document.getElementById("kb-rating-summary").textContent = "Helpful: " + s.helpful + " · Not helpful: " + s.notHelpful;
+    } catch (e) { /* rating summary is best-effort */ }
+  }
+  async function loadKbVersions(articleId) {
+    var el = document.getElementById("kb-versions");
+    el.innerHTML = "";
+    try {
+      var data = await api("/api/v1/knowledge/articles/" + articleId + "/versions");
+      var versions = data.versions || [];
+      if (!versions.length) { el.textContent = "No saved versions yet (created on first edit)."; return; }
+      var head = document.createElement("p");
+      head.className = "setting-title";
+      head.textContent = "Version history";
+      el.appendChild(head);
+      versions.forEach(function (v) {
+        var p = document.createElement("p");
+        p.className = "acct-meta";
+        p.textContent = "v" + v.version + " · " + fmtDate(v.createdAt) + " — " + v.title;
+        el.appendChild(p);
+      });
+    } catch (e) { /* versions are best-effort */ }
+  }
+  async function rateCurrentArticle(helpful) {
+    if (!kbCurrentId) return;
+    try {
+      await api("/api/v1/knowledge/articles/" + kbCurrentId + "/ratings", {
+        method: "POST",
+        body: JSON.stringify({ helpful: helpful }),
+      });
+      loadKbRating(kbCurrentId);
+    } catch (err) {
+      window.alert("Could not record rating: " + err.message);
+    }
+  }
+  document.getElementById("kb-rate-up").addEventListener("click", function () { rateCurrentArticle(true); });
+  document.getElementById("kb-rate-down").addEventListener("click", function () { rateCurrentArticle(false); });
   document.getElementById("kb-create-btn").addEventListener("click", async function () {
     var statusEl = document.getElementById("kb-status");
     var tagsRaw = document.getElementById("kb-tags").value.trim();
@@ -12665,6 +12918,7 @@ ${STYLE}
           content: document.getElementById("kb-content").value.trim(),
           category: document.getElementById("kb-category").value.trim() || undefined,
           tags: tagsRaw ? tagsRaw.split(",").map(function (t) { return t.trim(); }).filter(Boolean) : [],
+          attachments: document.getElementById("kb-attachments-input").value.split(",").map(function (t) { return t.trim(); }).filter(Boolean),
         }),
       });
       document.getElementById("kb-title").value = "";
@@ -12824,11 +13078,27 @@ ${STYLE}
       terrBody.innerHTML = "";
       var terrSel = document.getElementById("terr-rep-territory");
       terrSel.innerHTML = "";
+      var parentSel = document.getElementById("terr-parent");
+      parentSel.innerHTML = "";
+      var noneOpt2 = document.createElement("option");
+      noneOpt2.value = "";
+      noneOpt2.textContent = "None (root)";
+      parentSel.appendChild(noneOpt2);
+      var transferSel = document.getElementById("terr-transfer-to");
+      transferSel.innerHTML = "";
       (terrData.territories || []).forEach(function (t) {
         var opt = document.createElement("option");
         opt.value = t.id;
         opt.textContent = t.name;
         terrSel.appendChild(opt);
+        var opt2 = document.createElement("option");
+        opt2.value = t.id;
+        opt2.textContent = t.name;
+        parentSel.appendChild(opt2);
+        var opt3 = document.createElement("option");
+        opt3.value = t.id;
+        opt3.textContent = t.name;
+        transferSel.appendChild(opt3);
         var tr = document.createElement("tr");
         tr.appendChild(el("td", "acct-name", t.name));
         tr.appendChild(el("td", null, t.type));
@@ -13000,15 +13270,23 @@ ${STYLE}
       return;
     }
     try {
-      await api("/api/v1/territories", {
+      var createdTerritory = await api("/api/v1/territories", {
         method: "POST",
         body: JSON.stringify({
           name: document.getElementById("terr-name").value.trim(),
           type: document.getElementById("terr-type").value,
           criteria: criteria,
           ownerId: document.getElementById("terr-owner").value || undefined,
+          parentId: document.getElementById("terr-parent").value || undefined,
         }),
       });
+      var quotaVal = Number(document.getElementById("terr-quota").value || 0);
+      if (quotaVal > 0 && createdTerritory.territory && createdTerritory.territory.id) {
+        await api("/api/v1/territories/" + createdTerritory.territory.id + "/quota", {
+          method: "PUT",
+          body: JSON.stringify({ periodType: "month", quotaUsd: quotaVal }),
+        });
+      }
       statusEl.className = "setting-status ok";
       statusEl.textContent = "Territory created — matching accounts and leads auto-assign on create/update.";
       loadCollabSettings();
@@ -13044,6 +13322,23 @@ ${STYLE}
     } catch (err) {
       statusEl.className = "setting-status error";
       statusEl.textContent = "Could not assign account: " + err.message;
+    }
+  });
+  document.getElementById("terr-transfer-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("terr-status");
+    try {
+      var data = await api("/api/v1/territories/" + document.getElementById("terr-rep-territory").value + "/transfer", {
+        method: "POST",
+        body: JSON.stringify({
+          accountIds: [document.getElementById("terr-assign-account").value],
+          toTerritoryId: document.getElementById("terr-transfer-to").value,
+        }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Transferred " + data.transferred + " account(s).";
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not transfer account: " + err.message;
     }
   });
   document.getElementById("queue-create-btn").addEventListener("click", async function () {

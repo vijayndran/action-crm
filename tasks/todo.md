@@ -206,3 +206,17 @@ Ordered by dependency. Each task is one focused session, ≤5 files, with accept
   - Verify: v5 cpq case
 - [x] L5: SSO (OIDC) — env-gated authorize/callback, RS256 id_token verification vs JWKS, signed state, find-or-create user (plan limit enforced), app JWT via fragment redirect; login page SSO button
   - Verify: v5 SSO case against a mock IdP (JWKS + token endpoints); unit tests in `portal-ai.test.ts`
+
+## Phase M — Deferred-item completion (migrations 0041–0042)
+- [x] M1: Portal account security — email verification tokens, enumeration-safe password reset (revokes sessions), TOTP MFA with replay protection for vendor + partner; registration sends verification email (env-gated enforcement)
+  - Verify: v6 vendor security case (planted-token reset/verify, MFA enroll→confirm→challenge→replay→disable)
+- [x] M2: Vendor catalog ops — CSV import (own SKUs only), >20% price moves pend for admin approve/reject; partner commissions by tier on closed linked deals
+  - Verify: v6 catalog import + commissions cases
+- [x] M3: Collab deferred — KB version snapshots/history, ratings, attachments; chatter attachment URLs + mention emails; territory hierarchy (parent/subtree), quotas + attainment, transfer
+  - Verify: v6 knowledge/territory cases; unit tests in `collab.test.ts`
+- [x] M4: Omnichannel least-busy assignment + SLA escalation actions; Einstein real-time rescore on stage change
+  - Verify: v6 omnichannel/einstein cases
+- [x] M5: Portal signing + document download log/expiry (410), record shares (additive), inbound sync upsert (`CRM_SYNC_KEY`), CPQ HTTP routing with mock fallback
+  - Verify: v6 portal/shares/sync/CPQ cases
+- [x] M6: SAML 2.0 SP — metadata/login/ACS via @node-saml/node-saml, signed RelayState tenant binding, signature enforced with IdP cert (unsigned dev mode flagged), find-or-create via shared SSO provisioning
+  - Verify: v6 SAML case against a properly signed mock response (xml-crypto test IdP)

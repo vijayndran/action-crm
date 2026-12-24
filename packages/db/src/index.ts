@@ -30,4 +30,6 @@ export * from "./repos/vendorPortal.js";
 export * from "./repos/partnerPortal.js";
 export * from "./repos/einstein.js";
 export * from "./repos/cpq.js";
+export * from "./repos/shares.js";
+export * from "./repos/portalExtras.js";
 export { runMigrations } from "./migrate.js";

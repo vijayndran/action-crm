@@ -1,7 +1,7 @@
 import type { Queryable } from "../client.js";
 
 export type QueueType = "support" | "sales" | "billing";
-export type AssignmentType = "user" | "queue" | "round_robin";
+export type AssignmentType = "user" | "queue" | "round_robin" | "least_busy";
 export type ConditionOp = "equals" | "contains" | "gte" | "lte";
 
 export interface CaseQueueRecord {

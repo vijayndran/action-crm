@@ -9,6 +9,7 @@ export interface KnowledgeArticleRecord {
   content: string;
   category: string | null;
   tags: string[];
+  attachments: string[];
   status: KnowledgeStatus;
   authorId: string | null;
   version: number;
@@ -24,6 +25,7 @@ interface ArticleRow {
   content: string;
   category: string | null;
   tags: string[];
+  attachments: string[];
   status: KnowledgeStatus;
   author_id: string | null;
   version: number;
@@ -40,6 +42,7 @@ function mapArticle(row: ArticleRow): KnowledgeArticleRecord {
     content: row.content,
     category: row.category,
     tags: row.tags ?? [],
+    attachments: Array.isArray(row.attachments) ? row.attachments : [],
     status: row.status,
     authorId: row.author_id,
     version: row.version,
@@ -50,7 +53,7 @@ function mapArticle(row: ArticleRow): KnowledgeArticleRecord {
 }
 
 const ARTICLE_COLUMNS =
-  "id, tenant_id, title, content, category, tags, status, author_id, version, published_at, created_at, updated_at";
+  "id, tenant_id, title, content, category, tags, attachments, status, author_id, version, published_at, created_at, updated_at";
 
 export async function createArticle(
   db: Queryable,
@@ -60,12 +63,13 @@ export async function createArticle(
     content: string;
     category?: string | null;
     tags?: string[];
+    attachments?: string[];
     authorId?: string | null;
   },
 ): Promise<KnowledgeArticleRecord> {
   const res = await db.query<ArticleRow>(
-    `INSERT INTO knowledge_articles (tenant_id, title, content, category, tags, author_id)
-     VALUES ($1, $2, $3, $4, $5, $6)
+    `INSERT INTO knowledge_articles (tenant_id, title, content, category, tags, attachments, author_id)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
      RETURNING ${ARTICLE_COLUMNS}`,
     [
       input.tenantId,
@@ -73,6 +77,7 @@ export async function createArticle(
       input.content,
       input.category ?? null,
       input.tags ?? [],
+      JSON.stringify(input.attachments ?? []),
       input.authorId ?? null,
     ],
   );
@@ -129,7 +134,7 @@ export async function updateArticle(
   db: Queryable,
   tenantId: string,
   id: string,
-  patch: { title?: string; content?: string; category?: string | null; tags?: string[] },
+  patch: { title?: string; content?: string; category?: string | null; tags?: string[]; attachments?: string[] },
 ): Promise<KnowledgeArticleRecord | null> {
   const res = await db.query<ArticleRow>(
     `UPDATE knowledge_articles SET
@@ -137,6 +142,7 @@ export async function updateArticle(
        content = COALESCE($4, content),
        category = COALESCE($5, category),
        tags = COALESCE($6, tags),
+       attachments = COALESCE($7::jsonb, attachments),
        version = version + 1,
        updated_at = now()
      WHERE tenant_id = $1 AND id = $2
@@ -148,10 +154,120 @@ export async function updateArticle(
       patch.content ?? null,
       patch.category ?? null,
       patch.tags ?? null,
+      patch.attachments !== undefined ? JSON.stringify(patch.attachments) : null,
     ],
   );
   const row = res.rows[0];
   return row ? mapArticle(row) : null;
+}
+
+export interface ArticleVersionRecord {
+  id: string;
+  tenantId: string;
+  articleId: string;
+  version: number;
+  title: string;
+  content: string;
+  category: string | null;
+  tags: string[];
+  attachments: string[];
+  editedBy: string | null;
+  createdAt: string;
+}
+
+export async function snapshotArticleVersion(
+  db: Queryable,
+  tenantId: string,
+  article: KnowledgeArticleRecord,
+  editedBy?: string | null,
+): Promise<void> {
+  await db.query(
+    `INSERT INTO kb_article_versions
+       (tenant_id, article_id, version, title, content, category, tags, attachments, edited_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)`,
+    [
+      tenantId,
+      article.id,
+      article.version,
+      article.title,
+      article.content,
+      article.category,
+      article.tags,
+      JSON.stringify(article.attachments ?? []),
+      editedBy ?? null,
+    ],
+  );
+}
+
+export async function listArticleVersions(
+  db: Queryable,
+  tenantId: string,
+  articleId: string,
+): Promise<ArticleVersionRecord[]> {
+  const res = await db.query<{
+    id: string;
+    tenant_id: string;
+    article_id: string;
+    version: number;
+    title: string;
+    content: string;
+    category: string | null;
+    tags: string[];
+    attachments: string[];
+    edited_by: string | null;
+    created_at: Date;
+  }>(
+    `SELECT id, tenant_id, article_id, version, title, content, category, tags, attachments, edited_by, created_at
+     FROM kb_article_versions
+     WHERE tenant_id = $1 AND article_id = $2
+     ORDER BY version DESC`,
+    [tenantId, articleId],
+  );
+  return res.rows.map((r) => ({
+    id: r.id,
+    tenantId: r.tenant_id,
+    articleId: r.article_id,
+    version: r.version,
+    title: r.title,
+    content: r.content,
+    category: r.category,
+    tags: r.tags ?? [],
+    attachments: Array.isArray(r.attachments) ? r.attachments : [],
+    editedBy: r.edited_by,
+    createdAt: r.created_at.toISOString(),
+  }));
+}
+
+export async function rateArticle(
+  db: Queryable,
+  tenantId: string,
+  articleId: string,
+  userId: string,
+  helpful: boolean,
+): Promise<void> {
+  await db.query(
+    `INSERT INTO kb_ratings (tenant_id, article_id, user_id, helpful)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (tenant_id, article_id, user_id)
+     DO UPDATE SET helpful = EXCLUDED.helpful, created_at = now()`,
+    [tenantId, articleId, userId, helpful],
+  );
+}
+
+export async function articleRatingSummary(
+  db: Queryable,
+  tenantId: string,
+  articleId: string,
+): Promise<{ helpful: number; notHelpful: number } | null> {
+  const res = await db.query<{ helpful: string; not_helpful: string }>(
+    `SELECT
+       count(*) FILTER (WHERE helpful)::text AS helpful,
+       count(*) FILTER (WHERE NOT helpful)::text AS not_helpful
+     FROM kb_ratings WHERE tenant_id = $1 AND article_id = $2`,
+    [tenantId, articleId],
+  );
+  const row = res.rows[0];
+  return row ? { helpful: Number(row.helpful), notHelpful: Number(row.not_helpful) } : null;
 }
 
 export async function setArticleStatus(

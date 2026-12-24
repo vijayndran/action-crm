@@ -98,6 +98,10 @@ import {
   getArticle,
   updateArticle,
   setArticleStatus,
+  snapshotArticleVersion,
+  listArticleVersions,
+  rateArticle,
+  articleRatingSummary,
   createChatterPost,
   listRecordPosts,
   listFeedPosts,
@@ -114,6 +118,9 @@ import {
   removeTerritoryRep,
   listTerritoryRepIds,
   listTerritoryIdsForUser,
+  upsertTerritoryQuota,
+  getTerritoryQuota,
+  territorySubtreeIds,
   createCaseQueue,
   listCaseQueues,
   getCaseQueue,
@@ -129,9 +136,19 @@ import {
   listProfileChanges,
   getProfileChange,
   decideProfileChange,
+  createRecordShare,
+  listRecordShares,
+  deleteRecordShare,
+  listSharesForUser,
+  createPortalSignature,
+  listPortalSignatures,
+  logDocumentAccess,
+  listDocumentAccessLog,
   type KnowledgeStatus,
   createVendorUser,
-  findVendorByEmail,
+  findVendorSecurityByEmail,
+  findVendorByTokenHash,
+  updateVendorSecurity,
   getVendorUser,
   createVendorSession,
   findVendorSession,
@@ -140,6 +157,9 @@ import {
   listVendorCatalog,
   getVendorCatalogProduct,
   updateVendorCatalogProduct,
+  setPendingPrice,
+  decidePendingPrice,
+  listPendingPriceProducts,
   createVendorInvoice,
   listVendorInvoices,
   setVendorInvoiceStatus,
@@ -149,7 +169,9 @@ import {
   getPurchaseOrder,
   setPurchaseOrderStatus,
   createPartner,
-  findPartnerByEmail,
+  findPartnerSecurityByEmail,
+  findPartnerByTokenHash,
+  updatePartnerSecurity,
   getPartner,
   createPartnerSession,
   findPartnerSession,
@@ -222,7 +244,6 @@ import {
   type RequestContext,
 } from "@engine/platform-core";
 import {
-  MockCpqProvider,
   MockPaymentGateway,
   MockTelephonyProvider,
   StripePaymentGateway,
@@ -279,6 +300,9 @@ import { caseConditionMatches, slaBreach, slaDueTimes } from "./omnichannel.js";
 import { hashPortalToken, signPortalToken, verifyPortalToken } from "./portalAuth.js";
 import { rankNextBestAction, scoreLead } from "./einstein.js";
 import { buildAuthorizeUrl, rolesFromClaims, signSsoState, ssoConfigFromEnv, verifyIdTokenRs256, verifySsoState } from "./sso.js";
+import { signPortalMfaToken, verifyPortalMfaToken } from "./portalAuth.js";
+import { buildSamlClient, samlConfigFromEnv } from "./saml.js";
+import { RoutingCpqProvider } from "./cpqProvider.js";
 import Fastify from "fastify";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 
@@ -548,39 +572,48 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const pool = options.pool ?? createAppPool();
   const adminPool = options.adminPool ?? createPool();
   const gateway = new LlmGateway({ appPool: pool });
-  const cpq = new MockCpqProvider();
+  const cpq = new RoutingCpqProvider(adminPool);
+  async function sendExternalEmail(
+    to: string,
+    subject: string,
+    bodyText: string,
+  ): Promise<{ messageId: string }> {
+    const endpoint = process.env.EMAIL_API_URL;
+    if (endpoint) {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(process.env.EMAIL_API_KEY
+            ? { authorization: "Bearer " + process.env.EMAIL_API_KEY }
+            : {}),
+        },
+        body: JSON.stringify({
+          to,
+          subject,
+          text: bodyText,
+          from: process.env.EMAIL_FROM ?? "crm@localhost",
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(
+          `email provider rejected the message (${res.status})`,
+        );
+      }
+      const data = (await res.json().catch(() => ({}))) as { id?: string };
+      return { messageId: data.id ?? `http-${Date.now()}` };
+    }
+    const messageId = `dev-msg-${Date.now()}`;
+    console.log(`[dev-email] to=${to} subject=${subject}`);
+    return { messageId };
+  }
+  function publicBaseUrl(): string {
+    return (process.env.PUBLIC_BASE_URL ?? `http://localhost:${process.env.PORT ?? "3000"}`).replace(/\/+$/, "");
+  }
   const executorDeps = {
     email: {
-      async send(to: string, subject: string, bodyText: string) {
-        const endpoint = process.env.EMAIL_API_URL;
-        if (endpoint) {
-          const res = await fetch(endpoint, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              ...(process.env.EMAIL_API_KEY
-                ? { authorization: "Bearer " + process.env.EMAIL_API_KEY }
-                : {}),
-            },
-            body: JSON.stringify({
-              to,
-              subject,
-              text: bodyText,
-              from: process.env.EMAIL_FROM ?? "crm@localhost",
-            }),
-          });
-          if (!res.ok) {
-            throw new Error(
-              `email provider rejected the message (${res.status})`,
-            );
-          }
-          const data = (await res.json().catch(() => ({}))) as { id?: string };
-          return { messageId: data.id ?? `http-${Date.now()}` };
-        }
-        const messageId = `dev-msg-${Date.now()}`;
-        console.log(`[dev-email] to=${to} subject=${subject}`);
-        return { messageId };
-      },
+      send: (to: string, subject: string, bodyText: string) =>
+        sendExternalEmail(to, subject, bodyText),
     },
     cpq,
   };
@@ -1224,6 +1257,36 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     return null;
   }
 
+  /** Open-case counts per candidate owner (current ownerId + non-terminal status). */
+  async function countOpenCasesByOwner(
+    db: Queryable,
+    tenantId: string,
+    userIds: string[],
+  ): Promise<Map<string, number>> {
+    if (userIds.length === 0) return new Map();
+    const res = await db.query<{ owner_id: string; n: string }>(
+      `SELECT o.value #>> '{}' AS owner_id, count(*)::text AS n
+       FROM entity_fields o
+       JOIN entities e ON e.id = o.entity_id AND e.entity_type = 'case'
+       JOIN entity_fields s ON s.entity_id = e.id AND s.field = 'status' AND s.tenant_id = e.tenant_id
+       WHERE o.tenant_id = $1 AND o.field = 'ownerId' AND o.value #>> '{}' = ANY($2::text[])
+         AND NOT EXISTS (
+           SELECT 1 FROM entity_fields newer
+           WHERE newer.tenant_id = o.tenant_id AND newer.entity_id = o.entity_id
+             AND newer.field = o.field AND newer.supersedes = o.id
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM entity_fields newer
+           WHERE newer.tenant_id = s.tenant_id AND newer.entity_id = s.entity_id
+             AND newer.field = s.field AND newer.supersedes = s.id
+         )
+         AND s.value #>> '{}' NOT IN ('resolved', 'closed')
+       GROUP BY 1`,
+      [tenantId, userIds],
+    );
+    return new Map(res.rows.map((r) => [r.owner_id, Number(r.n)]));
+  }
+
   /** Evaluate assignment rules for a new case; stamp owner/queue and open the SLA clock. */
   async function assignCaseOmnichannel(
     db: Queryable,
@@ -1251,6 +1314,12 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         const idx = rule.roundRobinCursor % rule.roundRobinUserIds.length;
         ownerId = rule.roundRobinUserIds[idx] ?? null;
         await advanceRoundRobinCursor(db, tenantId, rule.id, rule.roundRobinCursor + 1);
+      } else if (rule.assigneeType === "least_busy" && rule.roundRobinUserIds.length > 0) {
+        const counts = await countOpenCasesByOwner(db, tenantId, rule.roundRobinUserIds);
+        ownerId = rule.roundRobinUserIds.reduce(
+          (best, uid) => ((counts.get(uid) ?? 0) < (counts.get(best) ?? 0) ? uid : best),
+          rule.roundRobinUserIds[0]!,
+        );
       }
       break;
     }
@@ -1486,6 +1555,77 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       score: result.score,
       factors: result,
     });
+  }
+
+  /** Shared portal login completion: MFA challenge or full session token. */
+  async function issuePortalSession(
+    db: Queryable,
+    tenantId: string,
+    kind: "vendor" | "partner",
+    subjectId: string,
+  ): Promise<string> {
+    const token = signPortalToken({ sub: subjectId, tenantId, kind });
+    const expiresAt = new Date(Date.now() + 8 * 3600 * 1000);
+    if (kind === "vendor") {
+      await createVendorSession(db, { tenantId, vendorUserId: subjectId, tokenHash: hashPortalToken(token), expiresAt });
+    } else {
+      await createPartnerSession(db, { tenantId, partnerId: subjectId, tokenHash: hashPortalToken(token), expiresAt });
+    }
+    return token;
+  }
+
+  /** Match a TOTP code against counters step-1..step+1; returns step or null. */
+  function totpStepFor(secret: string, code: string): number | null {
+    const clean = String(code || "").replace(/\s+/g, "");
+    if (!/^\d{6}$/.test(clean)) return null;
+    const step = Math.floor(Date.now() / 30_000);
+    for (const candidate of [step - 1, step, step + 1]) {
+      if (totpCode(secret, candidate) === clean) return candidate;
+    }
+    return null;
+  }
+
+  /** Send a portal security email (verification/reset); never throws to caller. */
+  async function sendPortalSecurityEmail(kind: "vendor" | "partner", email: string, subject: string, link: string): Promise<void> {
+    try {
+      await sendExternalEmail(
+        email,
+        subject,
+        `Hello,\n\nUse this link within the hour:\n${link}\n\nIf you did not request this, ignore this email.`,
+      );
+    } catch (err) {
+      console.error(`[portal-${kind}] security email failed for ${email}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** Find-or-create a CRM user from SSO claims (shared by OIDC + SAML). */
+  async function provisionSsoUser(
+    tenantId: string,
+    email: string,
+    roles: string[],
+  ): Promise<{ id: string; roles: string[]; tokenVersion: number } | { planLimit: true }> {
+    const existing = await adminPool.query<{ id: string; roles: string[]; token_version: number }>(
+      "SELECT id, roles, token_version FROM users WHERE tenant_id = $1 AND lower(email) = $2 LIMIT 1",
+      [tenantId, email],
+    );
+    const found = existing.rows[0];
+    if (found) return { id: found.id, roles: found.roles, tokenVersion: found.token_version };
+    const { plan } = await tenantPlanRow(tenantId);
+    const limit = planLimitsFor(plan).maxUsers;
+    if (limit !== null) {
+      const countRes = await adminPool.query<{ n: string }>(
+        "SELECT count(*)::text AS n FROM users WHERE tenant_id = $1",
+        [tenantId],
+      );
+      if (Number(countRes.rows[0]?.n ?? 0) >= limit) return { planLimit: true };
+    }
+    const created = await createUser(adminPool, {
+      tenantId,
+      email,
+      passwordHash: await hashPassword(randomBytes(32).toString("hex")),
+      roles,
+    });
+    return { id: created.id, roles: created.roles, tokenVersion: created.tokenVersion };
   }
 
   async function currentFieldsForType(
@@ -1786,6 +1926,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       routePath.startsWith("/api/v1/vendor/") ||
       routePath.startsWith("/api/v1/partner/") ||
       routePath.startsWith("/api/v1/auth/sso/") ||
+      routePath.startsWith("/api/v1/auth/saml/") ||
+      routePath.startsWith("/api/v1/integrations/sync/") ||
       routePath.startsWith("/portal") ||
       routePath.startsWith("/api/v1/portal/")
     ) {
@@ -3735,6 +3877,14 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       } catch (err) {
         req.log.error(err);
       }
+    }
+    try {
+      await withTenant(pool, tenantId, async (db) => {
+        await computeWinProbability(db, tenantId, id);
+        await computeNextBestAction(db, tenantId, id);
+      });
+    } catch (err) {
+      req.log.error(err);
     }
     return result;
   });
@@ -10964,6 +11114,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         content,
         category: typeof body.category === "string" && body.category.trim() ? body.category.trim() : null,
         tags,
+        attachments: Array.isArray((body as { attachments?: unknown }).attachments)
+          ? ((body as { attachments: unknown[] }).attachments.filter((a) => typeof a === "string") as string[])
+          : [],
         authorId: req.ctx.userId,
       }),
     );
@@ -11009,14 +11162,20 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
     const body = (req.body ?? {}) as { title?: unknown; content?: unknown; category?: unknown; tags?: unknown };
     const tenantId = req.ctx.tenantId;
-    const article = await withTenant(pool, tenantId, (db) =>
-      updateArticle(db, tenantId, id, {
+    const article = await withTenant(pool, tenantId, async (db) => {
+      const existing = await getArticle(db, tenantId, id);
+      if (!existing) return null;
+      await snapshotArticleVersion(db, tenantId, existing, req.ctx.userId);
+      return updateArticle(db, tenantId, id, {
         title: typeof body.title === "string" && body.title.trim() ? body.title.trim() : undefined,
         content: typeof body.content === "string" && body.content.trim() ? body.content.trim() : undefined,
         category: typeof body.category === "string" ? body.category.trim() || null : undefined,
         tags: Array.isArray(body.tags) ? body.tags.filter((t) => typeof t === "string").map((t) => (t as string).trim()).filter(Boolean) : undefined,
-      }),
-    );
+        attachments: Array.isArray((body as { attachments?: unknown }).attachments)
+          ? (((body as { attachments: unknown[] }).attachments.filter((a) => typeof a === "string")) as string[])
+          : undefined,
+      });
+    });
     if (!article) {
       return reply.status(404).send({ error: "not_found", message: "article not found" });
     }
@@ -11059,13 +11218,16 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
   app.post("/api/v1/chatter/posts", async (req, reply) => {
     requireWriter(req.ctx);
-    const body = (req.body ?? {}) as { recordType?: unknown; recordId?: unknown; content?: unknown };
+    const body = (req.body ?? {}) as { recordType?: unknown; recordId?: unknown; content?: unknown; attachments?: unknown };
     const recordType = typeof body.recordType === "string" ? body.recordType.trim() : "";
     const recordId = typeof body.recordId === "string" ? body.recordId : "";
     const content = typeof body.content === "string" ? body.content.trim() : "";
     if (!recordType || !TenantId.safeParse(recordId).success || !content) {
       return reply.status(400).send({ error: "bad_request", message: "recordType, recordId (uuid), and content are required" });
     }
+    const attachments = Array.isArray(body.attachments)
+      ? body.attachments.filter((a): a is string => typeof a === "string" && a.length <= 2048).slice(0, 5)
+      : [];
     const tenantId = req.ctx.tenantId;
     const authorId = req.ctx.userId;
     if (!authorId || !TenantId.safeParse(authorId).success) {
@@ -11083,11 +11245,31 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         recordType,
         recordId,
         content,
+        attachments,
         mentionUserIds,
       });
       await followRecord(db, { tenantId, userId: authorId, recordType, recordId });
       return created;
     });
+    if (post.mentionUserIds.length > 0) {
+      try {
+        const mentioned = await withTenant(pool, tenantId, (db) =>
+          db.query<{ email: string }>(
+            "SELECT email FROM users WHERE tenant_id = $1 AND id = ANY($2::uuid[])",
+            [tenantId, post.mentionUserIds],
+          ),
+        );
+        for (const row of mentioned.rows) {
+          await sendExternalEmail(
+            row.email,
+            "You were mentioned in Action CRM chatter",
+            `You were mentioned in a ${recordType} post:\n\n${content}`,
+          );
+        }
+      } catch (err) {
+        req.log.error(err);
+      }
+    }
     return reply.status(201).send({ post });
   });
 
@@ -11199,7 +11381,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
   app.post("/api/v1/territories", async (req, reply) => {
     requireAdmin(req.ctx);
-    const body = (req.body ?? {}) as { name?: unknown; type?: unknown; criteria?: unknown; ownerId?: unknown };
+    const body = (req.body ?? {}) as { name?: unknown; type?: unknown; criteria?: unknown; ownerId?: unknown; parentId?: unknown };
     const name = typeof body.name === "string" ? body.name.trim() : "";
     const criteria = parseTerritoryCriteria(body.criteria);
     if (!name || !criteria) {
@@ -11227,7 +11409,16 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         if (!user.rows[0]) throw Object.assign(new Error("owner not found in tenant"), { statusCode: 400 });
         ownerId = body.ownerId;
       }
-      return createTerritory(db, { tenantId, name, type, criteria, ownerId });
+      let parentId: string | null = null;
+      if (typeof body.parentId === "string" && body.parentId) {
+        if (!TenantId.safeParse(body.parentId).success) {
+          throw Object.assign(new Error("valid parentId is required when provided"), { statusCode: 400 });
+        }
+        const parent = await getTerritory(db, tenantId, body.parentId);
+        if (!parent) throw Object.assign(new Error("parent territory not found"), { statusCode: 400 });
+        parentId = body.parentId;
+      }
+      return createTerritory(db, { tenantId, name, type, criteria, ownerId, parentId });
     });
     return reply.status(201).send({ territory, reps: [] });
   });
@@ -11350,9 +11541,14 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     const accounts = await withTenant(pool, tenantId, async (db) => {
       const mine = await listTerritories(db, tenantId);
       const repTerritoryIds = new Set(await listTerritoryIdsForUser(db, tenantId, userId));
-      const myTerritories = mine.filter((t) => t.ownerId === userId || repTerritoryIds.has(t.id));
-      if (myTerritories.length === 0) return [];
-      const myIds = new Set(myTerritories.map((t) => t.id));
+      const directMine = mine.filter((t) => t.ownerId === userId || repTerritoryIds.has(t.id));
+      if (directMine.length === 0) return [];
+      const expandedIds = new Set<string>();
+      for (const t of directMine) {
+        for (const id of await territorySubtreeIds(db, tenantId, t.id)) expandedIds.add(id);
+      }
+      const myTerritories = mine.filter((t) => expandedIds.has(t.id));
+      const myIds = expandedIds;
       const allAccounts = await listEntities(db, tenantId, "account");
       const fieldsByAccount = await currentFieldsForType(db, tenantId, "account", ["region", "industry", "segment", "ownerId", "territoryId", "headcount", "annualRevenueUsd"]);
       const out = [];
@@ -11434,8 +11630,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       return reply.status(400).send({ error: "bad_request", message: "conditionField, conditionOp (equals|contains|gte|lte), and conditionValue are required" });
     }
     const assigneeType = body.assigneeType;
-    if (assigneeType !== "user" && assigneeType !== "queue" && assigneeType !== "round_robin") {
-      return reply.status(400).send({ error: "bad_request", message: "assigneeType must be user, queue, or round_robin" });
+    if (assigneeType !== "user" && assigneeType !== "queue" && assigneeType !== "round_robin" && assigneeType !== "least_busy") {
+      return reply.status(400).send({ error: "bad_request", message: "assigneeType must be user, queue, round_robin, or least_busy" });
     }
     const roundRobinUserIds = Array.isArray(body.roundRobinUserIds)
       ? body.roundRobinUserIds.filter((v) => typeof v === "string" && TenantId.safeParse(v).success)
@@ -11443,8 +11639,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     if (assigneeType === "user" && (typeof body.assigneeUserId !== "string" || !TenantId.safeParse(body.assigneeUserId).success)) {
       return reply.status(400).send({ error: "bad_request", message: "valid assigneeUserId is required for user assignment" });
     }
-    if (assigneeType === "round_robin" && roundRobinUserIds.length === 0) {
-      return reply.status(400).send({ error: "bad_request", message: "roundRobinUserIds must contain at least one user id" });
+    if ((assigneeType === "round_robin" || assigneeType === "least_busy") && roundRobinUserIds.length === 0) {
+      return reply.status(400).send({ error: "bad_request", message: "roundRobinUserIds must contain at least one candidate user id" });
     }
     const priority =
       body.priority === undefined ? 100 : typeof body.priority === "number" && Number.isInteger(body.priority) ? body.priority : null;
@@ -11875,12 +12071,15 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
     const documents = await withTenant(pool, tenantId, async (db) => {
       const all = await listEntities(db, tenantId, "document", { order: "desc" });
-      const fieldsByDoc = await currentFieldsForType(db, tenantId, "document", ["title", "kind", "status", "url", "accountId", "dealId", "contactEmail"]);
+      const fieldsByDoc = await currentFieldsForType(db, tenantId, "document", ["title", "kind", "status", "url", "accountId", "dealId", "contactEmail", "expiresAt"]);
       const out = [];
+      const todayIso = isoDate(new Date());
       for (const doc of all) {
         const f = fieldsByDoc.get(doc.id) ?? new Map<string, unknown>();
         const kind = String(f.get("kind") ?? "other");
         if (q.kind && kind !== q.kind) continue;
+        const expiresAt = typeof f.get("expiresAt") === "string" ? (f.get("expiresAt") as string) : null;
+        if (expiresAt && expiresAt < todayIso) continue;
         if (!(await portalDocumentVisibleTo(db, tenantId, f, email))) continue;
         out.push({
           id: doc.id,
@@ -11888,6 +12087,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           kind,
           status: String(f.get("status") ?? "draft"),
           url: typeof f.get("url") === "string" ? (f.get("url") as string) : null,
+          expiresAt,
           createdAt: doc.createdAt,
         });
       }
@@ -11976,6 +12176,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       return reply.status(400).send({ error: "bad_request", message: "a valid email, password of at least 8 characters, and companyName are required" });
     }
     const vendorPasswordHash = await hashPassword(password);
+    const verifyToken = randomBytes(32).toString("hex");
     const vendor = await withTenant(pool, tenantId, (db) =>
       createVendorUser(db, {
         tenantId,
@@ -11983,11 +12184,18 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         passwordHash: vendorPasswordHash,
         companyName,
         contactName: typeof body.contactName === "string" && body.contactName.trim() ? body.contactName.trim() : null,
+        verificationTokenHash: hashPortalToken(verifyToken),
       }),
     );
     if (!vendor) {
       return reply.status(409).send({ error: "conflict", message: "a vendor account with this email already exists" });
     }
+    await sendPortalSecurityEmail(
+      "vendor",
+      email,
+      "Verify your vendor portal email",
+      `${publicBaseUrl()}/vendor-portal#verify=${verifyToken}`,
+    );
     return reply.status(201).send({ vendor });
   });
 
@@ -12000,13 +12208,17 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
     const password = typeof body.password === "string" ? body.password : "";
     const result = await withTenant(pool, tenantId, async (db) => {
-      const vendor = await findVendorByEmail(db, tenantId, email);
+      const vendor = await findVendorSecurityByEmail(db, tenantId, email);
       if (!vendor || !(await verifyPassword(password, vendor.passwordHash))) return null;
       if (vendor.status !== "active") return { suspended: true as const };
-      const token = signPortalToken({ sub: vendor.id, tenantId, kind: "vendor" });
-      const expiresAt = new Date(Date.now() + 8 * 3600 * 1000);
-      await createVendorSession(db, { tenantId, vendorUserId: vendor.id, tokenHash: hashPortalToken(token), expiresAt });
-      const { passwordHash: _omit, ...safe } = vendor;
+      if (!vendor.emailVerified && process.env.PORTAL_REQUIRE_EMAIL_VERIFICATION === "true") {
+        return { unverified: true as const };
+      }
+      const { passwordHash: _omit, totpSecret: _secret, totpLastStep: _step, resetExpiresAt: _resetExp, ...safe } = vendor;
+      if (vendor.totpEnabled) {
+        return { mfaRequired: true as const, challengeToken: signPortalMfaToken({ sub: vendor.id, tenantId, kind: "vendor" }), vendor: safe };
+      }
+      const token = await issuePortalSession(db, tenantId, "vendor", vendor.id);
       return { token, vendor: safe };
     });
     if (!result) {
@@ -12014,6 +12226,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
     if ("suspended" in result && result.suspended) {
       return reply.status(403).send({ error: "forbidden", message: "vendor account is not active" });
+    }
+    if ("unverified" in result && result.unverified) {
+      return reply.status(403).send({ error: "forbidden", message: "email not verified — check your inbox for the verification link" });
     }
     return result;
   });
@@ -12101,20 +12316,30 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     if (body.active !== undefined && typeof body.active !== "boolean") {
       return reply.status(400).send({ error: "bad_request", message: "active must be a boolean" });
     }
-    const updated = await withTenant(pool, auth.tenantId, async (db) => {
+    const outcome = await withTenant(pool, auth.tenantId, async (db) => {
       const product = await getVendorCatalogProduct(db, auth.tenantId, key);
       if (!product || product.vendorUserId !== auth.vendor.id) return null;
-      return updateVendorCatalogProduct(db, auth.tenantId, product.id, {
-        priceUsd: typeof body.priceUsd === "number" ? body.priceUsd : undefined,
+      const wantsPrice = typeof body.priceUsd === "number";
+      const deltaPct =
+        wantsPrice && product.priceUsd > 0
+          ? Math.abs((body.priceUsd as number) - product.priceUsd) / product.priceUsd
+          : 0;
+      const pendingApproval = wantsPrice && deltaPct > 0.2;
+      if (pendingApproval) {
+        await setPendingPrice(db, auth.tenantId, product.id, body.priceUsd as number, auth.vendor.email);
+      }
+      const updated = await updateVendorCatalogProduct(db, auth.tenantId, product.id, {
+        priceUsd: wantsPrice && !pendingApproval ? (body.priceUsd as number) : undefined,
         costUsd: typeof body.costUsd === "number" ? body.costUsd : undefined,
         inventoryCount: typeof body.inventoryCount === "number" ? body.inventoryCount : undefined,
         active: typeof body.active === "boolean" ? body.active : undefined,
       });
+      return { product: updated, pendingApproval };
     });
-    if (!updated) {
+    if (!outcome) {
       return reply.status(404).send({ error: "not_found", message: "catalog product not found" });
     }
-    return { product: updated };
+    return { product: outcome.product, pendingApproval: outcome.pendingApproval };
   });
 
   const VENDOR_INVOICE_TRANSITIONS: Record<string, string[]> = {
@@ -12341,6 +12566,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       return reply.status(400).send({ error: "bad_request", message: "valid email, password (>= 8), companyName, and tier (gold|silver|bronze) are required" });
     }
     const partnerPasswordHash = await hashPassword(password);
+    const verifyToken = randomBytes(32).toString("hex");
     const partner = await withTenant(pool, tenantId, (db) =>
       createPartner(db, {
         tenantId,
@@ -12349,11 +12575,18 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         email,
         passwordHash: partnerPasswordHash,
         tier,
+        verificationTokenHash: hashPortalToken(verifyToken),
       }),
     );
     if (!partner) {
       return reply.status(409).send({ error: "conflict", message: "a partner account with this email already exists" });
     }
+    await sendPortalSecurityEmail(
+      "partner",
+      email,
+      "Verify your partner portal email",
+      `${publicBaseUrl()}/partner-portal#verify=${verifyToken}`,
+    );
     return reply.status(201).send({ partner });
   });
 
@@ -12366,13 +12599,17 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
     const password = typeof body.password === "string" ? body.password : "";
     const result = await withTenant(pool, tenantId, async (db) => {
-      const partner = await findPartnerByEmail(db, tenantId, email);
+      const partner = await findPartnerSecurityByEmail(db, tenantId, email);
       if (!partner || !(await verifyPassword(password, partner.passwordHash))) return null;
       if (partner.status !== "active") return { suspended: true as const };
-      const token = signPortalToken({ sub: partner.id, tenantId, kind: "partner" });
-      const expiresAt = new Date(Date.now() + 8 * 3600 * 1000);
-      await createPartnerSession(db, { tenantId, partnerId: partner.id, tokenHash: hashPortalToken(token), expiresAt });
-      const { passwordHash: _omit, ...safe } = partner;
+      if (!partner.emailVerified && process.env.PORTAL_REQUIRE_EMAIL_VERIFICATION === "true") {
+        return { unverified: true as const };
+      }
+      const { passwordHash: _omit, totpSecret: _secret, totpLastStep: _step, resetExpiresAt: _resetExp, ...safe } = partner;
+      if (partner.totpEnabled) {
+        return { mfaRequired: true as const, challengeToken: signPortalMfaToken({ sub: partner.id, tenantId, kind: "partner" }), partner: safe };
+      }
+      const token = await issuePortalSession(db, tenantId, "partner", partner.id);
       return { token, partner: safe };
     });
     if (!result) {
@@ -12380,6 +12617,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
     if ("suspended" in result && result.suspended) {
       return reply.status(403).send({ error: "forbidden", message: "partner account is not active" });
+    }
+    if ("unverified" in result && result.unverified) {
+      return reply.status(403).send({ error: "forbidden", message: "email not verified — check your inbox for the verification link" });
     }
     return result;
   });
@@ -12956,6 +13196,995 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       roles: userRow.roles.join(","),
       email,
     }).toString();
+    return reply.redirect(`/app#${fragment}`);
+  });
+
+  /* ================= Portal security (reset/verify/MFA), catalog ops, commissions ================= */
+
+  type PortalKind = "vendor" | "partner";
+
+  async function portalSecurityByEmail(db: Queryable, tenantId: string, kind: PortalKind, email: string) {
+    return kind === "vendor"
+      ? findVendorSecurityByEmail(db, tenantId, email)
+      : findPartnerSecurityByEmail(db, tenantId, email);
+  }
+
+  async function portalSecurityByToken(kind: PortalKind, column: "reset_token_hash" | "verification_token_hash", tokenHash: string) {
+    return kind === "vendor"
+      ? findVendorByTokenHash(adminPool, column, tokenHash)
+      : findPartnerByTokenHash(adminPool, column, tokenHash);
+  }
+
+  async function portalUpdateSecurity(
+    db: Queryable,
+    tenantId: string,
+    kind: PortalKind,
+    id: string,
+    patch: Parameters<typeof updateVendorSecurity>[3],
+  ) {
+    return kind === "vendor"
+      ? updateVendorSecurity(db, tenantId, id, patch)
+      : updatePartnerSecurity(db, tenantId, id, patch);
+  }
+
+  async function getPortalAuth(req: FastifyRequest, kind: PortalKind) {
+    if (kind === "vendor") {
+      const auth = await getVendorAuth(req);
+      return { tenantId: auth.tenantId, subjectId: auth.vendor.id, email: auth.vendor.email, token: auth.token };
+    }
+    const auth = await getPartnerAuth(req);
+    return { tenantId: auth.tenantId, subjectId: auth.partner.id, email: auth.partner.email, token: auth.token };
+  }
+
+  for (const kind of ["vendor", "partner"] as PortalKind[]) {
+    const portalPath = kind === "vendor" ? "/vendor-portal" : "/partner-portal";
+
+    app.post(`/api/v1/${kind}/auth/request-reset`, async (req, reply) => {
+      const tenantId = await resolvePortalTenant(req);
+      if (!tenantId) {
+        return reply.status(400).send({ error: "bad_request", message: "x-portal-tenant header or ?tenant= query parameter is required" });
+      }
+      const body = (req.body ?? {}) as { email?: unknown };
+      const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+      if (email.includes("@")) {
+        const account = await withTenant(pool, tenantId, (db) => portalSecurityByEmail(db, tenantId, kind, email));
+        if (account) {
+          const token = randomBytes(32).toString("hex");
+          await withTenant(pool, tenantId, (db) =>
+            portalUpdateSecurity(db, tenantId, kind, account.id, {
+              resetTokenHash: hashPortalToken(token),
+              resetExpiresAt: new Date(Date.now() + 3600 * 1000),
+            }),
+          );
+          await sendPortalSecurityEmail(
+            kind,
+            email,
+            "Reset your portal password",
+            `${publicBaseUrl()}${portalPath}#reset=${token}`,
+          );
+        }
+      }
+      return { sent: true };
+    });
+
+    app.post(`/api/v1/${kind}/auth/reset`, async (req, reply) => {
+      const body = (req.body ?? {}) as { token?: unknown; password?: unknown };
+      const token = typeof body.token === "string" ? body.token : "";
+      const password = typeof body.password === "string" ? body.password : "";
+      if (!token || password.length < 8) {
+        return reply.status(400).send({ error: "bad_request", message: "token and a password of at least 8 characters are required" });
+      }
+      const account = await portalSecurityByToken(kind, "reset_token_hash", hashPortalToken(token));
+      if (!account || !account.resetExpiresAt || new Date(account.resetExpiresAt).getTime() <= Date.now()) {
+        return reply.status(401).send({ error: "unauthorized", message: "reset token is invalid or expired" });
+      }
+      const newPasswordHash = await hashPassword(password);
+      await withTenant(pool, account.tenantId, async (db) => {
+        await portalUpdateSecurity(db, account.tenantId, kind, account.id, {
+          passwordHash: newPasswordHash,
+          resetTokenHash: null,
+          resetExpiresAt: null,
+        });
+        const sessionsTable = kind === "vendor" ? "vendor_sessions" : "partner_sessions";
+        const subjectColumn = kind === "vendor" ? "vendor_user_id" : "partner_id";
+        await db.query(
+          `DELETE FROM ${sessionsTable} WHERE tenant_id = $1 AND ${subjectColumn} = $2`,
+          [account.tenantId, account.id],
+        );
+      });
+      return { reset: true };
+    });
+
+    app.post(`/api/v1/${kind}/auth/verify-email`, async (req, reply) => {
+      const body = (req.body ?? {}) as { token?: unknown };
+      const token = typeof body.token === "string" ? body.token : "";
+      if (!token) {
+        return reply.status(400).send({ error: "bad_request", message: "token is required" });
+      }
+      const account = await portalSecurityByToken(kind, "verification_token_hash", hashPortalToken(token));
+      if (!account) {
+        return reply.status(401).send({ error: "unauthorized", message: "verification token is invalid" });
+      }
+      await withTenant(pool, account.tenantId, (db) =>
+        portalUpdateSecurity(db, account.tenantId, kind, account.id, {
+          emailVerified: true,
+          verificationTokenHash: null,
+        }),
+      );
+      return { verified: true };
+    });
+
+    app.post(`/api/v1/${kind}/auth/mfa`, async (req, reply) => {
+      const body = (req.body ?? {}) as { challengeToken?: unknown; code?: unknown };
+      const challengeToken = typeof body.challengeToken === "string" ? body.challengeToken : "";
+      const code = typeof body.code === "string" ? body.code : "";
+      const claims = verifyPortalMfaToken(challengeToken, kind);
+      if (!claims) {
+        return reply.status(401).send({ error: "unauthorized", message: "invalid or expired MFA challenge" });
+      }
+      const tenantId = claims.tenantId;
+      const result = await withTenant(pool, tenantId, async (db) => {
+        const account =
+          kind === "vendor"
+            ? await findVendorSecurityByEmail(db, tenantId, (await getVendorUser(db, tenantId, claims.sub))?.email ?? "")
+            : await findPartnerSecurityByEmail(db, tenantId, (await getPartner(db, tenantId, claims.sub))?.email ?? "");
+        if (!account || !account.totpEnabled || !account.totpSecret) return { invalid: true as const };
+        const step = totpStepFor(account.totpSecret, code);
+        if (step === null || (account.totpLastStep !== null && step <= account.totpLastStep)) {
+          return { invalid: true as const };
+        }
+        await portalUpdateSecurity(db, tenantId, kind, account.id, { totpLastStep: step });
+        const token = await issuePortalSession(db, tenantId, kind, account.id);
+        const { passwordHash: _p, totpSecret: _s, totpLastStep: _l, resetExpiresAt: _r, ...safe } = account;
+        return { token, account: safe };
+      });
+      if ("invalid" in result && result.invalid) {
+        return reply.status(401).send({ error: "unauthorized", message: "invalid authenticator code" });
+      }
+      return { token: "token" in result ? result.token : null, [kind]: "account" in result ? result.account : null };
+    });
+
+    app.post(`/api/v1/${kind}/auth/mfa/enroll`, async (req) => {
+      const auth = await getPortalAuth(req, kind);
+      const subjectId = auth.subjectId;
+      const email = auth.email;
+      const secret = base32Encode(randomBytes(20));
+      await withTenant(pool, auth.tenantId, (db) =>
+        portalUpdateSecurity(db, auth.tenantId, kind, subjectId, { totpSecret: secret, totpEnabled: false, totpLastStep: null }),
+      );
+      const otpauthUrl = `otpauth://totp/ActionCRM:${encodeURIComponent(email)}?secret=${secret}&issuer=ActionCRM`;
+      return { secret, otpauthUrl };
+    });
+
+    app.post(`/api/v1/${kind}/auth/mfa/confirm`, async (req, reply) => {
+      const auth = await getPortalAuth(req, kind);
+      const subjectId = auth.subjectId;
+      const email = auth.email;
+      const body = (req.body ?? {}) as { code?: unknown };
+      const code = typeof body.code === "string" ? body.code : "";
+      const account = await withTenant(pool, auth.tenantId, (db) =>
+        portalSecurityByEmail(db, auth.tenantId, kind, email),
+      );
+      if (!account?.totpSecret) {
+        return reply.status(400).send({ error: "bad_request", message: "MFA enrollment not started" });
+      }
+      const step = totpStepFor(account.totpSecret, code);
+      if (step === null) {
+        return reply.status(401).send({ error: "unauthorized", message: "invalid authenticator code" });
+      }
+      await withTenant(pool, auth.tenantId, (db) =>
+        portalUpdateSecurity(db, auth.tenantId, kind, subjectId, { totpEnabled: true, totpLastStep: step }),
+      );
+      return { mfaEnabled: true };
+    });
+
+    app.post(`/api/v1/${kind}/auth/mfa/disable`, async (req, reply) => {
+      const auth = await getPortalAuth(req, kind);
+      const subjectId = auth.subjectId;
+      const email = auth.email;
+      const body = (req.body ?? {}) as { password?: unknown };
+      const password = typeof body.password === "string" ? body.password : "";
+      const account = await withTenant(pool, auth.tenantId, (db) =>
+        portalSecurityByEmail(db, auth.tenantId, kind, email),
+      );
+      if (!account || !(await verifyPassword(password, account.passwordHash))) {
+        return reply.status(401).send({ error: "unauthorized", message: "invalid password" });
+      }
+      await withTenant(pool, auth.tenantId, (db) =>
+        portalUpdateSecurity(db, auth.tenantId, kind, subjectId, {
+          totpEnabled: false,
+          totpSecret: null,
+          totpLastStep: null,
+        }),
+      );
+      return { mfaEnabled: false };
+    });
+  }
+
+  app.post("/api/v1/vendor/catalog/import", async (req, reply) => {
+    const auth = await getVendorAuth(req);
+    const body = (req.body ?? {}) as { csvText?: unknown };
+    const csvText = typeof body.csvText === "string" ? body.csvText : "";
+    if (!csvText.trim()) {
+      return reply.status(400).send({ error: "bad_request", message: "csvText is required" });
+    }
+    const rows = parseCsv(csvText);
+    if (rows.length < 2) {
+      return reply.status(400).send({ error: "bad_request", message: "CSV needs a header row and at least one data row" });
+    }
+    const header = rows[0]!.map((h) => h.trim().toLowerCase());
+    const colS = (names: string[]) => {
+      for (const n of names) {
+        const idx = header.indexOf(n);
+        if (idx !== -1) return idx;
+      }
+      return -1;
+    };
+    const skuIdx = colS(["sku"]);
+    const priceIdx = colS(["price_usd", "price", "unitpriceusd", "unit_price_usd"]);
+    const costIdx = colS(["cost_usd", "cost"]);
+    const invIdx = colS(["inventory_count", "inventory", "stock"]);
+    const activeIdx = colS(["active"]);
+    if (skuIdx === -1) {
+      return reply.status(400).send({ error: "bad_request", message: "CSV header must include sku (and optionally price_usd, cost_usd, inventory_count, active)" });
+    }
+    const result = await withTenant(pool, auth.tenantId, async (db) => {
+      let updated = 0;
+      let pending = 0;
+      let skipped = 0;
+      const errors: Array<{ row: number; message: string }> = [];
+      for (let i = 1; i < rows.length; i++) {
+        const cells = rows[i]!;
+        const sku = (cells[skuIdx] ?? "").trim();
+        if (!sku) {
+          skipped += 1;
+          continue;
+        }
+        const product = await getVendorCatalogProduct(db, auth.tenantId, sku);
+        if (!product || product.vendorUserId !== auth.vendor.id) {
+          skipped += 1;
+          continue;
+        }
+        const priceRaw = priceIdx >= 0 ? Number(cells[priceIdx]) : NaN;
+        const costRaw = costIdx >= 0 ? Number(cells[costIdx]) : NaN;
+        const invRaw = invIdx >= 0 ? Number(cells[invIdx]) : NaN;
+        const activeRaw = activeIdx >= 0 ? ["true", "1", "yes"].includes((cells[activeIdx] ?? "").trim().toLowerCase()) : undefined;
+        if ((priceIdx >= 0 && (!Number.isFinite(priceRaw) || priceRaw <= 0)) || (costIdx >= 0 && (!Number.isFinite(costRaw) || costRaw < 0)) || (invIdx >= 0 && (!Number.isInteger(invRaw) || invRaw < 0))) {
+          errors.push({ row: i + 1, message: `invalid numeric value for sku ${sku}` });
+          continue;
+        }
+        const wantsPrice = priceIdx >= 0 && Number.isFinite(priceRaw);
+        const deltaPct = wantsPrice && product.priceUsd > 0 ? Math.abs(priceRaw - product.priceUsd) / product.priceUsd : 0;
+        if (wantsPrice && deltaPct > 0.2) {
+          await setPendingPrice(db, auth.tenantId, product.id, priceRaw, auth.vendor.email);
+          pending += 1;
+        }
+        await updateVendorCatalogProduct(db, auth.tenantId, product.id, {
+          priceUsd: wantsPrice && deltaPct <= 0.2 ? priceRaw : undefined,
+          costUsd: costIdx >= 0 ? costRaw : undefined,
+          inventoryCount: invIdx >= 0 ? invRaw : undefined,
+          active: activeRaw,
+        });
+        updated += 1;
+      }
+      return { rows: rows.length - 1, updated, pendingApproval: pending, skipped, errors };
+    });
+    return result;
+  });
+
+  app.get("/api/v1/admin/vendor/catalog/pending", async (req) => {
+    requireAdmin(req.ctx);
+    const tenantId = req.ctx.tenantId;
+    const products = await withTenant(pool, tenantId, (db) => listPendingPriceProducts(db, tenantId));
+    return { products };
+  });
+
+  app.post("/api/v1/admin/vendor/catalog/:id/price-decision", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid product id" });
+    }
+    const body = (req.body ?? {}) as { decision?: unknown };
+    if (body.decision !== "approve" && body.decision !== "reject") {
+      return reply.status(400).send({ error: "bad_request", message: "decision must be approve or reject" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const product = await withTenant(pool, tenantId, (db) =>
+      decidePendingPrice(db, tenantId, id, body.decision === "approve"),
+    );
+    if (!product) {
+      return reply.status(404).send({ error: "not_found", message: "no pending price change for this product" });
+    }
+    return { product };
+  });
+
+  const PARTNER_TIER_RATES: Record<string, number> = { gold: 0.1, silver: 0.07, bronze: 0.05 };
+
+  async function partnerCommissionRows(
+    db: Queryable,
+    tenantId: string,
+    partnerId: string,
+  ): Promise<Array<{ partnerDealId: string; dealName: string; expectedAmountUsd: number; commissionUsd: number; earned: boolean; crmStage: string | null }>> {
+    const partner = await getPartner(db, tenantId, partnerId);
+    if (!partner) return [];
+    const rate = PARTNER_TIER_RATES[partner.tier] ?? 0.05;
+    const deals = await listPartnerDeals(db, tenantId, partnerId);
+    const rows = [];
+    for (const deal of deals) {
+      if (deal.status !== "approved") continue;
+      let crmStage: string | null = null;
+      if (deal.crmDealId) {
+        const fields = new Map(
+          (await listCurrentFields(db, tenantId, deal.crmDealId)).map((f) => [f.field, f.value]),
+        );
+        crmStage = typeof fields.get("stage") === "string" ? (fields.get("stage") as string) : null;
+      }
+      rows.push({
+        partnerDealId: deal.id,
+        dealName: deal.dealName,
+        expectedAmountUsd: deal.expectedAmountUsd,
+        commissionUsd: Math.round(deal.expectedAmountUsd * rate * 100) / 100,
+        earned: crmStage === "closed",
+        crmStage,
+      });
+    }
+    return rows;
+  }
+
+  app.get("/api/v1/partner/commissions", async (req) => {
+    const auth = await getPartnerAuth(req);
+    const rows = await withTenant(pool, auth.tenantId, (db) =>
+      partnerCommissionRows(db, auth.tenantId, auth.partner.id),
+    );
+    return {
+      tier: auth.partner.tier,
+      ratePct: Math.round((PARTNER_TIER_RATES[auth.partner.tier] ?? 0.05) * 10000) / 100,
+      rows,
+      totalEarnedUsd: Math.round(rows.filter((r) => r.earned).reduce((s, r) => s + r.commissionUsd, 0) * 100) / 100,
+      totalProjectedUsd: Math.round(rows.reduce((s, r) => s + r.commissionUsd, 0) * 100) / 100,
+    };
+  });
+
+  app.get("/api/v1/admin/partner-commissions", async (req) => {
+    requireAdmin(req.ctx);
+    const q = req.query as { partnerId?: string };
+    const tenantId = req.ctx.tenantId;
+    const rows = await withTenant(pool, tenantId, async (db) => {
+      if (q.partnerId) {
+        if (!TenantId.safeParse(q.partnerId).success) {
+          throw Object.assign(new Error("valid partnerId is required when provided"), { statusCode: 400 });
+        }
+        return partnerCommissionRows(db, tenantId, q.partnerId);
+      }
+      const all = await listPartnerDeals(db, tenantId, null);
+      const partnerIds = [...new Set(all.map((d) => d.partnerId))];
+      const out = [];
+      for (const pid of partnerIds) out.push(...(await partnerCommissionRows(db, tenantId, pid)));
+      return out;
+    });
+    return { rows };
+  });
+
+  /* ================= Knowledge versions + ratings ================= */
+
+  app.get("/api/v1/knowledge/articles/:id/versions", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid article id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const article = await withTenant(pool, tenantId, (db) => getArticle(db, tenantId, id));
+    if (!article) {
+      return reply.status(404).send({ error: "not_found", message: "article not found" });
+    }
+    const versions = await withTenant(pool, tenantId, (db) => listArticleVersions(db, tenantId, id));
+    return { versions };
+  });
+
+  app.post("/api/v1/knowledge/articles/:id/ratings", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid article id" });
+    }
+    const body = (req.body ?? {}) as { helpful?: unknown };
+    if (typeof body.helpful !== "boolean") {
+      return reply.status(400).send({ error: "bad_request", message: "helpful (boolean) is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const userId = req.ctx.userId;
+    if (!userId || !TenantId.safeParse(userId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "user context required" });
+    }
+    const summary = await withTenant(pool, tenantId, async (db) => {
+      const article = await getArticle(db, tenantId, id);
+      if (!article) return null;
+      await rateArticle(db, tenantId, id, userId, body.helpful as boolean);
+      return articleRatingSummary(db, tenantId, id);
+    });
+    if (!summary) {
+      return reply.status(404).send({ error: "not_found", message: "article not found" });
+    }
+    return { summary };
+  });
+
+  app.get("/api/v1/knowledge/articles/:id/rating-summary", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid article id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const summary = await withTenant(pool, tenantId, async (db) => {
+      const article = await getArticle(db, tenantId, id);
+      if (!article) return null;
+      return articleRatingSummary(db, tenantId, id);
+    });
+    if (!summary) {
+      return reply.status(404).send({ error: "not_found", message: "article not found" });
+    }
+    return { summary };
+  });
+
+  /* ================= Territory quotas, hierarchy, transfer ================= */
+
+  app.patch("/api/v1/territories/:id", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid territory id" });
+    }
+    const body = (req.body ?? {}) as { parentId?: unknown };
+    if (body.parentId === undefined) {
+      return reply.status(400).send({ error: "bad_request", message: "parentId is required (null to detach)" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const territory = await getTerritory(db, tenantId, id);
+      if (!territory) return { notFound: true as const };
+      let parentId: string | null = null;
+      if (body.parentId !== null) {
+        if (typeof body.parentId !== "string" || !TenantId.safeParse(body.parentId).success) {
+          return { badParent: true as const };
+        }
+        parentId = body.parentId;
+        if (parentId === id) return { cycle: true as const };
+        const parent = await getTerritory(db, tenantId, parentId);
+        if (!parent) return { badParent: true as const };
+        const ancestors = await territorySubtreeIds(db, tenantId, id);
+        if (ancestors.includes(parentId)) return { cycle: true as const };
+      }
+      await db.query(
+        "UPDATE territories SET parent_id = $3, updated_at = now() WHERE tenant_id = $1 AND id = $2",
+        [tenantId, id, parentId],
+      );
+      return { territory: await getTerritory(db, tenantId, id) };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "territory not found" });
+    }
+    if ("badParent" in outcome && outcome.badParent) {
+      return reply.status(400).send({ error: "bad_request", message: "parent territory not found" });
+    }
+    if ("cycle" in outcome && outcome.cycle) {
+      return reply.status(400).send({ error: "bad_request", message: "parent would create a territory cycle" });
+    }
+    return { territory: "territory" in outcome ? outcome.territory : null };
+  });
+
+  app.put("/api/v1/territories/:id/quota", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid territory id" });
+    }
+    const body = (req.body ?? {}) as { periodType?: unknown; periodStart?: unknown; quotaUsd?: unknown };
+    const periodType = body.periodType === "quarter" ? "quarter" : body.periodType === "month" || body.periodType === undefined ? "month" : null;
+    if (!periodType || typeof body.quotaUsd !== "number" || !Number.isFinite(body.quotaUsd) || body.quotaUsd < 0) {
+      return reply.status(400).send({ error: "bad_request", message: "periodType (month|quarter) and quotaUsd (>= 0) are required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const window = periodWindow(periodType, typeof body.periodStart === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.periodStart) ? new Date(`${body.periodStart}T00:00:00Z`) : new Date());
+    const quota = await withTenant(pool, tenantId, async (db) => {
+      const territory = await getTerritory(db, tenantId, id);
+      if (!territory) return null;
+      return upsertTerritoryQuota(db, {
+        tenantId,
+        territoryId: id,
+        periodType,
+        periodStart: window.periodStart,
+        quotaUsd: body.quotaUsd as number,
+      });
+    });
+    if (!quota) {
+      return reply.status(404).send({ error: "not_found", message: "territory not found" });
+    }
+    return { quota };
+  });
+
+  app.get("/api/v1/territories/:id/attainment", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid territory id" });
+    }
+    const q = req.query as { period?: string; periodStart?: string };
+    const window = periodWindow(
+      parsePeriod(q.period),
+      q.periodStart && /^\d{4}-\d{2}-\d{2}$/.test(q.periodStart) ? new Date(`${q.periodStart}T00:00:00Z`) : new Date(),
+    );
+    const tenantId = req.ctx.tenantId;
+    const data = await withTenant(pool, tenantId, async (db) => {
+      const territory = await getTerritory(db, tenantId, id);
+      if (!territory) return null;
+      const subtreeIds = new Set(await territorySubtreeIds(db, tenantId, id));
+      const subtreeRows = (await listTerritories(db, tenantId)).filter((t) => subtreeIds.has(t.id));
+      const { deals } = await loadEnrichedDeals(db, tenantId);
+      const accountFields = await currentFieldsForType(db, tenantId, "account", ["region", "industry", "segment", "headcount", "annualRevenueUsd", "territoryId"]);
+      const accountIds = new Set<string>();
+      for (const [accId, fields] of accountFields) {
+        const stamped = fields.get("territoryId");
+        const byStamp = typeof stamped === "string" && subtreeIds.has(stamped);
+        const byCriteria = subtreeRows.some((t) => {
+          const criteria = (Array.isArray(t.criteria) ? t.criteria : []) as TerritoryCriterion[];
+          return criteria.length > 0 && matchesCriteria(fields, criteria);
+        });
+        if (byStamp || byCriteria) accountIds.add(accId);
+      }
+      const startMs = window.start.getTime();
+      const endMs = window.endExclusive.getTime();
+      let wonUsd = 0;
+      let wonCount = 0;
+      let pipelineUsd = 0;
+      for (const d of deals) {
+        if (!d.accountId || !accountIds.has(d.accountId)) continue;
+        const ms = d.closeDate.getTime();
+        if (ms < startMs || ms >= endMs) continue;
+        if (d.stage === "closed") {
+          wonUsd += d.amountUsd;
+          wonCount += 1;
+        } else if (d.stage !== "lost") {
+          pipelineUsd += d.amountUsd;
+        }
+      }
+      const quotaRow = await getTerritoryQuota(db, tenantId, id, window.period, window.periodStart);
+      const quotaUsd = quotaRow?.quotaUsd ?? null;
+      return {
+        territory,
+        period: window.period,
+        periodStart: window.periodStart,
+        accounts: accountIds.size,
+        wonUsd: Math.round(wonUsd * 100) / 100,
+        wonCount,
+        pipelineUsd: Math.round(pipelineUsd * 100) / 100,
+        quotaUsd,
+        attainmentPct: quotaUsd !== null && quotaUsd > 0 ? Math.round((wonUsd / quotaUsd) * 10000) / 100 : null,
+      };
+    });
+    if (!data) {
+      return reply.status(404).send({ error: "not_found", message: "territory not found" });
+    }
+    return data;
+  });
+
+  app.post("/api/v1/territories/:id/transfer", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid territory id" });
+    }
+    const body = (req.body ?? {}) as { accountIds?: unknown; toTerritoryId?: unknown };
+    const accountIds = Array.isArray(body.accountIds)
+      ? body.accountIds.filter((v): v is string => typeof v === "string" && TenantId.safeParse(v).success)
+      : [];
+    const toTerritoryId = typeof body.toTerritoryId === "string" ? body.toTerritoryId : "";
+    if (accountIds.length === 0 || !TenantId.safeParse(toTerritoryId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "accountIds (uuid[]) and toTerritoryId (uuid) are required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const from = await getTerritory(db, tenantId, id);
+      const to = await getTerritory(db, tenantId, toTerritoryId);
+      if (!from || !to) return { notFound: true as const };
+      let owner = to.ownerId;
+      if (!owner) {
+        const repIds = await listTerritoryRepIds(db, tenantId, to.id);
+        owner = repIds[0] ?? null;
+      }
+      let transferred = 0;
+      for (const accId of accountIds) {
+        const account = await getEntity(db, tenantId, accId);
+        if (!account || account.entityType !== "account") continue;
+        await setField(db, { tenantId, entityId: accId, field: "territoryId", value: to.id, sourceId: "territory:transfer", confidence: 1, model: "territory/transfer", promptVersion: "v1" });
+        if (owner) {
+          await setField(db, { tenantId, entityId: accId, field: "ownerId", value: owner, sourceId: "territory:transfer", confidence: 1, model: "territory/transfer", promptVersion: "v1" });
+        }
+        transferred += 1;
+      }
+      return { transferred, toTerritoryId: to.id, ownerId: owner };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "territory not found" });
+    }
+    return outcome;
+  });
+
+  /* ================= Omnichannel SLA escalation ================= */
+
+  app.post("/api/v1/omnichannel/sla/escalate", async (req) => {
+    requireAdmin(req.ctx);
+    const tenantId = req.ctx.tenantId;
+    const today = isoDate(new Date());
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const records = await listSlaRecords(db, tenantId, 500);
+      const now = new Date();
+      let created = 0;
+      let skipped = 0;
+      for (const record of records) {
+        if (!slaBreach(record, now).breached) continue;
+        const key = `sla-escalate:${record.caseId}:${today}`;
+        const existing = await getActionByIdempotencyKey(db, tenantId, key);
+        if (existing) {
+          skipped += 1;
+          continue;
+        }
+        await createAction(db, {
+          tenantId,
+          type: "escalate_risk",
+          targetEntityId: record.caseId,
+          payload: {
+            caseId: record.caseId,
+            source: "sla-escalation",
+            firstResponseDue: record.firstResponseDue,
+            resolutionDue: record.resolutionDue,
+          },
+          idempotencyKey: key,
+          reversible: true,
+        });
+        created += 1;
+      }
+      return { created, skipped };
+    });
+    return result;
+  });
+
+  /* ================= Portal signatures + document download ================= */
+
+  app.post("/api/v1/portal/quotes/:id/sign", async (req, reply) => {
+    const tenantId = await resolvePortalTenant(req);
+    if (!tenantId) {
+      return reply.status(404).send({ error: "not_found", message: "unknown workspace" });
+    }
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid quote id" });
+    }
+    const body = (req.body ?? {}) as { email?: unknown; typedName?: unknown };
+    const email = portalEmail(body.email);
+    const typedName = typeof body.typedName === "string" ? body.typedName.trim() : "";
+    if (!email.includes("@") || !typedName) {
+      return reply.status(400).send({ error: "bad_request", message: "email and typedName are required" });
+    }
+    const signature = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, id);
+      if (!entity || entity.entityType !== "quote") return null;
+      const fields = new Map(
+        (await listCurrentFields(db, tenantId, id)).map((f) => [f.field, f.value]),
+      );
+      if (!(await portalQuoteVisibleTo(db, tenantId, fields, email))) return null;
+      return createPortalSignature(db, {
+        tenantId,
+        quoteId: id,
+        email,
+        typedName,
+        ip: req.ip ?? null,
+      });
+    });
+    if (!signature) {
+      return reply.status(404).send({ error: "not_found", message: "quote not found" });
+    }
+    return reply.status(201).send({ signature });
+  });
+
+  app.get("/api/v1/admin/portal-signatures", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const q = req.query as { quoteId?: string };
+    if (!q.quoteId || !TenantId.safeParse(q.quoteId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "quoteId (uuid) is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const quoteId = q.quoteId;
+    const signatures = await withTenant(pool, tenantId, (db) =>
+      listPortalSignatures(db, tenantId, quoteId),
+    );
+    return { signatures };
+  });
+
+  app.get("/api/v1/portal/documents/:id/download", async (req, reply) => {
+    const tenantId = await resolvePortalTenant(req);
+    if (!tenantId) {
+      return reply.status(404).send({ error: "not_found", message: "unknown workspace" });
+    }
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid document id" });
+    }
+    const email = portalEmail((req.query as { email?: unknown }).email);
+    if (!email.includes("@")) {
+      return reply.status(400).send({ error: "bad_request", message: "email query param is required" });
+    }
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, id);
+      if (!entity || entity.entityType !== "document") return { notFound: true as const };
+      const fields = new Map(
+        (await listCurrentFields(db, tenantId, id)).map((f) => [f.field, f.value]),
+      );
+      if (!(await portalDocumentVisibleTo(db, tenantId, fields, email))) return { notFound: true as const };
+      const expiresAt = typeof fields.get("expiresAt") === "string" ? (fields.get("expiresAt") as string) : null;
+      if (expiresAt && expiresAt < isoDate(new Date())) return { expired: true as const };
+      await logDocumentAccess(db, { tenantId, documentId: id, email, ip: req.ip ?? null });
+      return {
+        url: typeof fields.get("url") === "string" ? (fields.get("url") as string) : null,
+      };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "document not found" });
+    }
+    if ("expired" in outcome && outcome.expired) {
+      return reply.status(410).send({ error: "gone", message: "document access has expired" });
+    }
+    return { url: "url" in outcome ? outcome.url : null };
+  });
+
+  app.get("/api/v1/admin/portal-document-access", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const q = req.query as { documentId?: string };
+    if (!q.documentId || !TenantId.safeParse(q.documentId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "documentId (uuid) is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const documentId = q.documentId;
+    const accessLog = await withTenant(pool, tenantId, (db) =>
+      listDocumentAccessLog(db, tenantId, documentId),
+    );
+    return { accessLog };
+  });
+
+  /* ================= Record shares + inbound sync ================= */
+
+  app.post("/api/v1/records/:entityId/shares", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { entityId } = req.params as { entityId: string };
+    if (!TenantId.safeParse(entityId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid entity id" });
+    }
+    const body = (req.body ?? {}) as { userId?: unknown };
+    if (typeof body.userId !== "string" || !TenantId.safeParse(body.userId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "valid userId is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const userId = body.userId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, entityId);
+      if (!entity) return { notFound: true as const };
+      const grantee = await db.query<{ id: string }>(
+        "SELECT id FROM users WHERE tenant_id = $1 AND id = $2",
+        [tenantId, userId],
+      );
+      if (!grantee.rows[0]) return { badUser: true as const };
+      const share = await createRecordShare(db, {
+        tenantId,
+        entityId,
+        granteeUserId: userId,
+        grantedBy: req.ctx.userId,
+      });
+      return { share, duplicate: share === null };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "record not found" });
+    }
+    if ("badUser" in outcome && outcome.badUser) {
+      return reply.status(400).send({ error: "bad_request", message: "user not found in tenant" });
+    }
+    return reply.status("duplicate" in outcome && outcome.duplicate ? 200 : 201).send(outcome);
+  });
+
+  app.get("/api/v1/records/:entityId/shares", async (req, reply) => {
+    const { entityId } = req.params as { entityId: string };
+    if (!TenantId.safeParse(entityId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid entity id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const shares = await withTenant(pool, tenantId, (db) => listRecordShares(db, tenantId, entityId));
+    return { shares };
+  });
+
+  app.delete("/api/v1/records/:entityId/shares/:userId", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { entityId, userId } = req.params as { entityId: string; userId: string };
+    if (!TenantId.safeParse(entityId).success || !TenantId.safeParse(userId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid entity or user id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const removed = await withTenant(pool, tenantId, (db) =>
+      deleteRecordShare(db, tenantId, entityId, userId),
+    );
+    return { removed };
+  });
+
+  app.get("/api/v1/records/shared-with-me", async (req, reply) => {
+    const tenantId = req.ctx.tenantId;
+    const userId = req.ctx.userId;
+    if (!userId || !TenantId.safeParse(userId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "user context required" });
+    }
+    const shares = await withTenant(pool, tenantId, (db) => listSharesForUser(db, tenantId, userId));
+    return { shares };
+  });
+
+  app.post("/api/v1/integrations/sync/inbound", async (req, reply) => {
+    const syncKey = process.env.CRM_SYNC_KEY ?? "";
+    if (!syncKey) {
+      return reply.status(503).send({ error: "sync_not_configured", message: "inbound sync is not configured (set CRM_SYNC_KEY)" });
+    }
+    if (String(req.headers["x-sync-key"] ?? "") !== syncKey) {
+      return reply.status(401).send({ error: "unauthorized", message: "invalid sync key" });
+    }
+    const tenantId = await resolvePortalTenant(req);
+    if (!tenantId) {
+      return reply.status(404).send({ error: "not_found", message: "unknown workspace" });
+    }
+    const body = (req.body ?? {}) as { sourceSystem?: unknown; entityType?: unknown; externalId?: unknown; fields?: unknown };
+    const sourceSystem = typeof body.sourceSystem === "string" ? body.sourceSystem.trim() : "";
+    const entityType = body.entityType;
+    const externalId = typeof body.externalId === "string" ? body.externalId.trim() : "";
+    const fieldsIn =
+      body.fields && typeof body.fields === "object" && !Array.isArray(body.fields)
+        ? (body.fields as Record<string, unknown>)
+        : null;
+    if (
+      !sourceSystem ||
+      (entityType !== "account" && entityType !== "deal" && entityType !== "person" && entityType !== "lead") ||
+      !externalId ||
+      !fieldsIn
+    ) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "sourceSystem, entityType (account|deal|person|lead), externalId, and fields object are required",
+      });
+    }
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const found = await db.query<{ entity_id: string }>(
+        `SELECT ef.entity_id
+         FROM entity_fields ef
+         JOIN entities e ON e.id = ef.entity_id AND e.entity_type = $3
+         WHERE ef.tenant_id = $1 AND ef.field = 'externalId' AND ef.value = $2::jsonb
+           AND EXISTS (
+             SELECT 1 FROM entity_fields sf
+             WHERE sf.tenant_id = ef.tenant_id AND sf.entity_id = ef.entity_id
+               AND sf.field = 'externalSource' AND sf.value = $4::jsonb
+               AND NOT EXISTS (
+                 SELECT 1 FROM entity_fields newer
+                 WHERE newer.tenant_id = sf.tenant_id AND newer.entity_id = sf.entity_id
+                   AND newer.field = sf.field AND newer.supersedes = sf.id
+               )
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM entity_fields newer
+             WHERE newer.tenant_id = ef.tenant_id AND newer.entity_id = ef.entity_id
+               AND newer.field = ef.field AND newer.supersedes = ef.id
+           )
+         LIMIT 1`,
+        [tenantId, JSON.stringify(externalId), entityType, JSON.stringify(sourceSystem)],
+      );
+      let entityId = found.rows[0]?.entity_id ?? null;
+      let created = false;
+      if (!entityId) {
+        const entity = await createEntity(db, {
+          tenantId,
+          entityType: entityType as EntityRecord["entityType"],
+          name: typeof fieldsIn.name === "string" ? fieldsIn.name : `${entityType} ${externalId}`,
+        });
+        entityId = entity.id;
+        created = true;
+        const base = { tenantId, entityId, sourceId: `sync:${sourceSystem}:${externalId}`, confidence: 1, model: "sync/inbound", promptVersion: "v1" };
+        await setField(db, { ...base, field: "externalSource", value: sourceSystem });
+        await setField(db, { ...base, field: "externalId", value: externalId });
+      }
+      const base = { tenantId, entityId, sourceId: `sync:${sourceSystem}:${externalId}`, confidence: 1, model: "sync/inbound", promptVersion: "v1" };
+      for (const [key, value] of Object.entries(fieldsIn)) {
+        if (key === "externalId" || key === "externalSource") continue;
+        await setField(db, { ...base, field: key, value });
+      }
+      return { entityId, created };
+    });
+    return reply.status(result.created ? 201 : 200).send(result);
+  });
+
+  /* ================= SAML SSO ================= */
+
+  let samlClientCache: ReturnType<typeof buildSamlClient> | null = null;
+
+  app.get("/api/v1/auth/saml/metadata", async (_req, reply) => {
+    const config = samlConfigFromEnv(publicBaseUrl());
+    if (!config) {
+      return reply.status(503).send({ error: "saml_not_configured", message: "SAML is not configured on this deployment" });
+    }
+    const saml = (samlClientCache ??= buildSamlClient(config));
+    const xml = saml.generateServiceProviderMetadata(null, null);
+    return reply.type("application/samlmetadata+xml").send(xml);
+  });
+
+  app.get("/api/v1/auth/saml/login", async (req, reply) => {
+    const config = samlConfigFromEnv(publicBaseUrl());
+    if (!config) {
+      return reply.status(503).send({ error: "saml_not_configured", message: "SAML is not configured on this deployment" });
+    }
+    const tenantName = ((req.query as { tenant?: string }).tenant ?? "").trim();
+    if (!tenantName) {
+      return reply.status(400).send({ error: "bad_request", message: "tenant query param is required" });
+    }
+    const tenant = await findTenantByName(adminPool, tenantName);
+    if (!tenant) {
+      return reply.status(404).send({ error: "not_found", message: "unknown workspace" });
+    }
+    const relayState = signSsoState({ tenantId: tenant.id, nonce: randomUUID() });
+    const saml = (samlClientCache ??= buildSamlClient(config));
+    const url = await saml.getAuthorizeUrlAsync(relayState, {});
+    return reply.redirect(url);
+  });
+
+  app.post("/api/v1/auth/saml/acs", async (req, reply) => {
+    const config = samlConfigFromEnv(publicBaseUrl());
+    if (!config) {
+      return reply.status(503).send({ error: "saml_not_configured", message: "SAML is not configured on this deployment" });
+    }
+    const body = (req.body ?? {}) as { SAMLResponse?: unknown; RelayState?: unknown };
+    const samlResponse = typeof body.SAMLResponse === "string" ? body.SAMLResponse : "";
+    const relayStateRaw = typeof body.RelayState === "string" ? body.RelayState : "";
+    if (!samlResponse || !relayStateRaw) {
+      return reply.status(400).send({ error: "bad_request", message: "SAMLResponse and RelayState are required" });
+    }
+    const relay = verifySsoState(relayStateRaw);
+    if (!relay) {
+      return reply.status(401).send({ error: "unauthorized", message: "invalid or expired SAML RelayState" });
+    }
+    const saml = (samlClientCache ??= buildSamlClient(config));
+    let profile: { nameID?: string; email?: string; attributes?: Record<string, unknown> };
+    try {
+      const result = await saml.validatePostResponseAsync({
+        SAMLResponse: samlResponse,
+        RelayState: relayStateRaw,
+      });
+      profile = result.profile as typeof profile;
+    } catch (err) {
+      return reply.status(401).send({
+        error: "unauthorized",
+        message: err instanceof Error ? err.message : "SAML assertion validation failed",
+      });
+    }
+    const emailAttr = profile.email ?? (profile.attributes?.email as string | undefined) ?? (profile.attributes?.mail as string | undefined);
+    const nameId = profile.nameID ?? "";
+    const email = (emailAttr ?? (nameId.includes("@") ? nameId : "")).trim().toLowerCase();
+    if (!email.includes("@")) {
+      return reply.status(401).send({ error: "unauthorized", message: "SAML assertion has no email identity" });
+    }
+    const rolesAttr = profile.attributes?.roles;
+    const roles = rolesFromClaims(
+      { sub: nameId, roles: Array.isArray(rolesAttr) ? rolesAttr : rolesAttr ? [rolesAttr] : undefined },
+      process.env.SSO_DEFAULT_ROLE ?? "seller",
+    );
+    const provisioned = await provisionSsoUser(relay.tenantId, email, roles);
+    if ("planLimit" in provisioned && provisioned.planLimit) {
+      return reply.redirect("/login?sso_error=plan_limit");
+    }
+    const userRow = provisioned as { id: string; roles: string[]; tokenVersion: number };
+    const jwt = await signAccessToken({
+      tenantId: relay.tenantId,
+      userId: userRow.id,
+      roles: userRow.roles,
+      tokenVersion: userRow.tokenVersion,
+    });
+    const fragment = new URLSearchParams({ token: jwt, roles: userRow.roles.join(","), email }).toString();
     return reply.redirect(`/app#${fragment}`);
   });
 
