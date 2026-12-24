@@ -13,6 +13,7 @@ export interface KnowledgeArticleRecord {
   status: KnowledgeStatus;
   authorId: string | null;
   version: number;
+  viewCount: number;
   publishedAt: string | null;
   createdAt: string;
   updatedAt: string;
@@ -29,6 +30,7 @@ interface ArticleRow {
   status: KnowledgeStatus;
   author_id: string | null;
   version: number;
+  view_count: number;
   published_at: Date | null;
   created_at: Date;
   updated_at: Date;
@@ -46,6 +48,7 @@ function mapArticle(row: ArticleRow): KnowledgeArticleRecord {
     status: row.status,
     authorId: row.author_id,
     version: row.version,
+    viewCount: row.view_count,
     publishedAt: row.published_at ? row.published_at.toISOString() : null,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
@@ -53,7 +56,7 @@ function mapArticle(row: ArticleRow): KnowledgeArticleRecord {
 }
 
 const ARTICLE_COLUMNS =
-  "id, tenant_id, title, content, category, tags, attachments, status, author_id, version, published_at, created_at, updated_at";
+  "id, tenant_id, title, content, category, tags, attachments, status, author_id, version, view_count, published_at, created_at, updated_at";
 
 export async function createArticle(
   db: Queryable,
@@ -268,6 +271,17 @@ export async function articleRatingSummary(
   );
   const row = res.rows[0];
   return row ? { helpful: Number(row.helpful), notHelpful: Number(row.not_helpful) } : null;
+}
+
+export async function incrementArticleView(
+  db: Queryable,
+  tenantId: string,
+  articleId: string,
+): Promise<void> {
+  await db.query(
+    "UPDATE knowledge_articles SET view_count = view_count + 1 WHERE tenant_id = $1 AND id = $2",
+    [tenantId, articleId],
+  );
 }
 
 export async function setArticleStatus(

@@ -42,7 +42,7 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Inbox suggestion materialization | Built | Incremental refresh (changed deals only), policy-aware watch window |
 | Read cache (3s TTL, write-invalidated) | Built | Warm reads ~30ms |
 | PostgreSQL field projection on hot endpoints | Built | Cold reads 2-8x faster after projection |
-| pg-boss event bus + optional background worker | Partial | Worker refreshes inbox off the request path when ENABLE_WORKER=true; digest delivery still request-driven |
+| pg-boss event bus + optional background worker | Built | Worker refreshes inboxes off-request and delivers due report digests by email (`ENABLE_WORKER=true`); manual trigger `POST /api/v1/admin/digests/process` |
 | Saved reports + report builder + forecast projection | Built | |
 | Forecasting v2: weighted pipeline by stage/owner, period rollups, quotas, attainment, snapshots | Built | `GET /api/v1/forecast/pipeline|attainment|quotas|snapshots`; stage probabilities 10/25/50/75/100 |
 | Revenue intelligence: explainable deal health + risk signals, at-risk ranking, recommended actions, forecast-risk | Built | `GET /api/v1/revenue/deal-health|at-risk|forecast-risk`, `POST /api/v1/revenue/actions/recommend` (proposed, idempotent) |
@@ -85,6 +85,9 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Omnichannel skill routing + SLA escalation | Built | `skill` assignees matched by queue-type skill tag (least busy wins); admin escalation creates idempotent follow-ups for breached SLAs |
 | Einstein narrative | Built | Evidence-based deal/lead summary from latest scores (model via gateway when configured, template fallback) |
 | Portal quote counter-offers | Built | Customers propose totals/messages; admin accept applies the price, reject closes |
+| Auto-response + breach emails | Built | Portal lead/contact submissions and quote counter-offers acknowledged by email; SLA escalation emails the case owner (best-effort, never blocks the request) |
+| KB view analytics | Built | Portal article reads increment `view_count`; surfaced in the internal Knowledge table |
+| Document version history | Built | Per-field lineage (value/source/confidence/model/observed) via `GET /api/v1/documents/:id/history`, rendered in the Documents view |
 | Campaign send throttle | Built | Optional per-minute cap per campaign; approval sends up to the rolling-minute allowance and defers the rest (re-approve to continue) |
 | Projects & tasks | Built | Project/task entities with status/priority/assignee/due dates; project detail aggregates task counts |
 | Calendar | Built | Month aggregation across activities, case dues, task dues, and expected deal closes |
@@ -163,7 +166,7 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 
 | Feature | Status | Notes |
 |---|---|---|
-| Migrations harness | Built | 46 migrations |
+| Migrations harness | Built | 47 migrations |
 | Deterministic demo seeding | Built | scripts/seed-uav-tenant.mjs |
 | Structured logging (LOG_LEVEL) | Built | Silent in tests |
 | Process metrics endpoint (/metrics) | Built | Request/error/latency counters per route |

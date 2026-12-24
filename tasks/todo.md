@@ -246,3 +246,10 @@ Ordered by dependency. Each task is one focused session, ≤5 files, with accept
 - [x] P6: Omnichannel skill routing (queue-type skill, least-busy) + SLA escalation actions + queue case lists; Einstein narrative endpoint (gateway model or template fallback)
 - [x] P7: Portal quote counter-offers (submit/decide; accept applies proposed total); CPQ external HTTP routing with mock fallback
   - Verify: `tests/integration/v9.test.ts`; full parallel suite green (109 tests, worker cap 4 after connection-limit flakes at 8)
+
+## Phase Q - Worker digests, email flows, analytics (migration 0047)
+- [x] Q1: Worker-driven digests - `processDueDigests()` in the pg-boss worker tick (email + last_sent_at stamp), tenant-scoped manual trigger for ops/tests
+- [x] Q2: Auto-response emails - portal lead/contact submissions and quote counter-offers acknowledged (best-effort, never blocks the request); SLA escalation emails the case owner
+- [x] Q3: KB view analytics - portal reads increment `view_count`, surfaced in the internal Knowledge table
+- [x] Q4: Document version history - per-field lineage endpoint + History panel in the Documents view
+  - Verify: `tests/integration/v10.test.ts` (mock mail capture); full parallel suite green (114 tests)

@@ -98,6 +98,7 @@ import {
   getArticle,
   updateArticle,
   setArticleStatus,
+  incrementArticleView,
   snapshotArticleVersion,
   listArticleVersions,
   rateArticle,
@@ -2741,6 +2742,17 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       if (description) await setField(db, field("description", description));
       return entity;
     });
+    if (email) {
+      try {
+        await sendExternalEmail(
+          email,
+          "We received your request",
+          `Hi${firstName ? " " + firstName : ""},\n\nThanks for reaching out${company ? " from " + company : ""}. We received your details (reference ${lead.id}) and a member of our team will follow up shortly.\n\n— Action CRM`,
+        );
+      } catch (err) {
+        req.log.error(err);
+      }
+    }
     return reply.status(201).send({ lead });
   });
 
@@ -2792,6 +2804,17 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       if (description) await setField(db, field("description", description));
       return entity;
     });
+    if (email) {
+      try {
+        await sendExternalEmail(
+          email,
+          "Thanks for contacting us",
+          `Hi${firstName ? " " + firstName : ""},\n\nThanks for getting in touch${company ? " from " + company : ""}. We received your message (reference ${contact.id}) and will reply shortly.\n\n— Action CRM`,
+        );
+      } catch (err) {
+        req.log.error(err);
+      }
+    }
     return reply.status(201).send({ contact });
   });
 
@@ -8372,6 +8395,70 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     });
   });
 
+  /**
+   * Deliver due report digests by email. Due = never sent, or older than the
+   * schedule interval (daily 1d / weekly 7d). Updates last_sent_at on success.
+   * Optionally scoped to one tenant (manual admin trigger).
+   */
+  async function processDueDigests(onlyTenantId?: string): Promise<{ processed: number; sent: number; failed: number }> {
+    const dueRes = onlyTenantId
+      ? await adminPool.query<{ id: string; tenant_id: string; user_id: string; frequency: string }>(
+          `SELECT id, tenant_id, user_id, frequency FROM digest_schedules
+           WHERE tenant_id = $1
+             AND (last_sent_at IS NULL OR last_sent_at < now() - CASE frequency
+               WHEN 'daily' THEN interval '1 day' ELSE interval '7 days' END)`,
+          [onlyTenantId],
+        )
+      : await adminPool.query<{ id: string; tenant_id: string; user_id: string; frequency: string }>(
+          `SELECT id, tenant_id, user_id, frequency FROM digest_schedules
+           WHERE last_sent_at IS NULL OR last_sent_at < now() - CASE frequency
+             WHEN 'daily' THEN interval '1 day' ELSE interval '7 days' END`,
+        );
+    let sent = 0;
+    let failed = 0;
+    for (const row of dueRes.rows) {
+      try {
+        const userRes = await adminPool.query<{ email: string }>(
+          "SELECT email FROM users WHERE id = $1 AND tenant_id = $2",
+          [row.user_id, row.tenant_id],
+        );
+        const email = userRes.rows[0]?.email;
+        if (!email) {
+          failed += 1;
+          continue;
+        }
+        const text = await withTenant(pool, row.tenant_id, async (db) => {
+          const ov = await computeReportsOverview(db, row.tenant_id, { period: "quarter" });
+          return (
+            (row.frequency === "daily" ? "Daily" : "Weekly") +
+            " digest: $" +
+            Math.round(ov.kpis.wonValueUsd).toLocaleString("en-US") +
+            " won · $" +
+            Math.round(ov.kpis.openValueUsd).toLocaleString("en-US") +
+            " open pipeline · " +
+            ov.exec.awaitingDeals +
+            " awaiting approval"
+          );
+        });
+        await sendExternalEmail(email, `Your ${row.frequency} digest — Action CRM`, text);
+        await adminPool.query(
+          "UPDATE digest_schedules SET last_sent_at = now() WHERE id = $1",
+          [row.id],
+        );
+        sent += 1;
+      } catch (err) {
+        failed += 1;
+        console.error("digest delivery failed:", err);
+      }
+    }
+    return { processed: dueRes.rows.length, sent, failed };
+  }
+
+  app.post("/api/v1/admin/digests/process", async (req) => {
+    requireAdmin(req.ctx);
+    return processDueDigests(req.ctx.tenantId);
+  });
+
   // Optional background worker (ENABLE_WORKER=true): refreshes the inbox for
   // every tenant off the request path through the pg-boss event bus.
   if (process.env.ENABLE_WORKER === "true") {
@@ -8395,6 +8482,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
               payload: {},
               source: "worker",
             });
+          }
+          try {
+            await processDueDigests();
+          } catch (err) {
+            console.error("digest processing failed:", err);
           }
         };
         await publishRefresh();
@@ -12484,7 +12576,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
     const article = await withTenant(pool, tenantId, async (db) => {
       const found = await getArticle(db, tenantId, id);
-      return found && found.status === "published" ? found : null;
+      if (!found || found.status !== "published") return null;
+      await incrementArticleView(db, tenantId, id);
+      return { ...found, viewCount: found.viewCount + 1 };
     });
     if (!article) {
       return reply.status(404).send({ error: "not_found", message: "article not found" });
@@ -14212,6 +14306,32 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           reversible: true,
         });
         created += 1;
+        // Notify the case owner by email (best-effort).
+        try {
+          const ownerRes = await db.query<{ value: unknown }>(
+            `SELECT value FROM entity_fields
+             WHERE tenant_id = $1 AND entity_id = $2 AND field = 'ownerId'
+             ORDER BY created_at DESC LIMIT 1`,
+            [tenantId, record.caseId],
+          );
+          const ownerId = typeof ownerRes.rows[0]?.value === "string" ? (ownerRes.rows[0].value as string) : null;
+          if (ownerId) {
+            const userRes = await db.query<{ email: string }>(
+              "SELECT email FROM users WHERE tenant_id = $1 AND id = $2",
+              [tenantId, ownerId],
+            );
+            const toEmail = userRes.rows[0]?.email;
+            if (toEmail) {
+              await sendExternalEmail(
+                toEmail,
+                "SLA breach escalation — case needs attention",
+                `A case assigned to you has breached its SLA (first response due ${record.firstResponseDue}, resolution due ${record.resolutionDue}). An escalate_risk action was proposed in Action CRM for review.`,
+              );
+            }
+          }
+        } catch (err) {
+          console.error("SLA breach email failed:", err);
+        }
       }
       return { created, skipped };
     });
@@ -16018,6 +16138,15 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     if (!counter) {
       return reply.status(404).send({ error: "not_found", message: "quote not found" });
     }
+    try {
+      await sendExternalEmail(
+        email,
+        "Counter-offer received",
+        `Thanks — we received your counter-offer${proposedTotalUsd !== null ? ` proposing $${proposedTotalUsd}` : ""} and our team will review it shortly.\n\n— Action CRM`,
+      );
+    } catch (err) {
+      req.log.error(err);
+    }
     return reply.status(201).send({ counter });
   });
 
@@ -16184,6 +16313,58 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     } catch {
       return { narrative: templateNarrative, source: "template" };
     }
+  });
+
+  /* ================= Document version history ================= */
+
+  app.get("/api/v1/documents/:id/history", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid document id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const data = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, id);
+      if (!entity || entity.entityType !== "document") return null;
+      const rows = await db.query<{
+        field: string;
+        value: unknown;
+        source_id: string | null;
+        confidence: string | number | null;
+        model: string | null;
+        prompt_version: string | null;
+        observed_at: Date;
+        supersedes: string | null;
+      }>(
+        `SELECT field, value, source_id, confidence, model, prompt_version, observed_at, supersedes
+         FROM entity_fields
+         WHERE tenant_id = $1 AND entity_id = $2
+         ORDER BY field ASC, observed_at ASC, created_at ASC`,
+        [tenantId, id],
+      );
+      const byField = new Map<string, Array<Record<string, unknown>>>();
+      for (const row of rows.rows) {
+        const list = byField.get(row.field) ?? [];
+        list.push({
+          value: row.value,
+          sourceId: row.source_id,
+          confidence: row.confidence === null ? null : Number(row.confidence),
+          model: row.model,
+          promptVersion: row.prompt_version,
+          observedAt: row.observed_at.toISOString(),
+          supersedesId: row.supersedes,
+        });
+        byField.set(row.field, list);
+      }
+      return {
+        document: { id: entity.id, name: entity.name },
+        history: [...byField.entries()].map(([field, versions]) => ({ field, versions })),
+      };
+    });
+    if (!data) {
+      return reply.status(404).send({ error: "not_found", message: "document not found" });
+    }
+    return data;
   });
 
   return app;

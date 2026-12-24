@@ -3489,7 +3489,7 @@ ${STYLE}
     </section>
     <table class="fields accounts-table">
       <caption>Articles</caption>
-      <thead><tr><th scope="col">Title</th><th scope="col">Category</th><th scope="col">Status</th><th scope="col">Updated</th><th scope="col" class="right">Action</th></tr></thead>
+      <thead><tr><th scope="col">Title</th><th scope="col">Category</th><th scope="col">Status</th><th scope="col">Views</th><th scope="col">Updated</th><th scope="col" class="right">Action</th></tr></thead>
       <tbody id="kb-rows"></tbody>
     </table>
     <div id="kb-detail" class="record-card" hidden>
@@ -4380,9 +4380,13 @@ ${STYLE}
     <p class="status" id="documents-status" role="status">Loading documents…</p>
     <table class="fields accounts-table">
       <caption>Documents ledger</caption>
-      <thead><tr><th scope="col">Document</th><th scope="col">Account</th><th scope="col">Kind</th><th scope="col">Link</th><th scope="col">Status</th></tr></thead>
+      <thead><tr><th scope="col">Document</th><th scope="col">Account</th><th scope="col">Kind</th><th scope="col">Link</th><th scope="col">Status</th><th scope="col">History</th></tr></thead>
       <tbody id="documents-tbody"></tbody>
     </table>
+    <div id="doc-history" class="record-card" hidden>
+      <div class="record-head"><h2 id="doc-history-title">Version history</h2></div>
+      <div class="brief-body" id="doc-history-body"></div>
+    </div>
   </section>
 
   <section class="view" id="view-targets" hidden>
@@ -11861,12 +11865,18 @@ ${STYLE}
       } else {
         linkTd.textContent = "–";
       }
+      var historyBtn = document.createElement("button");
+      historyBtn.type = "button";
+      historyBtn.className = "btn";
+      historyBtn.textContent = "History";
+      historyBtn.addEventListener("click", function () { loadDocHistory(item.id, item.title); });
       return [
         item.title,
         item.accountName,
         capitalize(statusLabel(item.kind)),
         linkTd,
         statusControl("/api/v1/documents", item, ["draft", "final", "archived"]),
+        historyBtn,
       ];
     },
   });
@@ -13152,7 +13162,7 @@ ${STYLE}
       if (!articles.length) {
         var emptyTr = document.createElement("tr");
         var emptyTd = el("td", null, "No articles match. Draft one above.");
-        emptyTd.colSpan = 5;
+        emptyTd.colSpan = 6;
         emptyTr.appendChild(emptyTd);
         tbody.appendChild(emptyTr);
       }
@@ -13161,6 +13171,7 @@ ${STYLE}
         tr.appendChild(el("td", "acct-name", a.title));
         tr.appendChild(el("td", null, a.category || "—"));
         tr.appendChild(el("td", null, a.status));
+        tr.appendChild(el("td", null, String(a.viewCount || 0)));
         tr.appendChild(el("td", "acct-meta", fmtDate(a.updatedAt)));
         var td = document.createElement("td");
         td.className = "right";
@@ -14588,6 +14599,42 @@ ${STYLE}
       statusEl.textContent = "Could not create quote: " + err.message;
     }
   });
+
+  async function loadDocHistory(docId, title) {
+    var panel = document.getElementById("doc-history");
+    var body = document.getElementById("doc-history-body");
+    panel.hidden = false;
+    document.getElementById("doc-history-title").textContent = "Version history — " + (title || "Document");
+    body.innerHTML = "";
+    try {
+      var data = await api("/api/v1/documents/" + docId + "/history");
+      var history = data.history || [];
+      if (!history.length) {
+        body.appendChild(el("p", "hint", "No field versions recorded yet."));
+        return;
+      }
+      history.forEach(function (entry) {
+        var head = document.createElement("p");
+        head.className = "setting-title";
+        head.textContent = entry.field;
+        body.appendChild(head);
+        (entry.versions || []).forEach(function (v, idx, arr) {
+          var row = document.createElement("p");
+          row.className = "acct-meta";
+          var isCurrent = idx === arr.length - 1;
+          row.textContent =
+            (isCurrent ? "Current: " : "v" + (idx + 1) + ": ") +
+            fmtValue(v.value) +
+            " · " + fmtDate(v.observedAt) +
+            (v.sourceId ? " · " + v.sourceId : "") +
+            (v.confidence !== null && v.confidence !== undefined ? " · conf " + Math.round(Number(v.confidence) * 100) + "%" : "");
+          body.appendChild(row);
+        });
+      });
+    } catch (err) {
+      body.appendChild(el("p", "status error", "Could not load history: " + err.message));
+    }
+  }
 
   function route() {
     var hash = (window.location.hash || "").replace(/^#/, "");
