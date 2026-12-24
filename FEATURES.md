@@ -52,6 +52,13 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Gamification: points (deal-close/activity/manual), quests, badges, leaderboard, territory contests | Built | Opt-in per-tenant flag (403 when disabled); idempotent awards; First Deal badge automatic; monthly/lifetime leaderboard reset per tenant |
 | Customer subscriptions: MRR/ARR, lifecycle transitions, renewal flagging | Built | Linked to account + contract entities; active-only MRR; admin-only reactivation from cancelled |
 | Workspace plan enforcement (trial/pro/enterprise) | Built | Trial 5 users/1 webhook, Pro 50/10, Enterprise unlimited; enforced on `POST /api/v1/users` and webhook creation; `GET/PUT /api/v1/admin/plan` |
+| Knowledge base (articles, publish/archive, search) | Built | Dedicated table; draft→published→archived; published articles feed the customer portal Help Center |
+| Chatter (posts, comments, @mentions, follows, feed) | Built | Record-scoped threads; @email/@handle mentions create mention records; authors auto-follow; feed = followed records |
+| Territory management (criteria, reps, auto-assignment) | Built | JSON criteria (equals/contains/gte/lte) evaluated on account/lead create+patch; first match stamps territoryId + owner; rep-scoped account endpoint |
+| Omnichannel routing + SLA (queues, rules, breach tracking) | Built | Priority-ordered rules (user/queue/round-robin) on case creation; SLA clocks from queue targets; breach computed on read; manual assign endpoint |
+| Customer portal: quotes/documents/knowledge/profile | Built | Email-matched access (no visual auth in V1 by design); quote accept/decline with expiry + terminal-state guards; profile changes pending-review via admin queue |
+| Vertical pack selection | Built | All 4 packs defined (B2B SaaS, Agency, Fintech, Field Service); `GET /meta/packs`, `PUT /admin/pack` seeds pack fields |
+| PWA shell (manifest, service worker, offline queue) | Built | Installable manifest + icon; SW caches shell/API GETs; offline write queue (activities/actions/chatter) with background-sync replay |
 | CSV import: contacts, accounts, deals | Built | Header auto-mapping for Salesforce, HubSpot, Dynamics, Pipedrive, Zoho, Freshsales exports; dry-run; dedupe; import provenance |
 | Per-tenant policy settings (renewal watch days, churn-save) | Built | Persisted and read by the inbox engine |
 | Per-tenant localization (LIoN) | Built | 10 ASEAN country profiles; locale-aware number/date/time formatting; USD remains the stored unit |
@@ -84,6 +91,10 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Gamification | Built | Points, quests with claim flow, badges, leaderboard, territory contests; admin settings/quest/contest creation; nav hidden unless tenant enables it |
 | Subscriptions | Built | MRR/ARR cards, renewals next 30 days, create form (account/contract-linked), lifecycle status actions |
 | Settings: Workspace plan + users | Built | Plan switch with usage, user list, invite/create user (admin) |
+| Knowledge | Built | Search/filter, draft create, publish/archive, article reader |
+| Chatter | Built | Followed-record feed, mentions of you, record threads with inline comments |
+| Settings: territories, queues/rules/SLA, portal changes, pack | Built | Territory CRUD + reps + manual assign; queue/rule builders + SLA table; portal profile-change approve/reject; pack selector |
+| Customer portal pages | Built | `/portal/quotes`, `/portal/documents`, `/portal/knowledge`, `/portal/profile` (email-matched public pages) |
 | Help & Documentation | Built | 11 guides, topics, search, shortcuts, workspace support panel |
 | Notifications, command palette, keyboard shortcuts | Built | `/`, Ctrl/Cmd+K, G-then-P/I, C, Esc |
 | Sign-in lockout UI | Built | Persistent, admin toggle |
@@ -118,7 +129,7 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 
 | Feature | Status | Notes |
 |---|---|---|
-| Migrations harness | Built | 33 migrations |
+| Migrations harness | Built | 36 migrations |
 | Deterministic demo seeding | Built | scripts/seed-uav-tenant.mjs |
 | Structured logging (LOG_LEVEL) | Built | Silent in tests |
 | Process metrics endpoint (/metrics) | Built | Request/error/latency counters per route |

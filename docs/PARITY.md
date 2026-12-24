@@ -24,8 +24,8 @@ Goal: full module-suite parity with SuiteCRM, natively implemented in Action CRM
 | Security Groups (per-record ACL) | Tenant isolation (RLS) + role checks | Partial | - |
 | Email (inbound) | Email/calendar ingest connector | Done | `packages/connectors` |
 | Email (outbound) | Provider adapter (needs credentials) | Partial | `EMAIL_API_URL` |
-| Portal | - | Planned | - |
-| Knowledge Base | Help guides | Partial | `#help` |
+| Portal | Customer portal: lead/contact intake, quotes (respond), documents, knowledge, profile (pending-review changes) | Done | `/portal`, `/portal/quotes`, `/portal/documents`, `/portal/knowledge`, `/portal/profile` |
+| Knowledge Base | Knowledge articles (internal CRUD + publish) consumed by portal Help Center; Help guides in-app | Done | `#knowledge`, `/portal/knowledge` |
 | Projects / Tasks | Activity entities only | Planned | - |
 | Calendar | Activity entities only | Partial | `#activity` |
 | Audit / History | Append-only audit ledger | Done | `#audit` |

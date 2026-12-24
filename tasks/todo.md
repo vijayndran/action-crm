@@ -176,3 +176,21 @@ Ordered by dependency. Each task is one focused session, ≤5 files, with accept
 - [x] J3: Plan enforcement — trial/pro/enterprise limits (users, active webhooks) enforced on `POST /api/v1/users` and webhook creation; `GET/PUT /api/v1/admin/plan`; Settings plan + users panel. (Self-signup already provisions a trial tenant + admin.)
   - Verify: v3 plan case (trial 403s, upgrade lifts limits)
   - Files: `index.ts` (PLAN_LIMITS + routes), `pages.ts` (plan-settings)
+
+## Phase K — Collaboration, routing, portal expansion, PWA (migrations 0034–0036)
+- [x] K1: Knowledge base — dedicated articles table, draft/publish/archive lifecycle, search; portal Help Center consumes published only
+  - Verify: v4 knowledge case; Files: `0034_knowledge_chatter_territory.sql`, `repos/knowledge.ts`, routes + `#knowledge` view
+- [x] K2: Chatter — record posts, comments, @mention parsing/resolution, follows + feed + mentions; `#chatter` view
+  - Verify: v4 chatter case; unit tests in `collab.test.ts`
+- [x] K3: Territory management — JSON criteria matcher, auto-assign owner+territoryId on account/lead create+patch, reps, manual assign, rep-scoped account list; Settings panel
+  - Verify: v4 territory case; unit tests in `collab.test.ts`
+- [x] K4: Omnichannel routing + SLA — queues with response/resolution targets, priority rules (user/queue/round-robin) evaluated on case creation, SLA records with breach-on-read, manual assign; Settings panel
+  - Verify: v4 omnichannel case; unit tests in `collab.test.ts`
+- [x] K5: Customer portal expansion — profile read + pending-review change requests (admin approve applies), quotes list/detail/respond (accept/decline, expiry + terminal guards, accepts emit quote.accepted), documents by email match, knowledge search/detail; public pages under `/portal/*`. Also fixed pre-existing bug: portal tenant resolution queried the RLS app pool (admin pool now).
+  - Verify: v4 portal cases
+- [x] K6: PWA shell — manifest + icon + service worker (shell/API cache, offline write queue for activities/actions/chatter with background-sync replay), registered from the app page
+  - Verify: v4 PWA case (assets served, manifest linked)
+- [x] K7: Vertical pack selection — `GET /meta/packs`, `PUT /admin/pack` (validates + seeds pack fields); Settings selector. All four packs were already defined/tested as data.
+  - Verify: v4 packs case; `packages/vertical-packs` tests
+- [x] K8: Integration suite parallelism — per-file tenant/email/seed-ID isolation for the 9 seed-sharing suites + migrate-once global setup + worker cap; suite passes in parallel (~30s vs ~254s serial)
+  - Verify: `pnpm --filter @engine/server run test:integration` (default parallel) green on a fresh DB

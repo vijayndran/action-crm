@@ -398,6 +398,10 @@ ${STYLE}
   <div class="btn-row">
     <button class="outline" onclick="location.href='/portal/submit-lead'">New Lead</button>
     <button class="outline" onclick="location.href='/portal/submit-contact'">Contact Us</button>
+    <button class="outline" onclick="location.href='/portal/quotes'">My Quotes</button>
+    <button class="outline" onclick="location.href='/portal/documents'">My Documents</button>
+    <button class="outline" onclick="location.href='/portal/knowledge'">Help Center</button>
+    <button class="outline" onclick="location.href='/portal/profile'">My Profile</button>
   </div>
   <div class="card">
     <h3>Tenant header</h3>
@@ -589,6 +593,500 @@ ${STYLE}
 </body>
 </html>`;
 
+export const PORTAL_QUOTES_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Your Quotes · Portal</title>
+<style>
+${STYLE}
+  .wrap { max-width: 640px; margin: 6vh auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 32px; }
+  h1 { font-size: 24px; margin: 0 0 8px; }
+  p { color: var(--muted); margin: 0 0 16px; }
+  label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 4px; }
+  input { width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
+  button { padding: 10px 16px; font-size: 14px; font-weight: 600; border: 0; border-radius: 8px; background: var(--primary); color: #fff; cursor: pointer; margin-top: 14px; }
+  button.outline { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; cursor: wait; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 14px; }
+  .card h3 { margin: 0 0 6px; font-size: 16px; }
+  .status { color: var(--muted); margin: 14px 0; }
+  .status.error { color: #b3261e; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <h1>Your quotes</h1>
+  <p>Enter your workspace name and the email your quote was sent to. Quotes shown are only those addressed to you.</p>
+  <label for="pq-tenant">Workspace name</label>
+  <input id="pq-tenant" type="text" placeholder="Acme Sdn Bhd" />
+  <label for="pq-email">Your email</label>
+  <input id="pq-email" type="email" placeholder="you@example.com" />
+  <button type="button" id="pq-load">Load my quotes</button>
+  <p class="status" id="pq-status" role="status"></p>
+  <div id="pq-list"></div>
+</main>
+<script>
+  var tenantEl = document.getElementById("pq-tenant");
+  var emailEl = document.getElementById("pq-email");
+  var hdr = window.location.search.match(/[?&]tenant=([^&]+)/);
+  tenantEl.value = hdr ? decodeURIComponent(hdr[1]) : (localStorage.getItem("crm.portal.tenant") || "");
+  emailEl.value = localStorage.getItem("crm.portal.email") || "";
+  function pqParams() {
+    return "?tenant=" + encodeURIComponent(tenantEl.value.trim()) + "&email=" + encodeURIComponent(emailEl.value.trim().toLowerCase());
+  }
+  function money(v) { return v === null || v === undefined ? "—" : "$" + Number(v).toLocaleString("en-US"); }
+  async function respond(id, action, btn) {
+    btn.disabled = true;
+    try {
+      var res = await fetch("/api/v1/portal/quotes/" + encodeURIComponent(id) + "/respond" + pqParams().replace("?", "?"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: emailEl.value.trim().toLowerCase(), action: action }),
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error(data.message || "Could not respond");
+      loadQuotes();
+    } catch (err) {
+      btn.disabled = false;
+      document.getElementById("pq-status").textContent = err.message;
+    }
+  }
+  async function loadQuotes() {
+    localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
+    localStorage.setItem("crm.portal.email", emailEl.value.trim().toLowerCase());
+    var status = document.getElementById("pq-status");
+    var list = document.getElementById("pq-list");
+    list.innerHTML = "";
+    status.textContent = "Loading…";
+    try {
+      var res = await fetch("/api/v1/portal/quotes" + pqParams());
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error(data.message || "Could not load quotes");
+      var quotes = data.quotes || [];
+      status.textContent = quotes.length ? "" : "No quotes addressed to this email yet.";
+      quotes.forEach(function (q) {
+        var card = document.createElement("div");
+        card.className = "card";
+        var h = document.createElement("h3");
+        h.textContent = q.name || "Quote";
+        card.appendChild(h);
+        var meta = document.createElement("p");
+        meta.textContent = "Status: " + q.status + " · Total: " + money(q.totalUsd) + (q.validUntil ? " · Valid until " + q.validUntil : "") + (q.expired ? " · Expired" : "");
+        card.appendChild(meta);
+        if (q.status === "sent" && !q.expired) {
+          var row = document.createElement("div");
+          row.className = "row";
+          var accept = document.createElement("button");
+          accept.type = "button";
+          accept.textContent = "Accept quote";
+          accept.addEventListener("click", function () { respond(q.id, "accept", accept); });
+          var decline = document.createElement("button");
+          decline.type = "button";
+          decline.className = "outline";
+          decline.textContent = "Decline";
+          decline.addEventListener("click", function () { respond(q.id, "decline", decline); });
+          row.appendChild(accept);
+          row.appendChild(decline);
+          card.appendChild(row);
+        }
+        list.appendChild(card);
+      });
+    } catch (err) {
+      status.textContent = err.message;
+    }
+  }
+  document.getElementById("pq-load").addEventListener("click", loadQuotes);
+</script>
+</body>
+</html>`;
+
+export const PORTAL_DOCUMENTS_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Your Documents · Portal</title>
+<style>
+${STYLE}
+  .wrap { max-width: 640px; margin: 6vh auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 32px; }
+  h1 { font-size: 24px; margin: 0 0 8px; }
+  p { color: var(--muted); margin: 0 0 16px; }
+  label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 4px; }
+  input { width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
+  button { padding: 10px 16px; font-size: 14px; font-weight: 600; border: 0; border-radius: 8px; background: var(--primary); color: #fff; cursor: pointer; margin-top: 14px; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 14px; }
+  .card h3 { margin: 0 0 6px; font-size: 16px; }
+  .status { color: var(--muted); margin: 14px 0; }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <h1>Your documents</h1>
+  <p>Documents shared with your email — invoices, contracts, and proposals.</p>
+  <label for="pd-tenant">Workspace name</label>
+  <input id="pd-tenant" type="text" placeholder="Acme Sdn Bhd" />
+  <label for="pd-email">Your email</label>
+  <input id="pd-email" type="email" placeholder="you@example.com" />
+  <button type="button" id="pd-load">Load my documents</button>
+  <p class="status" id="pd-status" role="status"></p>
+  <div id="pd-list"></div>
+</main>
+<script>
+  var tenantEl = document.getElementById("pd-tenant");
+  var emailEl = document.getElementById("pd-email");
+  var hdr = window.location.search.match(/[?&]tenant=([^&]+)/);
+  tenantEl.value = hdr ? decodeURIComponent(hdr[1]) : (localStorage.getItem("crm.portal.tenant") || "");
+  emailEl.value = localStorage.getItem("crm.portal.email") || "";
+  async function loadDocs() {
+    localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
+    localStorage.setItem("crm.portal.email", emailEl.value.trim().toLowerCase());
+    var status = document.getElementById("pd-status");
+    var list = document.getElementById("pd-list");
+    list.innerHTML = "";
+    status.textContent = "Loading…";
+    try {
+      var res = await fetch("/api/v1/portal/documents?tenant=" + encodeURIComponent(tenantEl.value.trim()) + "&email=" + encodeURIComponent(emailEl.value.trim().toLowerCase()));
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error(data.message || "Could not load documents");
+      var docs = data.documents || [];
+      status.textContent = docs.length ? "" : "No documents shared with this email yet.";
+      docs.forEach(function (d) {
+        var card = document.createElement("div");
+        card.className = "card";
+        var h = document.createElement("h3");
+        h.textContent = d.title;
+        card.appendChild(h);
+        var meta = document.createElement("p");
+        meta.textContent = d.kind + " · " + d.status + (d.url ? "" : " · no link on file");
+        card.appendChild(meta);
+        if (d.url) {
+          var a = document.createElement("a");
+          a.href = d.url;
+          a.target = "_blank";
+          a.rel = "noopener";
+          a.textContent = "Open document";
+          card.appendChild(a);
+        }
+        list.appendChild(card);
+      });
+    } catch (err) {
+      status.textContent = err.message;
+    }
+  }
+  document.getElementById("pd-load").addEventListener("click", loadDocs);
+</script>
+</body>
+</html>`;
+
+export const PORTAL_KNOWLEDGE_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Help Center · Portal</title>
+<style>
+${STYLE}
+  .wrap { max-width: 680px; margin: 6vh auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 32px; }
+  h1 { font-size: 24px; margin: 0 0 8px; }
+  p { color: var(--muted); margin: 0 0 16px; }
+  label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 4px; }
+  input { width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
+  button { padding: 10px 16px; font-size: 14px; font-weight: 600; border: 0; border-radius: 8px; background: var(--primary); color: #fff; cursor: pointer; margin-top: 14px; }
+  button.outline { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 14px; }
+  .card h3 { margin: 0 0 6px; font-size: 16px; }
+  .card pre { white-space: pre-wrap; font-family: inherit; margin: 8px 0 0; color: var(--ink); }
+  .status { color: var(--muted); margin: 14px 0; }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <h1>Help center</h1>
+  <p>Guides and answers published by your account team.</p>
+  <label for="pk-tenant">Workspace name</label>
+  <input id="pk-tenant" type="text" placeholder="Acme Sdn Bhd" />
+  <label for="pk-q">Search</label>
+  <input id="pk-q" type="text" placeholder="Search articles…" />
+  <button type="button" id="pk-load">Search</button>
+  <p class="status" id="pk-status" role="status"></p>
+  <div id="pk-list"></div>
+</main>
+<script>
+  var tenantEl = document.getElementById("pk-tenant");
+  var hdr = window.location.search.match(/[?&]tenant=([^&]+)/);
+  tenantEl.value = hdr ? decodeURIComponent(hdr[1]) : (localStorage.getItem("crm.portal.tenant") || "");
+  async function openArticle(id, card) {
+    try {
+      var res = await fetch("/api/v1/portal/knowledge/" + encodeURIComponent(id) + "?tenant=" + encodeURIComponent(tenantEl.value.trim()));
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error(data.message || "Could not load article");
+      var pre = document.createElement("pre");
+      pre.textContent = data.article.content;
+      card.appendChild(pre);
+    } catch (err) {
+      document.getElementById("pk-status").textContent = err.message;
+    }
+  }
+  async function loadArticles() {
+    localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
+    var status = document.getElementById("pk-status");
+    var list = document.getElementById("pk-list");
+    list.innerHTML = "";
+    status.textContent = "Loading…";
+    var q = document.getElementById("pk-q").value.trim();
+    try {
+      var res = await fetch("/api/v1/portal/knowledge?tenant=" + encodeURIComponent(tenantEl.value.trim()) + (q ? "&q=" + encodeURIComponent(q) : ""));
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error(data.message || "Could not load articles");
+      var articles = data.articles || [];
+      status.textContent = articles.length ? "" : "No published articles match.";
+      articles.forEach(function (a) {
+        var card = document.createElement("div");
+        card.className = "card";
+        var h = document.createElement("h3");
+        h.textContent = a.title;
+        card.appendChild(h);
+        var meta = document.createElement("p");
+        meta.textContent = (a.category || "General") + (a.tags && a.tags.length ? " · " + a.tags.join(", ") : "");
+        card.appendChild(meta);
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "outline";
+        btn.textContent = "Read";
+        btn.addEventListener("click", function () { btn.remove(); openArticle(a.id, card); });
+        card.appendChild(btn);
+        list.appendChild(card);
+      });
+    } catch (err) {
+      status.textContent = err.message;
+    }
+  }
+  document.getElementById("pk-load").addEventListener("click", loadArticles);
+</script>
+</body>
+</html>`;
+
+export const PORTAL_PROFILE_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Your Profile · Portal</title>
+<style>
+${STYLE}
+  .wrap { max-width: 640px; margin: 6vh auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 32px; }
+  h1 { font-size: 24px; margin: 0 0 8px; }
+  p { color: var(--muted); margin: 0 0 16px; }
+  label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 4px; }
+  input, select { width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
+  button { padding: 10px 16px; font-size: 14px; font-weight: 600; border: 0; border-radius: 8px; background: var(--primary); color: #fff; cursor: pointer; margin-top: 14px; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 14px; }
+  .status { color: var(--muted); margin: 14px 0; }
+  .status.error { color: #b3261e; }
+  .status.ok { color: #137333; }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <h1>Your profile</h1>
+  <p>View your details and request updates — changes are reviewed by your account team before they apply. Email changes need verification and are not available here.</p>
+  <label for="pp-tenant">Workspace name</label>
+  <input id="pp-tenant" type="text" placeholder="Acme Sdn Bhd" />
+  <label for="pp-email">Your email</label>
+  <input id="pp-email" type="email" placeholder="you@example.com" />
+  <button type="button" id="pp-load">Load my profile</button>
+  <p class="status" id="pp-status" role="status"></p>
+  <div id="pp-card" class="card" hidden>
+    <div id="pp-fields"></div>
+    <label for="pp-field">Request update to</label>
+    <select id="pp-field">
+      <option value="phone">Phone</option>
+      <option value="title">Title</option>
+      <option value="company">Company</option>
+      <option value="address">Address</option>
+    </select>
+    <label for="pp-value">New value</label>
+    <input id="pp-value" type="text" placeholder="New value" />
+    <button type="button" id="pp-submit">Request update</button>
+  </div>
+</main>
+<script>
+  var tenantEl = document.getElementById("pp-tenant");
+  var emailEl = document.getElementById("pp-email");
+  var hdr = window.location.search.match(/[?&]tenant=([^&]+)/);
+  tenantEl.value = hdr ? decodeURIComponent(hdr[1]) : (localStorage.getItem("crm.portal.tenant") || "");
+  emailEl.value = localStorage.getItem("crm.portal.email") || "";
+  function portalQuery() {
+    return "?tenant=" + encodeURIComponent(tenantEl.value.trim());
+  }
+  async function loadProfile() {
+    localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
+    localStorage.setItem("crm.portal.email", emailEl.value.trim().toLowerCase());
+    var status = document.getElementById("pp-status");
+    var card = document.getElementById("pp-card");
+    status.className = "status";
+    status.textContent = "Loading…";
+    try {
+      var res = await fetch("/api/v1/portal/profile" + portalQuery() + "&email=" + encodeURIComponent(emailEl.value.trim().toLowerCase()));
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error(data.message || "Could not load profile");
+      var fieldsEl = document.getElementById("pp-fields");
+      fieldsEl.innerHTML = "";
+      var p = document.createElement("p");
+      p.textContent = (data.person.name || "") + " · " + data.person.email;
+      fieldsEl.appendChild(p);
+      ["phone", "title", "company", "address"].forEach(function (k) {
+        var row = document.createElement("p");
+        var v = data.person.fields ? data.person.fields[k] : null;
+        row.textContent = k.charAt(0).toUpperCase() + k.slice(1) + ": " + (v === undefined || v === null ? "—" : String(v));
+        fieldsEl.appendChild(row);
+      });
+      card.hidden = false;
+      status.textContent = "";
+    } catch (err) {
+      card.hidden = true;
+      status.className = "status error";
+      status.textContent = err.message;
+    }
+  }
+  document.getElementById("pp-load").addEventListener("click", loadProfile);
+  document.getElementById("pp-submit").addEventListener("click", async function () {
+    var status = document.getElementById("pp-status");
+    try {
+      var res = await fetch("/api/v1/portal/profile" + portalQuery(), {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: emailEl.value.trim().toLowerCase(),
+          field: document.getElementById("pp-field").value,
+          value: document.getElementById("pp-value").value.trim(),
+        }),
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error(data.message || "Could not submit request");
+      status.className = "status ok";
+      status.textContent = "Update requested — your account team will review it before it applies.";
+      document.getElementById("pp-value").value = "";
+    } catch (err) {
+      status.className = "status error";
+      status.textContent = err.message;
+    }
+  });
+</script>
+</body>
+</html>`;
+
+export const PWA_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="96" fill="#1d4ed8"/><text x="50%" y="68%" font-family="Arial, sans-serif" font-size="300" font-weight="700" fill="#ffffff" text-anchor="middle">A</text></svg>`;
+
+export const PWA_MANIFEST_JSON = `{
+  "name": "Action CRM",
+  "short_name": "Action CRM",
+  "description": "Approval-first CRM — action inbox, pipeline, and capture review, available offline.",
+  "start_url": "/app",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f6f7f9",
+  "theme_color": "#1d4ed8",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}`;
+
+export const PWA_SW_JS = `
+var CACHE = "actioncrm-v1";
+var SHELL = ["/app", "/login", "/manifest.webmanifest", "/icon.svg"];
+self.addEventListener("install", function (e) {
+  e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(SHELL); }).then(function () { return self.skipWaiting(); }));
+});
+self.addEventListener("activate", function (e) {
+  e.waitUntil(caches.keys().then(function (keys) {
+    return Promise.all(keys.filter(function (k) { return k !== CACHE; }).map(function (k) { return caches.delete(k); }));
+  }).then(function () { return self.clients.claim(); }));
+});
+function openQueueDb() {
+  return new Promise(function (resolve, reject) {
+    var req = indexedDB.open("actioncrm-queue", 1);
+    req.onupgradeneeded = function () { req.result.createObjectStore("writes", { autoIncrement: true }); };
+    req.onsuccess = function () { resolve(req.result); };
+    req.onerror = function () { reject(req.error); };
+  });
+}
+function enqueueWrite(item) {
+  return openQueueDb().then(function (db) {
+    return new Promise(function (resolve, reject) {
+      var tx = db.transaction("writes", "readwrite");
+      tx.objectStore("writes").add(item);
+      tx.oncomplete = function () { resolve(true); };
+      tx.onerror = function () { reject(tx.error); };
+    });
+  });
+}
+function drainQueue() {
+  return openQueueDb().then(function (db) {
+    return new Promise(function (resolve) {
+      var tx = db.transaction("writes", "readwrite");
+      var req = tx.objectStore("writes").openCursor();
+      req.onsuccess = function () {
+        var cursor = req.result;
+        if (!cursor) { resolve(true); return; }
+        var item = cursor.value;
+        fetch(item.url, { method: item.method, headers: item.headers, body: item.body }).then(function (res) {
+          if (res.ok) cursor.delete();
+          cursor.continue();
+        }).catch(function () { resolve(false); });
+      };
+      req.onerror = function () { resolve(false); };
+    });
+  });
+}
+self.addEventListener("sync", function (e) {
+  if (e.tag !== "crm-writes") return;
+  e.waitUntil(drainQueue().then(function () {
+    return self.clients.matchAll();
+  }).then(function (clients) {
+    clients.forEach(function (c) { c.postMessage({ type: "crm-synced" }); });
+  }));
+});
+self.addEventListener("fetch", function (e) {
+  var url = new URL(e.request.url);
+  var isWrite = e.request.method === "POST" && url.pathname.indexOf("/api/v1/") === 0 &&
+    (url.pathname.indexOf("/activities") > -1 || url.pathname.indexOf("/actions") > -1 || url.pathname.indexOf("/chatter/") > -1);
+  if (isWrite) {
+    e.respondWith(fetch(e.request.clone()).catch(function () {
+      return e.request.text().then(function (body) {
+        var headers = {};
+        e.request.headers.forEach(function (v, k) { headers[k] = v; });
+        return enqueueWrite({ url: e.request.url, method: "POST", headers: headers, body: body }).then(function () {
+          if (self.registration.sync) {
+            return self.registration.sync.register("crm-writes").catch(function () { return undefined; });
+          }
+          return undefined;
+        }).then(function () {
+          return new Response(JSON.stringify({ queued: true }), { status: 202, headers: { "Content-Type": "application/json" } });
+        });
+      });
+    }));
+    return;
+  }
+  if (e.request.method !== "GET") return;
+  if (url.pathname.indexOf("/api/v1/") === 0) {
+    e.respondWith(caches.open(CACHE).then(function (cache) {
+      return fetch(e.request).then(function (res) {
+        if (res.ok) cache.put(e.request, res.clone());
+        return res;
+      }).catch(function () { return cache.match(e.request); });
+    }));
+    return;
+  }
+  if (e.request.mode === "navigate") {
+    e.respondWith(fetch(e.request).catch(function () { return caches.match("/app"); }));
+  }
+});
+`;
+
 export const APP_PAGE_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -597,6 +1095,8 @@ export const APP_PAGE_HTML = `<!doctype html>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Afacad+Flux:wght@400..700&family=Instrument+Sans:wght@400;600;700&display=swap" rel="stylesheet" />
+<meta name="theme-color" content="#1d4ed8" />
+<link rel="manifest" href="/manifest.webmanifest" />
 <title>Action CRM</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='%230f1b2d'/><text x='50' y='70' font-size='60' text-anchor='middle' fill='%23e8a33d' font-family='Georgia'>A</text></svg>" />
 <style>
@@ -1285,6 +1785,8 @@ ${STYLE}
 <button type="button" class="nav-btn" data-view="forecast">Forecast &amp; risk</button>
 <button type="button" class="nav-btn" data-view="gamification" id="nav-gamification" hidden>Gamification</button>
 <button type="button" class="nav-btn" data-view="subscriptions">Subscriptions</button>
+<button type="button" class="nav-btn" data-view="knowledge">Knowledge</button>
+<button type="button" class="nav-btn" data-view="chatter">Chatter</button>
 <button type="button" class="nav-btn" data-view="help">Help</button>
       <button type="button" class="nav-btn" data-view="settings" id="nav-settings" hidden>Settings</button>
     </nav>
@@ -2112,6 +2614,72 @@ ${STYLE}
         <thead><tr><th scope="col">Plan</th><th scope="col">Account</th><th scope="col">Status</th><th scope="col">MRR</th><th scope="col">Renewal</th><th scope="col" class="right">Change status</th></tr></thead>
         <tbody id="sub-rows"></tbody>
       </table>
+    </section>
+  </section>
+  <section class="view" id="view-knowledge" hidden>
+    <h1 tabindex="-1">Knowledge base</h1>
+    <p class="page-sub">Internal articles and guides. Publish an article to make it visible in the customer portal Help Center.</p>
+    <p class="status" id="kb-status" role="status"></p>
+    <div class="filter-row">
+      <div class="filter-left">
+        <input id="kb-q" type="text" placeholder="Search title and content…" aria-label="Search articles" style="min-width:220px" />
+        <select id="kb-status-filter" class="sort-select" aria-label="Filter by status">
+          <option value="">All statuses</option>
+          <option value="draft">Draft</option>
+          <option value="published">Published</option>
+          <option value="archived">Archived</option>
+        </select>
+        <button type="button" class="btn" id="kb-search-btn">Search</button>
+      </div>
+    </div>
+    <section class="record-card" aria-labelledby="kb-create-title">
+      <div class="record-head"><h2 id="kb-create-title">New article</h2></div>
+      <div class="brief-body">
+        <div class="form-grid">
+          <div><label for="kb-title">Title</label><input id="kb-title" type="text" placeholder="How renewals work" /></div>
+          <div><label for="kb-category">Category</label><input id="kb-category" type="text" placeholder="Billing" /></div>
+          <div><label for="kb-tags">Tags (comma separated)</label><input id="kb-tags" type="text" placeholder="renewal, billing" /></div>
+        </div>
+        <label for="kb-content">Content</label>
+        <textarea id="kb-content" rows="5" placeholder="Write the article…"></textarea>
+        <div class="actions"><button type="button" class="btn primary" id="kb-create-btn">Create draft</button></div>
+      </div>
+    </section>
+    <table class="fields accounts-table">
+      <caption>Articles</caption>
+      <thead><tr><th scope="col">Title</th><th scope="col">Category</th><th scope="col">Status</th><th scope="col">Updated</th><th scope="col" class="right">Action</th></tr></thead>
+      <tbody id="kb-rows"></tbody>
+    </table>
+    <div id="kb-detail" class="record-card" hidden>
+      <div class="record-head"><h2 id="kb-detail-title">Article</h2></div>
+      <div class="brief-body"><pre id="kb-detail-content" style="white-space:pre-wrap;font-family:inherit;margin:0"></pre></div>
+    </div>
+  </section>
+  <section class="view" id="view-chatter" hidden>
+    <h1 tabindex="-1">Chatter</h1>
+    <p class="page-sub">Team discussion on records. Posts appear in the feed of everyone following that record; @mention a teammate by email or name prefix to loop them in.</p>
+    <p class="status" id="ch-status" role="status"></p>
+    <section class="record-card" aria-labelledby="ch-mentions-title">
+      <div class="record-head"><h2 id="ch-mentions-title">Mentions of you</h2></div>
+      <div class="brief-body" id="ch-mentions"></div>
+    </section>
+    <section class="record-card" aria-labelledby="ch-record-title">
+      <div class="record-head"><h2 id="ch-record-title">Record thread</h2></div>
+      <div class="brief-body">
+        <div class="form-grid">
+          <div><label for="ch-record-type">Record type</label><select id="ch-record-type" class="stage-move"><option value="deal">Deal</option><option value="account">Account</option><option value="case">Case</option><option value="person">Person</option><option value="lead">Lead</option></select></div>
+          <div><label for="ch-record-id">Record ID</label><input id="ch-record-id" type="text" placeholder="Paste a record UUID" /></div>
+        </div>
+        <div class="actions"><button type="button" class="btn" id="ch-load-btn">Load thread</button></div>
+        <div id="ch-thread"></div>
+        <label for="ch-content">Post to this record</label>
+        <textarea id="ch-content" rows="3" placeholder="Update the team… (@jane to mention)"></textarea>
+        <div class="actions"><button type="button" class="btn primary" id="ch-post-btn">Post</button></div>
+      </div>
+    </section>
+    <section class="record-card" aria-labelledby="ch-feed-title">
+      <div class="record-head"><h2 id="ch-feed-title">My feed</h2><button type="button" class="btn" id="ch-refresh-btn">Refresh</button></div>
+      <div class="brief-body" id="ch-feed"></div>
     </section>
   </section>
   <section class="view" id="view-orders" hidden>
@@ -3772,6 +4340,85 @@ ${STYLE}
       <div class="actions"><button type="button" class="btn primary" id="pu-create-btn">Add user</button></div>
       <p class="setting-status" id="pu-status" role="status"></p>
     </section>
+    <section id="collab-settings">
+      <h2>Vertical pack</h2>
+      <p class="hint" style="margin-bottom:8px">Industry pack for this workspace: schema fields, stage pipeline, discount bands, and inbox rules. Switching seeds the pack fields as custom fields; existing data is untouched.</p>
+      <div class="form-grid">
+        <div><label for="pack-select">Pack</label><select id="pack-select" class="stage-move"></select></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="pack-save-btn">Apply pack</button></div>
+      <p class="setting-status" id="pack-status" role="status"></p>
+      <h2>Territories</h2>
+      <p class="hint" style="margin-bottom:8px">Territories auto-assign matching accounts and leads to an owner (first matching territory wins). Criteria are JSON: [{"field":"region","op":"equals","value":"North"}]. Ops: equals, contains, gte, lte — all conditions must match.</p>
+      <div class="form-grid">
+        <div><label for="terr-name">Name</label><input id="terr-name" type="text" placeholder="North" /></div>
+        <div><label for="terr-type">Type</label><select id="terr-type" class="stage-move"><option value="region">Region</option><option value="industry">Industry</option><option value="size">Size</option><option value="custom">Custom</option></select></div>
+        <div><label for="terr-owner">Owner</label><select id="terr-owner" class="stage-move"><option value="">First rep instead</option></select></div>
+        <div><label for="terr-criteria">Criteria (JSON)</label><input id="terr-criteria" type="text" placeholder='[{"field":"region","op":"equals","value":"North"}]' /></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="terr-create-btn">Create territory</button></div>
+      <p class="setting-status" id="terr-status" role="status"></p>
+      <table class="fields accounts-table">
+        <caption>Territories</caption>
+        <thead><tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Criteria</th><th scope="col">Owner</th><th scope="col">Reps</th><th scope="col" class="right">Action</th></tr></thead>
+        <tbody id="terr-rows"></tbody>
+      </table>
+      <div class="form-grid">
+        <div><label for="terr-rep-territory">Territory</label><select id="terr-rep-territory" class="stage-move"></select></div>
+        <div><label for="terr-rep-user">Rep (user)</label><select id="terr-rep-user" class="stage-move"></select></div>
+        <div><label for="terr-assign-account">Account to assign</label><select id="terr-assign-account" class="stage-move"></select></div>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn" id="terr-add-rep-btn">Add rep</button>
+        <button type="button" class="btn" id="terr-assign-btn">Assign account to territory</button>
+      </div>
+      <h2>Case queues, routing &amp; SLA</h2>
+      <p class="hint" style="margin-bottom:8px">Queues own first-response and resolution targets. Assignment rules are evaluated on case creation (lowest priority number first): user, queue-only, or round-robin across listed users. SLA clocks start at case creation.</p>
+      <div class="form-grid">
+        <div><label for="queue-name">Queue name</label><input id="queue-name" type="text" placeholder="Support" /></div>
+        <div><label for="queue-type">Type</label><select id="queue-type" class="stage-move"><option value="support">Support</option><option value="sales">Sales</option><option value="billing">Billing</option></select></div>
+        <div><label for="queue-first-hours">First response (hours)</label><input id="queue-first-hours" type="number" min="1" value="4" /></div>
+        <div><label for="queue-res-hours">Resolution (hours)</label><input id="queue-res-hours" type="number" min="1" value="24" /></div>
+      </div>
+      <label class="switch"><input type="checkbox" id="queue-is-default" role="switch" aria-label="Default queue" /> <span class="track"></span> Default queue</label>
+      <div class="actions"><button type="button" class="btn primary" id="queue-create-btn">Create queue</button></div>
+      <p class="setting-status" id="queue-status" role="status"></p>
+      <table class="fields accounts-table">
+        <caption>Case queues</caption>
+        <thead><tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Default</th><th scope="col">First response</th><th scope="col">Resolution</th></tr></thead>
+        <tbody id="queue-rows"></tbody>
+      </table>
+      <div class="form-grid">
+        <div><label for="rule-queue">Queue</label><select id="rule-queue" class="stage-move"></select></div>
+        <div><label for="rule-field">Condition field</label><input id="rule-field" type="text" placeholder="priority" /></div>
+        <div><label for="rule-op">Operator</label><select id="rule-op" class="stage-move"><option value="equals">equals</option><option value="contains">contains</option><option value="gte">at least</option><option value="lte">at most</option></select></div>
+        <div><label for="rule-value">Value</label><input id="rule-value" type="text" placeholder="urgent" /></div>
+        <div><label for="rule-assignee-type">Assignee</label><select id="rule-assignee-type" class="stage-move"><option value="user">Specific user</option><option value="queue">Queue only</option><option value="round_robin">Round robin</option></select></div>
+        <div><label for="rule-assignee-user">Assignee user</label><select id="rule-assignee-user" class="stage-move"><option value="">None</option></select></div>
+        <div><label for="rule-rr-emails">Round-robin emails (comma separated)</label><input id="rule-rr-emails" type="text" placeholder="a@x.com, b@x.com" /></div>
+        <div><label for="rule-priority">Priority (lower first)</label><input id="rule-priority" type="number" value="100" /></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="rule-create-btn">Create rule</button></div>
+      <p class="setting-status" id="rule-status" role="status"></p>
+      <table class="fields accounts-table">
+        <caption>Assignment rules</caption>
+        <thead><tr><th scope="col">Queue</th><th scope="col">Condition</th><th scope="col">Assignee</th><th scope="col">Priority</th></tr></thead>
+        <tbody id="rule-rows"></tbody>
+      </table>
+      <p class="setting-title">SLA records</p>
+      <table class="fields accounts-table">
+        <caption>Case SLA</caption>
+        <thead><tr><th scope="col">Case</th><th scope="col">Status</th><th scope="col">First response due</th><th scope="col">Resolution due</th><th scope="col">Breach</th></tr></thead>
+        <tbody id="sla-rows"></tbody>
+      </table>
+      <h2>Portal profile changes</h2>
+      <p class="hint" style="margin-bottom:8px">Update requests submitted from the customer portal. Approving applies the field to the contact record with provenance.</p>
+      <table class="fields accounts-table">
+        <caption>Pending profile changes</caption>
+        <thead><tr><th scope="col">Requester</th><th scope="col">Field</th><th scope="col">Current</th><th scope="col">Requested</th><th scope="col" class="right">Review</th></tr></thead>
+        <tbody id="ppc-rows"></tbody>
+      </table>
+    </section>
   </section>
     </main>
   </div>
@@ -3901,8 +4548,8 @@ ${STYLE}
     return wrap;
   }
 
-  var VIEWS = ["home", "dashboard", "accounts", "account", "deal", "simulator", "warroom", "inbox", "cases", "leads", "contracts", "documents", "targets", "quotes", "approvals", "pipeline", "orders", "calls", "campaigns", "campaign", "people", "activity", "audit", "reports", "capture", "forecast", "gamification", "subscriptions", "help", "settings", "notfound"];
-  var VIEW_TITLES = { home: "Home", dashboard: "Dashboard", accounts: "Accounts", account: "Account record", deal: "Deal detail", simulator: "Deal Desk Simulator", warroom: "Renewal War Room", cases: "Cases", leads: "Leads", contracts: "Contracts", documents: "Documents", targets: "Targets", quotes: "Quotes", inbox: "Action inbox", approvals: "Approvals", pipeline: "Pipeline", people: "People", activity: "Activity", help: "Help", settings: "Settings", orders: "Orders", calls: "Calls", campaigns: "Campaigns", campaign: "Campaign detail", audit: "Audit log", reports: "Reports", capture: "Capture review", forecast: "Forecast & risk", gamification: "Gamification", subscriptions: "Subscriptions", notfound: "Not found" };
+  var VIEWS = ["home", "dashboard", "accounts", "account", "deal", "simulator", "warroom", "inbox", "cases", "leads", "contracts", "documents", "targets", "quotes", "approvals", "pipeline", "orders", "calls", "campaigns", "campaign", "people", "activity", "audit", "reports", "capture", "forecast", "gamification", "subscriptions", "knowledge", "chatter", "help", "settings", "notfound"];
+  var VIEW_TITLES = { home: "Home", dashboard: "Dashboard", accounts: "Accounts", account: "Account record", deal: "Deal detail", simulator: "Deal Desk Simulator", warroom: "Renewal War Room", cases: "Cases", leads: "Leads", contracts: "Contracts", documents: "Documents", targets: "Targets", quotes: "Quotes", inbox: "Action inbox", approvals: "Approvals", pipeline: "Pipeline", people: "People", activity: "Activity", help: "Help", settings: "Settings", orders: "Orders", calls: "Calls", campaigns: "Campaigns", campaign: "Campaign detail", audit: "Audit log", reports: "Reports", capture: "Capture review", forecast: "Forecast & risk", gamification: "Gamification", subscriptions: "Subscriptions", knowledge: "Knowledge base", chatter: "Chatter", notfound: "Not found" };
   function showView(name) {
     VIEWS.forEach(function (v) {
       document.getElementById("view-" + v).hidden = v !== name;
@@ -11381,6 +12028,549 @@ ${STYLE}
     }
   });
 
+  // ---- Knowledge base ------------------------------------------------------------
+  async function loadKnowledge() {
+    var statusEl = document.getElementById("kb-status");
+    var tbody = document.getElementById("kb-rows");
+    tbody.innerHTML = "";
+    statusEl.className = "status";
+    statusEl.hidden = false;
+    statusEl.textContent = "Loading articles…";
+    try {
+      var q = document.getElementById("kb-q").value.trim();
+      var st = document.getElementById("kb-status-filter").value;
+      var path = "/api/v1/knowledge/articles?limit=100" + (st ? "&status=" + encodeURIComponent(st) : "") + (q ? "&q=" + encodeURIComponent(q) : "");
+      var data = await api(path);
+      var articles = data.articles || [];
+      statusEl.hidden = true;
+      if (!articles.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No articles match. Draft one above.");
+        emptyTd.colSpan = 5;
+        emptyTr.appendChild(emptyTd);
+        tbody.appendChild(emptyTr);
+      }
+      articles.forEach(function (a) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", a.title));
+        tr.appendChild(el("td", null, a.category || "—"));
+        tr.appendChild(el("td", null, a.status));
+        tr.appendChild(el("td", "acct-meta", fmtDate(a.updatedAt)));
+        var td = document.createElement("td");
+        td.className = "right";
+        var viewBtn = document.createElement("button");
+        viewBtn.type = "button";
+        viewBtn.className = "btn";
+        viewBtn.textContent = "View";
+        viewBtn.addEventListener("click", function () {
+          document.getElementById("kb-detail").hidden = false;
+          document.getElementById("kb-detail-title").textContent = a.title;
+          document.getElementById("kb-detail-content").textContent = a.content;
+        });
+        td.appendChild(viewBtn);
+        td.appendChild(document.createTextNode(" "));
+        if (a.status === "draft") {
+          var pub = document.createElement("button");
+          pub.type = "button";
+          pub.className = "btn primary";
+          pub.textContent = "Publish";
+          pub.addEventListener("click", async function () {
+            pub.disabled = true;
+            try {
+              await api("/api/v1/knowledge/articles/" + a.id + "/publish", { method: "POST" });
+              loadKnowledge();
+            } catch (err) {
+              pub.disabled = false;
+              window.alert("Could not publish: " + err.message);
+            }
+          });
+          td.appendChild(pub);
+          td.appendChild(document.createTextNode(" "));
+        }
+        if (a.status !== "archived") {
+          var arc = document.createElement("button");
+          arc.type = "button";
+          arc.className = "btn danger";
+          arc.textContent = "Archive";
+          arc.addEventListener("click", async function () {
+            if (!window.confirm("Archive this article?")) return;
+            try {
+              await api("/api/v1/knowledge/articles/" + a.id + "/archive", { method: "POST" });
+              loadKnowledge();
+            } catch (err) {
+              window.alert("Could not archive: " + err.message);
+            }
+          });
+          td.appendChild(arc);
+        }
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      statusEl.textContent = "Could not load articles. " + err.message;
+      statusEl.className = "status error";
+    }
+  }
+  document.getElementById("kb-search-btn").addEventListener("click", loadKnowledge);
+  document.getElementById("kb-q").addEventListener("keydown", function (event) {
+    if (event.key === "Enter") loadKnowledge();
+  });
+  document.getElementById("kb-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("kb-status");
+    var tagsRaw = document.getElementById("kb-tags").value.trim();
+    try {
+      await api("/api/v1/knowledge/articles", {
+        method: "POST",
+        body: JSON.stringify({
+          title: document.getElementById("kb-title").value.trim(),
+          content: document.getElementById("kb-content").value.trim(),
+          category: document.getElementById("kb-category").value.trim() || undefined,
+          tags: tagsRaw ? tagsRaw.split(",").map(function (t) { return t.trim(); }).filter(Boolean) : [],
+        }),
+      });
+      document.getElementById("kb-title").value = "";
+      document.getElementById("kb-content").value = "";
+      document.getElementById("kb-category").value = "";
+      document.getElementById("kb-tags").value = "";
+      statusEl.hidden = false;
+      statusEl.className = "status";
+      statusEl.textContent = "Draft created — publish it when ready.";
+      loadKnowledge();
+    } catch (err) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Could not create article: " + err.message;
+    }
+  });
+
+  // ---- Chatter -------------------------------------------------------------------
+  function renderChatterPost(container, p) {
+    var card = el("div", "card");
+    var head = el("p", "acct-meta", (p.authorEmail || "Someone") + " · " + fmtDate(p.createdAt) + " · " + p.recordType);
+    card.appendChild(head);
+    card.appendChild(el("p", null, p.content));
+    (p.comments || []).forEach(function (c) {
+      card.appendChild(el("p", "acct-meta", (c.authorEmail || "Someone") + ": " + c.content));
+    });
+    var row = document.createElement("div");
+    row.className = "row-actions";
+    var input = document.createElement("input");
+    input.type = "text";
+    input.placeholder = "Add a comment…";
+    input.style.flex = "1";
+    input.setAttribute("aria-label", "Comment on post");
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn";
+    btn.textContent = "Comment";
+    btn.addEventListener("click", async function () {
+      var text = input.value.trim();
+      if (!text) return;
+      btn.disabled = true;
+      try {
+        await api("/api/v1/chatter/posts/" + p.id + "/comments", {
+          method: "POST",
+          body: JSON.stringify({ content: text }),
+        });
+        loadChatterFeed();
+        loadChatterThread();
+      } catch (err) {
+        btn.disabled = false;
+        window.alert("Could not comment: " + err.message);
+      }
+    });
+    row.appendChild(input);
+    row.appendChild(btn);
+    card.appendChild(row);
+    container.appendChild(card);
+  }
+  async function loadChatterFeed() {
+    var feedEl = document.getElementById("ch-feed");
+    feedEl.innerHTML = "";
+    try {
+      var data = await api("/api/v1/chatter/feed?limit=30");
+      var posts = data.posts || [];
+      if (!posts.length) {
+        feedEl.appendChild(el("p", "hint", "Your feed is empty. Load a record thread below and post — you automatically follow records you post on."));
+        return;
+      }
+      posts.forEach(function (p) { renderChatterPost(feedEl, p); });
+    } catch (err) {
+      feedEl.appendChild(el("p", "status error", "Could not load feed: " + err.message));
+    }
+    try {
+      var mentionsData = await api("/api/v1/chatter/mentions");
+      var mentionsEl = document.getElementById("ch-mentions");
+      mentionsEl.innerHTML = "";
+      var mentions = mentionsData.posts || [];
+      if (!mentions.length) mentionsEl.appendChild(el("p", "hint", "No mentions yet."));
+      mentions.forEach(function (p) { renderChatterPost(mentionsEl, p); });
+    } catch (e) { /* mentions are best-effort */ }
+  }
+  async function loadChatterThread() {
+    var threadEl = document.getElementById("ch-thread");
+    threadEl.innerHTML = "";
+    var recordType = document.getElementById("ch-record-type").value;
+    var recordId = document.getElementById("ch-record-id").value.trim();
+    if (!recordId) return;
+    try {
+      var data = await api("/api/v1/chatter/posts?recordType=" + encodeURIComponent(recordType) + "&recordId=" + encodeURIComponent(recordId));
+      var posts = data.posts || [];
+      if (!posts.length) threadEl.appendChild(el("p", "hint", "No posts on this record yet — start the conversation below."));
+      posts.forEach(function (p) { renderChatterPost(threadEl, p); });
+    } catch (err) {
+      threadEl.appendChild(el("p", "status error", "Could not load thread: " + err.message));
+    }
+  }
+  async function loadChatter() {
+    loadChatterFeed();
+    loadChatterThread();
+  }
+  document.getElementById("ch-load-btn").addEventListener("click", loadChatterThread);
+  document.getElementById("ch-refresh-btn").addEventListener("click", loadChatterFeed);
+  document.getElementById("ch-post-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("ch-status");
+    var recordType = document.getElementById("ch-record-type").value;
+    var recordId = document.getElementById("ch-record-id").value.trim();
+    var content = document.getElementById("ch-content").value.trim();
+    try {
+      await api("/api/v1/chatter/posts", {
+        method: "POST",
+        body: JSON.stringify({ recordType: recordType, recordId: recordId, content: content }),
+      });
+      document.getElementById("ch-content").value = "";
+      statusEl.hidden = false;
+      statusEl.className = "status";
+      statusEl.textContent = "Posted.";
+      loadChatterThread();
+      loadChatterFeed();
+    } catch (err) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Could not post: " + err.message;
+    }
+  });
+
+  // ---- Collaboration settings: territories, queues, portal changes, pack -------
+  var collabUsersByEmail = {};
+  function fillUserSelect(id, includeEmpty) {
+    var sel = document.getElementById(id);
+    sel.innerHTML = "";
+    if (includeEmpty) {
+      var empty = document.createElement("option");
+      empty.value = "";
+      empty.textContent = "None";
+      sel.appendChild(empty);
+    }
+    Object.keys(collabUsersByEmail).forEach(function (email) {
+      var opt = document.createElement("option");
+      opt.value = collabUsersByEmail[email];
+      opt.textContent = email;
+      sel.appendChild(opt);
+    });
+  }
+  async function loadCollabSettings() {
+    if (!isAdmin) return;
+    try {
+      var usersData = await api("/api/v1/users");
+      collabUsersByEmail = {};
+      (usersData.users || []).forEach(function (u) { collabUsersByEmail[u.email] = u.id; });
+      fillUserSelect("terr-owner", true);
+      fillUserSelect("terr-rep-user", false);
+      fillUserSelect("rule-assignee-user", true);
+    } catch (e) { /* selects stay empty */ }
+    try {
+      var terrData = await api("/api/v1/territories");
+      var terrBody = document.getElementById("terr-rows");
+      terrBody.innerHTML = "";
+      var terrSel = document.getElementById("terr-rep-territory");
+      terrSel.innerHTML = "";
+      (terrData.territories || []).forEach(function (t) {
+        var opt = document.createElement("option");
+        opt.value = t.id;
+        opt.textContent = t.name;
+        terrSel.appendChild(opt);
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", t.name));
+        tr.appendChild(el("td", null, t.type));
+        tr.appendChild(el("td", "acct-meta", JSON.stringify(t.criteria || [])));
+        tr.appendChild(el("td", "acct-meta", t.ownerId ? "set" : "—"));
+        tr.appendChild(el("td", "acct-meta", String((t.reps || []).length)));
+        var td = document.createElement("td");
+        td.className = "right";
+        var del = document.createElement("button");
+        del.type = "button";
+        del.className = "btn danger";
+        del.textContent = "Delete";
+        del.addEventListener("click", async function () {
+          if (!window.confirm("Delete territory " + t.name + "?")) return;
+          try {
+            await api("/api/v1/territories/" + t.id, { method: "DELETE" });
+            loadCollabSettings();
+          } catch (err) {
+            window.alert("Could not delete territory: " + err.message);
+          }
+        });
+        td.appendChild(del);
+        tr.appendChild(td);
+        terrBody.appendChild(tr);
+      });
+    } catch (e) { /* territories table is best-effort */ }
+    try {
+      var accountsData = await api("/api/v1/accounts?limit=200");
+      var accSel = document.getElementById("terr-assign-account");
+      accSel.innerHTML = "";
+      (accountsData.accounts || []).forEach(function (a) {
+        var opt = document.createElement("option");
+        opt.value = a.id;
+        opt.textContent = a.name || a.id;
+        accSel.appendChild(opt);
+      });
+    } catch (e) { /* assign select is best-effort */ }
+    try {
+      var queuesData = await api("/api/v1/omnichannel/queues");
+      var queueBody = document.getElementById("queue-rows");
+      queueBody.innerHTML = "";
+      var ruleQueueSel = document.getElementById("rule-queue");
+      ruleQueueSel.innerHTML = "";
+      (queuesData.queues || []).forEach(function (qq) {
+        var opt = document.createElement("option");
+        opt.value = qq.id;
+        opt.textContent = qq.name;
+        ruleQueueSel.appendChild(opt);
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", qq.name));
+        tr.appendChild(el("td", null, qq.type));
+        tr.appendChild(el("td", null, qq.isDefault ? "Yes" : "—"));
+        tr.appendChild(el("td", null, qq.firstResponseHours + "h"));
+        tr.appendChild(el("td", null, qq.resolutionHours + "h"));
+        queueBody.appendChild(tr);
+      });
+    } catch (e) { /* queues table is best-effort */ }
+    try {
+      var rulesData = await api("/api/v1/omnichannel/rules");
+      var ruleBody = document.getElementById("rule-rows");
+      ruleBody.innerHTML = "";
+      (rulesData.rules || []).forEach(function (r) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-meta", r.queueId.slice(0, 8) + "…"));
+        tr.appendChild(el("td", null, r.conditionField + " " + r.conditionOp + " " + r.conditionValue));
+        tr.appendChild(el("td", null, r.assigneeType === "user" ? "User" : r.assigneeType === "round_robin" ? "Round robin (" + (r.roundRobinUserIds || []).length + ")" : "Queue"));
+        tr.appendChild(el("td", null, String(r.priority)));
+        ruleBody.appendChild(tr);
+      });
+    } catch (e) { /* rules table is best-effort */ }
+    try {
+      var slaData = await api("/api/v1/omnichannel/sla?limit=20");
+      var slaBody = document.getElementById("sla-rows");
+      slaBody.innerHTML = "";
+      (slaData.sla || []).forEach(function (s) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", s.caseSubject || s.caseId));
+        tr.appendChild(el("td", null, s.caseStatus || "new"));
+        tr.appendChild(el("td", "acct-meta", fmtDate(s.firstResponseDue)));
+        tr.appendChild(el("td", "acct-meta", fmtDate(s.resolutionDue)));
+        tr.appendChild(el("td", null, s.breached ? "Breached" : "OK"));
+        slaBody.appendChild(tr);
+      });
+      if (!(slaData.sla || []).length) {
+        var sEmpty = document.createElement("tr");
+        var sEmptyTd = el("td", null, "No SLA records yet — they open when cases are created.");
+        sEmptyTd.colSpan = 5;
+        sEmpty.appendChild(sEmptyTd);
+        slaBody.appendChild(sEmpty);
+      }
+    } catch (e) { /* sla table is best-effort */ }
+    try {
+      var ppcData = await api("/api/v1/admin/portal-profile-changes?status=pending");
+      var ppcBody = document.getElementById("ppc-rows");
+      ppcBody.innerHTML = "";
+      var changes = ppcData.changes || [];
+      if (!changes.length) {
+        var pEmpty = document.createElement("tr");
+        var pEmptyTd = el("td", null, "No pending portal profile changes.");
+        pEmptyTd.colSpan = 5;
+        pEmpty.appendChild(pEmptyTd);
+        ppcBody.appendChild(pEmpty);
+      }
+      changes.forEach(function (c) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", c.requesterEmail));
+        tr.appendChild(el("td", null, c.field));
+        tr.appendChild(el("td", "acct-meta", c.currentValue || "—"));
+        tr.appendChild(el("td", null, c.requestedValue));
+        var td = document.createElement("td");
+        td.className = "right";
+        var approve = document.createElement("button");
+        approve.type = "button";
+        approve.className = "btn primary";
+        approve.textContent = "Approve";
+        approve.addEventListener("click", async function () {
+          approve.disabled = true;
+          try {
+            await api("/api/v1/admin/portal-profile-changes/" + c.id + "/approve", { method: "POST" });
+            loadCollabSettings();
+          } catch (err) {
+            approve.disabled = false;
+            window.alert("Could not approve: " + err.message);
+          }
+        });
+        var reject = document.createElement("button");
+        reject.type = "button";
+        reject.className = "btn danger";
+        reject.textContent = "Reject";
+        reject.addEventListener("click", async function () {
+          reject.disabled = true;
+          try {
+            await api("/api/v1/admin/portal-profile-changes/" + c.id + "/reject", { method: "POST" });
+            loadCollabSettings();
+          } catch (err) {
+            reject.disabled = false;
+            window.alert("Could not reject: " + err.message);
+          }
+        });
+        td.appendChild(approve);
+        td.appendChild(document.createTextNode(" "));
+        td.appendChild(reject);
+        tr.appendChild(td);
+        ppcBody.appendChild(tr);
+      });
+    } catch (e) { /* profile changes are best-effort */ }
+    try {
+      var packsData = await api("/api/v1/meta/packs");
+      var packSel = document.getElementById("pack-select");
+      packSel.innerHTML = "";
+      (packsData.packs || []).forEach(function (p) {
+        var opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = p.name;
+        packSel.appendChild(opt);
+      });
+      var metaData = await api("/api/v1/meta/deal-desk");
+      if (metaData.pack && metaData.pack.id) packSel.value = metaData.pack.id;
+    } catch (e) { /* pack selector is best-effort */ }
+  }
+  document.getElementById("terr-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("terr-status");
+    var criteria = null;
+    try {
+      criteria = JSON.parse(document.getElementById("terr-criteria").value || "[]");
+    } catch (e) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Criteria must be valid JSON.";
+      return;
+    }
+    try {
+      await api("/api/v1/territories", {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("terr-name").value.trim(),
+          type: document.getElementById("terr-type").value,
+          criteria: criteria,
+          ownerId: document.getElementById("terr-owner").value || undefined,
+        }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Territory created — matching accounts and leads auto-assign on create/update.";
+      loadCollabSettings();
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not create territory: " + err.message;
+    }
+  });
+  document.getElementById("terr-add-rep-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("terr-status");
+    try {
+      await api("/api/v1/territories/" + document.getElementById("terr-rep-territory").value + "/reps", {
+        method: "POST",
+        body: JSON.stringify({ userId: document.getElementById("terr-rep-user").value }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Rep added.";
+      loadCollabSettings();
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not add rep: " + err.message;
+    }
+  });
+  document.getElementById("terr-assign-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("terr-status");
+    try {
+      var data = await api("/api/v1/territories/" + document.getElementById("terr-rep-territory").value + "/assign-account", {
+        method: "POST",
+        body: JSON.stringify({ accountId: document.getElementById("terr-assign-account").value }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = data.assigned ? "Account assigned to the territory owner." : "Account does not match this territory's criteria.";
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not assign account: " + err.message;
+    }
+  });
+  document.getElementById("queue-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("queue-status");
+    try {
+      await api("/api/v1/omnichannel/queues", {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("queue-name").value.trim(),
+          type: document.getElementById("queue-type").value,
+          isDefault: document.getElementById("queue-is-default").checked,
+          firstResponseHours: Number(document.getElementById("queue-first-hours").value || 4),
+          resolutionHours: Number(document.getElementById("queue-res-hours").value || 24),
+        }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Queue created.";
+      loadCollabSettings();
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not create queue: " + err.message;
+    }
+  });
+  document.getElementById("rule-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("rule-status");
+    var rrRaw = document.getElementById("rule-rr-emails").value.trim();
+    var rrIds = rrRaw
+      ? rrRaw.split(",").map(function (e) { return collabUsersByEmail[e.trim().toLowerCase()] || ""; }).filter(Boolean)
+      : [];
+    try {
+      await api("/api/v1/omnichannel/rules", {
+        method: "POST",
+        body: JSON.stringify({
+          queueId: document.getElementById("rule-queue").value,
+          conditionField: document.getElementById("rule-field").value.trim(),
+          conditionOp: document.getElementById("rule-op").value,
+          conditionValue: document.getElementById("rule-value").value,
+          assigneeType: document.getElementById("rule-assignee-type").value,
+          assigneeUserId: document.getElementById("rule-assignee-user").value || undefined,
+          roundRobinUserIds: rrIds,
+          priority: Number(document.getElementById("rule-priority").value || 100),
+        }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Rule created — it applies to new cases.";
+      loadCollabSettings();
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not create rule: " + err.message;
+    }
+  });
+  document.getElementById("pack-save-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("pack-status");
+    try {
+      var data = await api("/api/v1/admin/pack", {
+        method: "PUT",
+        body: JSON.stringify({ packId: document.getElementById("pack-select").value }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Pack applied: " + data.pack.name + " (" + data.seededFields + " fields seeded).";
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not apply pack: " + err.message;
+    }
+  });
+
   function route() {
     var hash = (window.location.hash || "").replace(/^#/, "");
     if (hash.charAt(0) === "/") hash = hash.slice(1);
@@ -11445,7 +12635,9 @@ ${STYLE}
     else if (view === "forecast") loadForecastRisk();
     else if (view === "gamification") loadGamification();
     else if (view === "subscriptions") loadSubscriptions();
-    else if (view === "settings") { document.getElementById("admin-settings").hidden = !isAdmin; document.getElementById("migration-settings").hidden = !isAdmin; document.getElementById("integration-settings").hidden = !isAdmin; document.getElementById("plan-settings").hidden = !isAdmin; loadIntegrations(); loadPlanSettings(); }
+    else if (view === "knowledge") loadKnowledge();
+    else if (view === "chatter") loadChatter();
+    else if (view === "settings") { document.getElementById("admin-settings").hidden = !isAdmin; document.getElementById("migration-settings").hidden = !isAdmin; document.getElementById("integration-settings").hidden = !isAdmin; document.getElementById("plan-settings").hidden = !isAdmin; document.getElementById("collab-settings").hidden = !isAdmin; loadIntegrations(); loadPlanSettings(); loadCollabSettings(); }
   }
   document.querySelectorAll(".nav-btn").forEach(function (btn) {
     btn.addEventListener("click", function () {
@@ -11462,6 +12654,9 @@ ${STYLE}
   window.addEventListener("hashchange", route);
   updateBadges();
   refreshGamificationNav();
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(function () { /* offline is best-effort */ });
+  }
   loadNotifications();
   pollCallPop();
   setInterval(pollCallPop, 5000);
