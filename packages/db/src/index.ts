@@ -19,4 +19,6 @@ export * from "./repos/forecasting.js";
 export * from "./repos/revenueIntelligence.js";
 export * from "./repos/integrationHub.js";
 export * from "./repos/conversationalActions.js";
+export * from "./repos/gamification.js";
+export * from "./repos/subscriptions.js";
 export { runMigrations } from "./migrate.js";

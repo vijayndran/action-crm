@@ -65,6 +65,34 @@ import {
   deleteLinkedIdentity,
   findIdentityByExternal,
   recordCommandAudit,
+  getGamificationSettings,
+  updateGamificationSettings,
+  awardPoints,
+  sumUserPoints,
+  countUserAwardsBySource,
+  listUserAwards,
+  listLeaderboardAwards,
+  createQuest,
+  listQuests,
+  getQuest,
+  createQuestClaim,
+  getQuestClaim,
+  awardBadge,
+  listUserBadges,
+  createContest,
+  listContests,
+  getContest,
+  createSubscription,
+  listSubscriptions,
+  getSubscription,
+  setSubscriptionStatus,
+  summarizeSubscriptions,
+  listUpcomingRenewals,
+  type QuestMetric,
+  type QuestPeriod,
+  type QuestRecord,
+  type ContestRecord,
+  type SubscriptionStatus,
   type CaptureSourceType,
   type ForecastPeriodType,
   type OutboundDeliveryRecord,
@@ -153,6 +181,20 @@ import {
   verifySlackSignature,
   type DealHealth,
 } from "./v2.js";
+import {
+  ACTIVITY_POINTS,
+  questWindow,
+  rankContestStandings,
+  rankLeaderboard,
+  slugBadgeKey,
+} from "./gamification.js";
+import {
+  allowedSubscriptionTransitions,
+  canTransitionSubscription,
+  isRenewingSoon,
+  isSubscriptionStatus,
+  type SubscriptionStatusValue,
+} from "./subscriptions.js";
 import Fastify from "fastify";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 
@@ -202,6 +244,17 @@ const PIPELINE_STAGES = [
   "negotiation",
   "closed",
 ];
+
+/** Commercial plan limits (tenants.plan). Null = unlimited. Unknown plans fall back to trial. */
+const PLAN_LIMITS: Record<string, { maxUsers: number | null; maxActiveWebhooks: number | null }> = {
+  trial: { maxUsers: 5, maxActiveWebhooks: 1 },
+  pro: { maxUsers: 50, maxActiveWebhooks: 10 },
+  enterprise: { maxUsers: null, maxActiveWebhooks: null },
+};
+const PLAN_NAMES = Object.keys(PLAN_LIMITS);
+function planLimitsFor(plan: string): { maxUsers: number | null; maxActiveWebhooks: number | null } {
+  return PLAN_LIMITS[plan] ?? PLAN_LIMITS.trial!;
+}
 
 const STAGE_CYCLE_DAYS: Record<string, number> = {
   discovery: 75,
@@ -814,6 +867,205 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       deals.find((d) => (d.name ?? "").toLowerCase().includes(needle)) ??
       null
     );
+  }
+
+  /* ---------------- Gamification + subscriptions + plan helpers ---------------- */
+
+  const gamificationDisabled = () =>
+    Object.assign(new Error("gamification is disabled for this tenant"), { statusCode: 403 });
+
+  async function requireGamification(db: Queryable, tenantId: string) {
+    const settings = await getGamificationSettings(db, tenantId);
+    if (!settings.enabled) throw gamificationDisabled();
+    return settings;
+  }
+
+  async function resolveDealOwner(
+    db: Queryable,
+    tenantId: string,
+    dealId: string,
+  ): Promise<string | null> {
+    const fields = new Map(
+      (await listCurrentFields(db, tenantId, dealId)).map((f) => [f.field, f.value]),
+    );
+    const direct = fields.get("ownerId");
+    if (typeof direct === "string" && direct) return direct;
+    const accountId = fields.get("accountId");
+    if (typeof accountId === "string") {
+      const accountFields = new Map(
+        (await listCurrentFields(db, tenantId, accountId)).map((f) => [f.field, f.value]),
+      );
+      const owner = accountFields.get("ownerId");
+      if (typeof owner === "string" && owner) return owner;
+    }
+    return null;
+  }
+
+  /** Deals whose current stage became "closed" inside [since, until). */
+  async function closedDealIdsInWindow(
+    db: Queryable,
+    tenantId: string,
+    since: Date,
+    until: Date,
+  ): Promise<string[]> {
+    const res = await db.query<{ entity_id: string }>(
+      `SELECT ef.entity_id
+       FROM entity_fields ef
+       JOIN entities e ON e.id = ef.entity_id AND e.entity_type = 'deal'
+       WHERE ef.tenant_id = $1 AND ef.field = 'stage' AND ef.value = '"closed"'::jsonb
+         AND ef.observed_at >= $2::timestamptz AND ef.observed_at < $3::timestamptz
+         AND NOT EXISTS (
+           SELECT 1 FROM entity_fields newer
+           WHERE newer.tenant_id = ef.tenant_id
+             AND newer.entity_id = ef.entity_id
+             AND newer.field = ef.field
+             AND newer.supersedes = ef.id
+         )`,
+      [tenantId, since.toISOString(), until.toISOString()],
+    );
+    return res.rows.map((r) => r.entity_id);
+  }
+
+  async function activitiesByUserInWindow(
+    db: Queryable,
+    tenantId: string,
+    since: Date,
+    until: Date,
+  ): Promise<Map<string, number>> {
+    const res = await db.query<{ user_id: string; n: string }>(
+      `SELECT ef.value #>> '{}' AS user_id, count(*)::text AS n
+       FROM entities e
+       JOIN entity_fields ef ON ef.entity_id = e.id AND ef.field = 'createdByUserId'
+       WHERE e.tenant_id = $1 AND e.entity_type = 'activity'
+         AND ef.tenant_id = $1
+         AND e.created_at >= $2::timestamptz AND e.created_at < $3::timestamptz
+         AND NOT EXISTS (
+           SELECT 1 FROM entity_fields newer
+           WHERE newer.tenant_id = ef.tenant_id
+             AND newer.entity_id = ef.entity_id
+             AND newer.field = ef.field
+             AND newer.supersedes = ef.id
+         )
+       GROUP BY 1`,
+      [tenantId, since.toISOString(), until.toISOString()],
+    );
+    return new Map(res.rows.map((r) => [r.user_id, Number(r.n)]));
+  }
+
+  async function questProgressFor(
+    db: Queryable,
+    tenantId: string,
+    userId: string,
+    quest: QuestRecord,
+  ): Promise<{ progress: number; since: Date; until: Date }> {
+    const { since, until } = questWindow({ periodType: quest.periodType, createdAt: quest.createdAt });
+    if (quest.metric === "points_earned") {
+      const progress = await sumUserPoints(db, tenantId, userId, {
+        since,
+        until,
+        excludeSourceType: "quest_completed",
+      });
+      return { progress, since, until };
+    }
+    if (quest.metric === "activities_logged") {
+      const byUser = await activitiesByUserInWindow(db, tenantId, since, until);
+      return { progress: byUser.get(userId) ?? 0, since, until };
+    }
+    const closedIds = await closedDealIdsInWindow(db, tenantId, since, until);
+    let progress = 0;
+    for (const dealId of closedIds) {
+      const owner = await resolveDealOwner(db, tenantId, dealId);
+      if (owner === userId) progress += 1;
+    }
+    return { progress, since, until };
+  }
+
+  async function awardDealClosedGamification(tenantId: string, dealId: string): Promise<void> {
+    await withTenant(pool, tenantId, async (db) => {
+      const settings = await getGamificationSettings(db, tenantId);
+      if (!settings.enabled) return;
+      const owner = await resolveDealOwner(db, tenantId, dealId);
+      if (!owner) return;
+      const { created } = await awardPoints(db, {
+        tenantId,
+        userId: owner,
+        points: settings.dealClosePoints,
+        reason: "Closed a deal",
+        sourceType: "deal_closed",
+        sourceEntityId: dealId,
+        idempotencyKey: `deal-closed:${dealId}`,
+      });
+      if (created) {
+        const priorCloses = await countUserAwardsBySource(db, tenantId, owner, "deal_closed");
+        if (priorCloses === 1) {
+          await awardBadge(db, {
+            tenantId,
+            userId: owner,
+            badgeKey: "first-deal",
+            badgeName: "First Deal",
+            source: "auto:deal_closed",
+          });
+        }
+      }
+    });
+  }
+
+  async function awardActivityGamification(
+    tenantId: string,
+    userId: string | null,
+    activityId: string,
+  ): Promise<void> {
+    if (!userId) return;
+    await withTenant(pool, tenantId, async (db) => {
+      const settings = await getGamificationSettings(db, tenantId);
+      if (!settings.enabled) return;
+      await awardPoints(db, {
+        tenantId,
+        userId,
+        points: ACTIVITY_POINTS,
+        reason: "Logged an activity",
+        sourceType: "activity_logged",
+        sourceEntityId: activityId,
+        idempotencyKey: `activity-logged:${activityId}`,
+      });
+    });
+  }
+
+  async function contestStandingsFor(
+    db: Queryable,
+    tenantId: string,
+    contest: ContestRecord,
+  ) {
+    const since = new Date(`${contest.startsAt}T00:00:00Z`);
+    const until = new Date(new Date(`${contest.endsAt}T00:00:00Z`).getTime() + 86_400_000);
+    const closedIds = await closedDealIdsInWindow(db, tenantId, since, until);
+    const { deals, userEmails } = await loadEnrichedDeals(db, tenantId);
+    const accountFields = await currentFieldsForType(db, tenantId, "account", ["region"]);
+    const dealById = new Map(deals.map((d) => [d.deal.id, d]));
+    const counts = new Map<string, number>();
+    for (const dealId of closedIds) {
+      const enriched = dealById.get(dealId);
+      if (!enriched || !enriched.accountId) continue;
+      const region = accountFields.get(enriched.accountId)?.get("region");
+      if (typeof region !== "string") continue;
+      if (region.trim().toLowerCase() !== contest.territory.trim().toLowerCase()) continue;
+      if (!enriched.ownerId) continue;
+      counts.set(enriched.ownerId, (counts.get(enriched.ownerId) ?? 0) + 1);
+    }
+    const rows = [...counts.entries()].map(([userId, dealsClosedInTerritory]) => ({
+      userId,
+      email: userEmails.get(userId) ?? userId,
+      dealsClosedInTerritory,
+    }));
+    return rankContestStandings(rows, contest.pointsPerDeal);
+  }
+
+  async function tenantPlanRow(tenantId: string): Promise<{ plan: string }> {
+    const res = await adminPool.query<{ plan: string }>(
+      "SELECT plan FROM tenants WHERE id = $1",
+      [tenantId],
+    );
+    return { plan: res.rows[0]?.plan ?? "trial" };
   }
 
   async function currentFieldsForType(
@@ -3011,6 +3263,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     } catch (err) {
       req.log.error(err);
     }
+    if (stage === "closed") {
+      try {
+        await awardDealClosedGamification(tenantId, id);
+      } catch (err) {
+        req.log.error(err);
+      }
+    }
     return result;
   });
 
@@ -4969,8 +5228,19 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       if (accountId) {
         await setField(db, uiField(tenantId, entity.id, "accountId", accountId));
       }
+      if (req.ctx.userId) {
+        await setField(db, {
+          ...uiField(tenantId, entity.id, "createdByUserId", req.ctx.userId),
+          model: "ui/create",
+        });
+      }
       return entity;
     });
+    try {
+      await awardActivityGamification(tenantId, req.ctx.userId, activity.id);
+    } catch (err) {
+      req.log.error(err);
+    }
     return reply.status(201).send({ activity });
   });
 
@@ -9072,16 +9342,28 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         ? body.secret
         : randomBytes(24).toString("hex");
     const tenantId = req.ctx.tenantId;
-    const subscription = await withTenant(pool, tenantId, (db) =>
-      createWebhookSubscription(db, {
+    const subscription = await withTenant(pool, tenantId, async (db) => {
+      const { plan } = await tenantPlanRow(tenantId);
+      const limit = planLimitsFor(plan).maxActiveWebhooks;
+      if (limit !== null) {
+        const existing = await listWebhookSubscriptions(db, tenantId);
+        const activeCount = existing.filter((s) => s.active).length;
+        if (activeCount >= limit) {
+          throw Object.assign(
+            new Error(`plan ${plan} allows up to ${limit} active webhook subscription(s)`),
+            { statusCode: 403 },
+          );
+        }
+      }
+      return createWebhookSubscription(db, {
         tenantId,
         name: typeof body.name === "string" && body.name.trim() ? body.name.trim() : null,
         url,
         type,
         events,
         secret,
-      }),
-    );
+      });
+    });
     // The secret is returned exactly once, on creation.
     return reply.status(201).send({ subscription: { ...subscription, secret } });
   });
@@ -9457,6 +9739,710 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     return reply.status(outcome.statusCode).send({
       response_type: "ephemeral",
       text: outcome.text,
+    });
+  });
+
+  /* ================= Gamification ================= */
+
+  app.get("/api/v1/gamification/settings", async (req, reply) => {
+    const tenantId = req.ctx.tenantId;
+    const settings = await withTenant(pool, tenantId, (db) =>
+      getGamificationSettings(db, tenantId),
+    );
+    if (!settings.enabled && !req.ctx.roles.includes("admin")) {
+      return reply.status(403).send({
+        error: "forbidden",
+        message: "gamification is disabled for this tenant",
+      });
+    }
+    return { settings };
+  });
+
+  app.put("/api/v1/gamification/settings", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { enabled?: unknown; leaderboardReset?: unknown; dealClosePoints?: unknown };
+    const patch: { enabled?: boolean; leaderboardReset?: "monthly" | "lifetime"; dealClosePoints?: number } = {};
+    if (body.enabled !== undefined) {
+      if (typeof body.enabled !== "boolean") {
+        return reply.status(400).send({ error: "bad_request", message: "enabled must be a boolean" });
+      }
+      patch.enabled = body.enabled;
+    }
+    if (body.leaderboardReset !== undefined) {
+      if (body.leaderboardReset !== "monthly" && body.leaderboardReset !== "lifetime") {
+        return reply.status(400).send({ error: "bad_request", message: "leaderboardReset must be monthly or lifetime" });
+      }
+      patch.leaderboardReset = body.leaderboardReset;
+    }
+    if (body.dealClosePoints !== undefined) {
+      if (
+        typeof body.dealClosePoints !== "number" ||
+        !Number.isInteger(body.dealClosePoints) ||
+        body.dealClosePoints < 0 ||
+        body.dealClosePoints > 100000
+      ) {
+        return reply.status(400).send({ error: "bad_request", message: "dealClosePoints must be an integer 0..100000" });
+      }
+      patch.dealClosePoints = body.dealClosePoints;
+    }
+    const tenantId = req.ctx.tenantId;
+    const settings = await withTenant(pool, tenantId, (db) =>
+      updateGamificationSettings(db, tenantId, patch),
+    );
+    return { settings };
+  });
+
+  app.post("/api/v1/gamification/points", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { userId?: unknown; points?: unknown; reason?: unknown; idempotencyKey?: unknown };
+    if (typeof body.userId !== "string" || !TenantId.safeParse(body.userId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "valid userId is required" });
+    }
+    if (typeof body.points !== "number" || !Number.isInteger(body.points) || body.points <= 0 || body.points > 100000) {
+      return reply.status(400).send({ error: "bad_request", message: "points must be an integer 1..100000" });
+    }
+    const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+    if (!reason) {
+      return reply.status(400).send({ error: "bad_request", message: "reason is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const result = await withTenant(pool, tenantId, async (db) => {
+      await requireGamification(db, tenantId);
+      const user = await db.query<{ id: string }>(
+        "SELECT id FROM users WHERE tenant_id = $1 AND id = $2",
+        [tenantId, body.userId as string],
+      );
+      if (!user.rows[0]) return null;
+      const { award, created } = await awardPoints(db, {
+        tenantId,
+        userId: body.userId as string,
+        points: body.points as number,
+        reason,
+        sourceType: "manual",
+        idempotencyKey: typeof body.idempotencyKey === "string" && body.idempotencyKey ? body.idempotencyKey : null,
+        awardedBy: req.ctx.userId,
+      });
+      const totalPoints = await sumUserPoints(db, tenantId, body.userId as string);
+      return { award, created, totalPoints };
+    });
+    if (!result) {
+      return reply.status(404).send({ error: "not_found", message: "user not found in tenant" });
+    }
+    return reply.status(result.created ? 201 : 200).send(result);
+  });
+
+  const questsWithProgress = async (db: Queryable, tenantId: string, userId: string) => {
+    const quests = await listQuests(db, tenantId, true);
+    const out = [];
+    for (const quest of quests) {
+      const { progress } = userId
+        ? await questProgressFor(db, tenantId, userId, quest)
+        : { progress: 0 };
+      const claim = userId ? await getQuestClaim(db, tenantId, quest.id, userId) : null;
+      out.push({
+        quest,
+        progress,
+        target: quest.target,
+        claimable: progress >= quest.target && !claim,
+        claimed: Boolean(claim),
+        claim: claim ?? null,
+      });
+    }
+    return out;
+  };
+
+  app.get("/api/v1/gamification/me", async (req, reply) => {
+    const tenantId = req.ctx.tenantId;
+    const userId = req.ctx.userId;
+    if (!userId) {
+      return reply.status(400).send({ error: "bad_request", message: "user context required" });
+    }
+    const data = await withTenant(pool, tenantId, async (db) => {
+      const settings = await requireGamification(db, tenantId);
+      const now = new Date();
+      const since =
+        settings.leaderboardReset === "monthly"
+          ? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
+          : null;
+      const points = await sumUserPoints(db, tenantId, userId, { since });
+      const lifetimePoints = await sumUserPoints(db, tenantId, userId);
+      const recentAwards = await listUserAwards(db, tenantId, userId, 10);
+      const badges = await listUserBadges(db, tenantId, userId);
+      const quests = await questsWithProgress(db, tenantId, userId);
+      return { points, lifetimePoints, recentAwards, badges, quests, leaderboardReset: settings.leaderboardReset };
+    });
+    return data;
+  });
+
+  app.get("/api/v1/gamification/leaderboard", async (req, reply) => {
+    const q = req.query as { period?: string; territory?: string };
+    if (q.period !== undefined && q.period !== "monthly" && q.period !== "lifetime") {
+      return reply.status(400).send({ error: "bad_request", message: "period must be monthly or lifetime" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const data = await withTenant(pool, tenantId, async (db) => {
+      const settings = await requireGamification(db, tenantId);
+      const period = q.period ?? settings.leaderboardReset;
+      const now = new Date();
+      const since =
+        period === "monthly" ? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)) : new Date(0);
+      const until = new Date(now.getTime() + 86_400_000);
+      const awards = await listLeaderboardAwards(db, tenantId, period === "monthly" ? since : null);
+
+      let regionByDeal = new Map<string, string>();
+      if (q.territory) {
+        const { deals } = await loadEnrichedDeals(db, tenantId);
+        const accountFields = await currentFieldsForType(db, tenantId, "account", ["region"]);
+        for (const d of deals) {
+          if (!d.accountId) continue;
+          const region = accountFields.get(d.accountId)?.get("region");
+          if (typeof region === "string") regionByDeal.set(d.deal.id, region);
+        }
+      }
+      const wantedTerritory = q.territory?.trim().toLowerCase();
+      const byUser = new Map<string, { userId: string; email: string; points: number }>();
+      for (const a of awards) {
+        if (wantedTerritory) {
+          if (a.sourceType !== "deal_closed" || !a.sourceEntityId) continue;
+          const region = regionByDeal.get(a.sourceEntityId);
+          if (!region || region.trim().toLowerCase() !== wantedTerritory) continue;
+        }
+        const row = byUser.get(a.userId) ?? { userId: a.userId, email: a.email, points: 0 };
+        row.points += a.points;
+        byUser.set(a.userId, row);
+      }
+
+      const closedIds = await closedDealIdsInWindow(db, tenantId, since, until);
+      const { deals, userEmails } = await loadEnrichedDeals(db, tenantId);
+      const ownerByDeal = new Map(deals.map((d) => [d.deal.id, d.ownerId]));
+      const dealsByUser = new Map<string, number>();
+      for (const dealId of closedIds) {
+        const owner = ownerByDeal.get(dealId);
+        if (owner) dealsByUser.set(owner, (dealsByUser.get(owner) ?? 0) + 1);
+      }
+      const activities = await activitiesByUserInWindow(db, tenantId, since, until);
+
+      const userIds = new Set<string>([...byUser.keys(), ...dealsByUser.keys(), ...activities.keys()]);
+      const rows = [...userIds].map((userId) => ({
+        userId,
+        email: userEmails.get(userId) ?? byUser.get(userId)?.email ?? userId,
+        points: byUser.get(userId)?.points ?? 0,
+        dealsClosed: dealsByUser.get(userId) ?? 0,
+        activitiesLogged: activities.get(userId) ?? 0,
+      }));
+      return { period, rows: rankLeaderboard(rows).slice(0, 50) };
+    });
+    return data;
+  });
+
+  app.post("/api/v1/gamification/quests", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as {
+      name?: unknown; description?: unknown; metric?: unknown; target?: unknown;
+      rewardPoints?: unknown; badgeName?: unknown; periodType?: unknown;
+    };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const metric = body.metric;
+    if (!name || (metric !== "deals_closed" && metric !== "activities_logged" && metric !== "points_earned")) {
+      return reply.status(400).send({ error: "bad_request", message: "name and a valid metric (deals_closed|activities_logged|points_earned) are required" });
+    }
+    if (typeof body.target !== "number" || !Number.isInteger(body.target) || body.target <= 0) {
+      return reply.status(400).send({ error: "bad_request", message: "target must be a positive integer" });
+    }
+    const rewardPoints =
+      body.rewardPoints === undefined ? 0 : typeof body.rewardPoints === "number" && Number.isInteger(body.rewardPoints) && body.rewardPoints >= 0 ? body.rewardPoints : null;
+    if (rewardPoints === null || rewardPoints > 100000) {
+      return reply.status(400).send({ error: "bad_request", message: "rewardPoints must be an integer 0..100000" });
+    }
+    const periodType =
+      body.periodType === undefined ? "week" : body.periodType === "week" || body.periodType === "month" || body.periodType === "all_time" ? body.periodType : null;
+    if (!periodType) {
+      return reply.status(400).send({ error: "bad_request", message: "periodType must be week, month, or all_time" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const quest = await withTenant(pool, tenantId, async (db) => {
+      await requireGamification(db, tenantId);
+      return createQuest(db, {
+        tenantId,
+        name,
+        description: typeof body.description === "string" && body.description.trim() ? body.description.trim() : null,
+        metric: metric as QuestMetric,
+        target: body.target as number,
+        rewardPoints,
+        badgeName: typeof body.badgeName === "string" && body.badgeName.trim() ? body.badgeName.trim() : null,
+        periodType: periodType as QuestPeriod,
+        createdBy: req.ctx.userId,
+      });
+    });
+    return reply.status(201).send({ quest });
+  });
+
+  app.get("/api/v1/gamification/quests", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const quests = await withTenant(pool, tenantId, async (db) => {
+      await requireGamification(db, tenantId);
+      return questsWithProgress(db, tenantId, req.ctx.userId ?? "");
+    });
+    return { quests };
+  });
+
+  app.post("/api/v1/gamification/quests/:id/claim", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid quest id" });
+    }
+    requireWriter(req.ctx);
+    const tenantId = req.ctx.tenantId;
+    const userId = req.ctx.userId;
+    if (!userId) {
+      return reply.status(400).send({ error: "bad_request", message: "user context required" });
+    }
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      await requireGamification(db, tenantId);
+      const quest = await getQuest(db, tenantId, id);
+      if (!quest) return { notFound: true as const };
+      if (!quest.active) return { inactive: true as const };
+      const existing = await getQuestClaim(db, tenantId, id, userId);
+      if (existing) return { conflict: existing };
+      const { progress } = await questProgressFor(db, tenantId, userId, quest);
+      if (progress < quest.target) {
+        return { progress, target: quest.target };
+      }
+      const claim = await createQuestClaim(db, { tenantId, questId: id, userId, progress });
+      if (!claim) {
+        const raced = await getQuestClaim(db, tenantId, id, userId);
+        return { conflict: raced };
+      }
+      let pointsAwarded = 0;
+      if (quest.rewardPoints > 0) {
+        const { created } = await awardPoints(db, {
+          tenantId,
+          userId,
+          points: quest.rewardPoints,
+          reason: `Completed quest: ${quest.name}`,
+          sourceType: "quest_completed",
+          sourceEntityId: id,
+          idempotencyKey: `quest-reward:${id}:${userId}`,
+        });
+        pointsAwarded = created ? quest.rewardPoints : 0;
+      }
+      let badge = null;
+      if (quest.badgeName) {
+        const awarded = await awardBadge(db, {
+          tenantId,
+          userId,
+          badgeKey: slugBadgeKey(quest.badgeName),
+          badgeName: quest.badgeName,
+          source: `quest:${id}`,
+        });
+        badge = awarded.badge;
+      }
+      await recordAudit(db, {
+        tenantId,
+        actorId: userId,
+        action: "gamification.quest_claimed",
+        entityType: "quest",
+        entityId: id,
+        details: { questName: quest.name, progress, pointsAwarded },
+        ip: req.ip ?? null,
+      });
+      return { claim, pointsAwarded, badge };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "quest not found" });
+    }
+    if ("inactive" in outcome && outcome.inactive) {
+      return reply.status(409).send({ error: "conflict", message: "quest is not active" });
+    }
+    if ("conflict" in outcome) {
+      return reply.status(409).send({ error: "conflict", message: "quest already claimed", claim: outcome.conflict });
+    }
+    if ("progress" in outcome && "target" in outcome) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: `quest progress ${outcome.progress}/${outcome.target} — not yet completable`,
+        progress: outcome.progress,
+        target: outcome.target,
+      });
+    }
+    return reply.status(201).send(outcome);
+  });
+
+  app.post("/api/v1/gamification/badges", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { userId?: unknown; badgeName?: unknown };
+    if (typeof body.userId !== "string" || !TenantId.safeParse(body.userId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "valid userId is required" });
+    }
+    const badgeName = typeof body.badgeName === "string" ? body.badgeName.trim() : "";
+    if (!badgeName) {
+      return reply.status(400).send({ error: "bad_request", message: "badgeName is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const result = await withTenant(pool, tenantId, async (db) => {
+      await requireGamification(db, tenantId);
+      const user = await db.query<{ id: string }>(
+        "SELECT id FROM users WHERE tenant_id = $1 AND id = $2",
+        [tenantId, body.userId as string],
+      );
+      if (!user.rows[0]) return null;
+      return awardBadge(db, {
+        tenantId,
+        userId: body.userId as string,
+        badgeKey: slugBadgeKey(badgeName),
+        badgeName,
+        source: "manual",
+      });
+    });
+    if (!result) {
+      return reply.status(404).send({ error: "not_found", message: "user not found in tenant" });
+    }
+    return reply.status(result.created ? 201 : 200).send({ badge: result.badge, duplicate: !result.created });
+  });
+
+  app.get("/api/v1/gamification/badges", async (req, reply) => {
+    const q = req.query as { userId?: string };
+    const userId = q.userId ?? req.ctx.userId ?? "";
+    if (!userId || !TenantId.safeParse(userId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "userId (uuid) is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const badges = await withTenant(pool, tenantId, async (db) => {
+      await requireGamification(db, tenantId);
+      return listUserBadges(db, tenantId, userId);
+    });
+    return { badges };
+  });
+
+  app.post("/api/v1/gamification/contests", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as {
+      name?: unknown; territory?: unknown; prize?: unknown; pointsPerDeal?: unknown; startsAt?: unknown; endsAt?: unknown;
+    };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const territory = typeof body.territory === "string" ? body.territory.trim() : "";
+    const startsAt = typeof body.startsAt === "string" ? body.startsAt : "";
+    const endsAt = typeof body.endsAt === "string" ? body.endsAt : "";
+    const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+    if (!name || !territory || !dateRe.test(startsAt) || !dateRe.test(endsAt) || endsAt < startsAt) {
+      return reply.status(400).send({ error: "bad_request", message: "name, territory, startsAt and endsAt (YYYY-MM-DD, endsAt >= startsAt) are required" });
+    }
+    const pointsPerDeal =
+      body.pointsPerDeal === undefined ? 10 : typeof body.pointsPerDeal === "number" && Number.isInteger(body.pointsPerDeal) && body.pointsPerDeal >= 0 ? body.pointsPerDeal : null;
+    if (pointsPerDeal === null) {
+      return reply.status(400).send({ error: "bad_request", message: "pointsPerDeal must be a non-negative integer" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const contest = await withTenant(pool, tenantId, async (db) => {
+      await requireGamification(db, tenantId);
+      return createContest(db, {
+        tenantId,
+        name,
+        territory,
+        prize: typeof body.prize === "string" && body.prize.trim() ? body.prize.trim() : null,
+        pointsPerDeal,
+        startsAt,
+        endsAt,
+        createdBy: req.ctx.userId,
+      });
+    });
+    return reply.status(201).send({ contest });
+  });
+
+  app.get("/api/v1/gamification/contests", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const contests = await withTenant(pool, tenantId, async (db) => {
+      await requireGamification(db, tenantId);
+      const all = await listContests(db, tenantId);
+      const out = [];
+      for (const contest of all) {
+        const { standings, winner, leaders } = await contestStandingsFor(db, tenantId, contest);
+        out.push({ contest, standings, winner, leaders });
+      }
+      return out;
+    });
+    return { contests };
+  });
+
+  app.get("/api/v1/gamification/contests/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid contest id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const data = await withTenant(pool, tenantId, async (db) => {
+      await requireGamification(db, tenantId);
+      const contest = await getContest(db, tenantId, id);
+      if (!contest) return null;
+      const { standings, winner, leaders } = await contestStandingsFor(db, tenantId, contest);
+      return { contest, standings, winner, leaders };
+    });
+    if (!data) {
+      return reply.status(404).send({ error: "not_found", message: "contest not found" });
+    }
+    return data;
+  });
+
+  /* ================= Subscriptions (customer recurring revenue) ================= */
+
+  const SUB_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+  app.post("/api/v1/subscriptions", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as {
+      accountId?: unknown; contractId?: unknown; planName?: unknown; mrrUsd?: unknown;
+      billingCycle?: unknown; status?: unknown; startDate?: unknown; endDate?: unknown; renewalDate?: unknown;
+    };
+    if (typeof body.accountId !== "string" || !TenantId.safeParse(body.accountId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "valid accountId is required" });
+    }
+    const planName = typeof body.planName === "string" ? body.planName.trim() : "";
+    if (!planName) {
+      return reply.status(400).send({ error: "bad_request", message: "planName is required" });
+    }
+    if (typeof body.mrrUsd !== "number" || !Number.isFinite(body.mrrUsd) || body.mrrUsd < 0) {
+      return reply.status(400).send({ error: "bad_request", message: "mrrUsd must be a non-negative number" });
+    }
+    const billingCycle =
+      body.billingCycle === undefined ? "monthly" : body.billingCycle === "monthly" || body.billingCycle === "annual" ? body.billingCycle : null;
+    if (!billingCycle) {
+      return reply.status(400).send({ error: "bad_request", message: "billingCycle must be monthly or annual" });
+    }
+    const status = body.status === undefined ? "trialing" : isSubscriptionStatus(body.status) ? body.status : null;
+    if (!status) {
+      return reply.status(400).send({ error: "bad_request", message: "status must be trialing, active, cancelled, or past_due" });
+    }
+    const optDate = (v: unknown): string | null | undefined =>
+      v === undefined || v === null ? null : typeof v === "string" && SUB_DATE_RE.test(v) ? v : undefined;
+    const startDate = optDate(body.startDate);
+    const endDate = optDate(body.endDate);
+    const renewalDate = optDate(body.renewalDate);
+    if (startDate === undefined || endDate === undefined || renewalDate === undefined) {
+      return reply.status(400).send({ error: "bad_request", message: "dates must be YYYY-MM-DD" });
+    }
+    if (
+      body.contractId !== undefined &&
+      body.contractId !== null &&
+      (typeof body.contractId !== "string" || !TenantId.safeParse(body.contractId).success)
+    ) {
+      return reply.status(400).send({ error: "bad_request", message: "valid contractId is required when provided" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const subscription = await withTenant(pool, tenantId, async (db) => {
+      const account = await getEntity(db, tenantId, body.accountId as string);
+      if (!account || account.entityType !== "account") {
+        throw Object.assign(new Error("account not found"), { statusCode: 400 });
+      }
+      if (typeof body.contractId === "string" && body.contractId) {
+        const contract = await getEntity(db, tenantId, body.contractId);
+        if (!contract || contract.entityType !== "contract") {
+          throw Object.assign(new Error("contract not found"), { statusCode: 400 });
+        }
+      }
+      return createSubscription(db, {
+        tenantId,
+        accountId: body.accountId as string,
+        contractId: typeof body.contractId === "string" && body.contractId ? body.contractId : null,
+        planName,
+        status: status as SubscriptionStatusValue,
+        mrrUsd: body.mrrUsd as number,
+        billingCycle: billingCycle as "monthly" | "annual",
+        startDate,
+        endDate,
+        renewalDate,
+      });
+    });
+    return reply.status(201).send({ subscription });
+  });
+
+  app.get("/api/v1/subscriptions/mrr", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const summary = await withTenant(pool, tenantId, (db) => summarizeSubscriptions(db, tenantId));
+    return summary;
+  });
+
+  app.get("/api/v1/subscriptions/renewals", async (req, reply) => {
+    const q = req.query as { withinDays?: string };
+    const withinDays = q.withinDays === undefined ? 30 : Number(q.withinDays);
+    if (!Number.isInteger(withinDays) || withinDays < 0 || withinDays > 3650) {
+      return reply.status(400).send({ error: "bad_request", message: "withinDays must be an integer 0..3650" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const renewals = await withTenant(pool, tenantId, (db) =>
+      listUpcomingRenewals(db, tenantId, withinDays, isoDate(new Date())),
+    );
+    return {
+      withinDays,
+      renewals: renewals.map((s) => ({ ...s, renewingSoon: true })),
+    };
+  });
+
+  app.get("/api/v1/subscriptions", async (req, reply) => {
+    const q = req.query as { status?: string; accountId?: string; withinDays?: string; limit?: string };
+    if (q.status !== undefined && !isSubscriptionStatus(q.status)) {
+      return reply.status(400).send({ error: "bad_request", message: "status must be trialing, active, cancelled, or past_due" });
+    }
+    if (q.accountId && !TenantId.safeParse(q.accountId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid accountId" });
+    }
+    const withinDays = q.withinDays === undefined ? 30 : Number(q.withinDays);
+    if (!Number.isInteger(withinDays) || withinDays < 0 || withinDays > 3650) {
+      return reply.status(400).send({ error: "bad_request", message: "withinDays must be an integer 0..3650" });
+    }
+    const limit = Math.min(500, Math.max(1, Number(q.limit ?? 200) || 200));
+    const tenantId = req.ctx.tenantId;
+    const subscriptions = await withTenant(pool, tenantId, (db) =>
+      listSubscriptions(db, tenantId, {
+        status: q.status as SubscriptionStatusValue | undefined,
+        accountId: q.accountId,
+        limit,
+      }),
+    );
+    return {
+      subscriptions: subscriptions.map((s) => ({
+        ...s,
+        renewingSoon: isRenewingSoon(s, withinDays),
+      })),
+    };
+  });
+
+  app.get("/api/v1/subscriptions/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid subscription id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const subscription = await withTenant(pool, tenantId, (db) => getSubscription(db, tenantId, id));
+    if (!subscription) {
+      return reply.status(404).send({ error: "not_found", message: "subscription not found" });
+    }
+    return { subscription: { ...subscription, renewingSoon: isRenewingSoon(subscription, 30) } };
+  });
+
+  app.patch("/api/v1/subscriptions/:id/status", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid subscription id" });
+    }
+    const body = (req.body ?? {}) as { status?: unknown };
+    if (!isSubscriptionStatus(body.status)) {
+      return reply.status(400).send({ error: "bad_request", message: "status must be trialing, active, cancelled, or past_due" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const isAdmin = req.ctx.roles.includes("admin");
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const existing = await getSubscription(db, tenantId, id);
+      if (!existing) return { notFound: true as const };
+      if (!canTransitionSubscription(existing.status, body.status as SubscriptionStatusValue, isAdmin)) {
+        return {
+          invalid: {
+            from: existing.status,
+            to: body.status as SubscriptionStatusValue,
+            allowed: allowedSubscriptionTransitions(existing.status, isAdmin),
+          },
+        };
+      }
+      const updated = await setSubscriptionStatus(db, tenantId, id, body.status as SubscriptionStatus);
+      await recordAudit(db, {
+        tenantId,
+        actorId: req.ctx.userId,
+        action: "subscription.status_changed",
+        entityType: "subscription",
+        entityId: id,
+        details: { from: existing.status, to: body.status, planName: existing.planName },
+        ip: req.ip ?? null,
+      });
+      return { subscription: updated };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "subscription not found" });
+    }
+    if ("invalid" in outcome && outcome.invalid) {
+      return reply.status(409).send({
+        error: "conflict",
+        message: `cannot move subscription from ${outcome.invalid.from} to ${outcome.invalid.to}`,
+        allowed: outcome.invalid.allowed,
+      });
+    }
+    return { subscription: "subscription" in outcome ? outcome.subscription : null };
+  });
+
+  /* ================= Plan enforcement + user provisioning ================= */
+
+  app.get("/api/v1/admin/plan", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const { plan } = await tenantPlanRow(tenantId);
+    const limits = planLimitsFor(plan);
+    const usersRes = await adminPool.query<{ n: string }>(
+      "SELECT count(*)::text AS n FROM users WHERE tenant_id = $1",
+      [tenantId],
+    );
+    const subs = await withTenant(pool, tenantId, (db) => listWebhookSubscriptions(db, tenantId));
+    return {
+      plan,
+      limits,
+      usage: {
+        users: Number(usersRes.rows[0]?.n ?? 0),
+        activeWebhooks: subs.filter((s) => s.active).length,
+      },
+    };
+  });
+
+  app.put("/api/v1/admin/plan", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { plan?: unknown };
+    if (typeof body.plan !== "string" || !PLAN_NAMES.includes(body.plan)) {
+      return reply.status(400).send({ error: "bad_request", message: `plan must be one of: ${PLAN_NAMES.join(", ")}` });
+    }
+    const tenantId = req.ctx.tenantId;
+    await adminPool.query("UPDATE tenants SET plan = $1 WHERE id = $2", [body.plan, tenantId]);
+    return { plan: body.plan, limits: planLimitsFor(body.plan) };
+  });
+
+  app.post("/api/v1/users", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { email?: unknown; password?: unknown; roles?: unknown };
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    const password = typeof body.password === "string" ? body.password : "";
+    const validRoles = ["admin", "approver", "seller", "viewer"];
+    const roles = Array.isArray(body.roles) ? body.roles.filter((r) => typeof r === "string" && validRoles.includes(r)) : [];
+    if (!email.includes("@") || password.length < 8 || roles.length === 0) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "a valid email, a password of at least 8 characters, and at least one role (admin|approver|seller|viewer) are required",
+      });
+    }
+    const existingGlobal = await adminPool.query(
+      "SELECT 1 FROM users WHERE lower(email) = $1 LIMIT 1",
+      [email],
+    );
+    if (existingGlobal.rows.length) {
+      return reply.status(409).send({ error: "conflict", message: "an account with this email already exists" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const { plan } = await tenantPlanRow(tenantId);
+    const limit = planLimitsFor(plan).maxUsers;
+    if (limit !== null) {
+      const countRes = await adminPool.query<{ n: string }>(
+        "SELECT count(*)::text AS n FROM users WHERE tenant_id = $1",
+        [tenantId],
+      );
+      if (Number(countRes.rows[0]?.n ?? 0) >= limit) {
+        return reply.status(403).send({
+          error: "forbidden",
+          message: `plan ${plan} allows up to ${limit} users — upgrade the workspace plan to add more`,
+        });
+      }
+    }
+    const user = await createUser(adminPool, {
+      tenantId,
+      email,
+      passwordHash: await hashPassword(password),
+      roles: roles as string[],
+    });
+    return reply.status(201).send({
+      user: { id: user.id, tenantId: user.tenantId, email: user.email, roles: user.roles },
     });
   });
 

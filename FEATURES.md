@@ -49,6 +49,9 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Auto-capture: ingest email/call/meeting, linked activity, proposed field updates with provenance, review/apply/reject | Built | `POST /api/v1/capture/ingest`, `GET /api/v1/capture/suggestions`, apply/reject; never auto-applies |
 | Integration hub: webhook subscriptions, HMAC-signed deliveries with retry/dead-letter, Slack/Teams incoming webhooks | Built | `POST/GET/DELETE /api/v1/integrations/webhooks`, deliveries + retry; emits on stage change, approval requested, quote accepted, invoice overdue |
 | Conversational actions: signed Slack commands (summary/followup/log/approve/reject), identity linking, command audit | Built | `POST /api/v1/integrations/slack/commands`, `POST/GET/DELETE /api/v1/integrations/identities` |
+| Gamification: points (deal-close/activity/manual), quests, badges, leaderboard, territory contests | Built | Opt-in per-tenant flag (403 when disabled); idempotent awards; First Deal badge automatic; monthly/lifetime leaderboard reset per tenant |
+| Customer subscriptions: MRR/ARR, lifecycle transitions, renewal flagging | Built | Linked to account + contract entities; active-only MRR; admin-only reactivation from cancelled |
+| Workspace plan enforcement (trial/pro/enterprise) | Built | Trial 5 users/1 webhook, Pro 50/10, Enterprise unlimited; enforced on `POST /api/v1/users` and webhook creation; `GET/PUT /api/v1/admin/plan` |
 | CSV import: contacts, accounts, deals | Built | Header auto-mapping for Salesforce, HubSpot, Dynamics, Pipedrive, Zoho, Freshsales exports; dry-run; dedupe; import provenance |
 | Per-tenant policy settings (renewal watch days, churn-save) | Built | Persisted and read by the inbox engine |
 | Per-tenant localization (LIoN) | Built | 10 ASEAN country profiles; locale-aware number/date/time formatting; USD remains the stored unit |
@@ -78,6 +81,9 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Capture review | Built | Pending auto-captured field updates with evidence/confidence, Apply/Reject, nav badge |
 | Forecast & risk | Built | Period-weighted pipeline by stage, won/quota attainment, at-risk deals with health factors, recommend follow-ups |
 | Settings: Integrations & webhooks + Slack identities | Built | Subscription CRUD (secret shown once), deliveries + retry, identity linking (admin) |
+| Gamification | Built | Points, quests with claim flow, badges, leaderboard, territory contests; admin settings/quest/contest creation; nav hidden unless tenant enables it |
+| Subscriptions | Built | MRR/ARR cards, renewals next 30 days, create form (account/contract-linked), lifecycle status actions |
+| Settings: Workspace plan + users | Built | Plan switch with usage, user list, invite/create user (admin) |
 | Help & Documentation | Built | 11 guides, topics, search, shortcuts, workspace support panel |
 | Notifications, command palette, keyboard shortcuts | Built | `/`, Ctrl/Cmd+K, G-then-P/I, C, Esc |
 | Sign-in lockout UI | Built | Persistent, admin toggle |
@@ -112,17 +118,17 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 
 | Feature | Status | Notes |
 |---|---|---|
-| Migrations harness | Built | 31 migrations |
+| Migrations harness | Built | 33 migrations |
 | Deterministic demo seeding | Built | scripts/seed-uav-tenant.mjs |
 | Structured logging (LOG_LEVEL) | Built | Silent in tests |
 | Process metrics endpoint (/metrics) | Built | Request/error/latency counters per route |
 | Health endpoint | Built |
 | Production auth guards | Built | JWT_SECRET required in production; dev identity headers off by default there |
-| Tenant provisioning / self-signup | Gap | Tenants are created by seed/admin tooling |
-| Billing / subscription management / plan enforcement | Gap | Pricing exists commercially, not in code |
+| Tenant provisioning / self-signup | Built | `/api/v1/auth/signup` creates a trial workspace + admin; admins add team via `POST /api/v1/users` |
+| Billing / subscription management / plan enforcement | Partial | Plan limits enforced (users/webhooks); customer subscription tracking built; payment collection not integrated |
 | SSO / SAML | Gap | Needed for enterprise tiers |
-| Token revocation / refresh tokens | Gap | JWTs are stateless |
-| API rate limiting beyond login | Gap |
+| Token revocation / refresh tokens | Partial | Token-version revocation built (migration 0020); no refresh-token flow |
+| API rate limiting beyond login | Built | Per tenant+IP fixed window on `/api/v1/*` (`RATE_LIMIT_MAX`/`RATE_LIMIT_WINDOW_MS`) |
 | Backups / retention policy tooling | Gap |
 
 ## 7. Security and compliance

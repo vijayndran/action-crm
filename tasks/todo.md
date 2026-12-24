@@ -162,3 +162,17 @@ Ordered by dependency. Each task is one focused session, ≤5 files, with accept
 - [x] I5: Conversational actions (signed Slack commands summary/followup/log/approve/reject, identity linking, command audit; unmapped/bad signature rejected)
   - Verify: integration conversational case (signed commands, 401 bad sig/unmapped, 403 seller approve)
   - Files: `0031_conversational_actions.sql`, `repos/conversationalActions.ts`, routes in `index.ts`, parser in `v2.ts`
+- [x] I6: V2 workspace UI (Capture review + Forecast & risk views; Settings: webhooks/deliveries/Slack identities)
+  - Verify: page property tests + UI integration tests
+  - Files: `apps/server/src/pages.ts`
+
+## Phase J — Gamification, subscriptions, plan enforcement (migrations 0032–0033)
+- [x] J1: Gamification — tenant opt-in flag, idempotent point awards (deal-close hook + activity hook + manual), quests with derived progress + claim rewards/badges, First Deal badge, leaderboard (monthly/lifetime, territory filter), territory takeover contests; 403 when disabled; UI view with admin tools, nav hidden unless enabled
+  - Verify: `tests/integration/v3.test.ts` gamification case; unit tests in `apps/server/src/gamification.test.ts`
+  - Files: `0032_gamification.sql`, `repos/gamification.ts`, `apps/server/src/gamification.ts`, routes + hooks in `index.ts`, UI in `pages.ts`
+- [x] J2: Customer subscriptions — account/contract-linked records, MRR/ARR over active only, renewal flagging (<=30d), lifecycle trialing→active→past_due/cancelled with admin-only reactivation; UI view with MRR cards + create form
+  - Verify: v3 subscriptions case; unit tests in `gamification.test.ts` (lifecycle section)
+  - Files: `0033_subscriptions.sql`, `repos/subscriptions.ts`, `apps/server/src/subscriptions.ts`, routes/UI
+- [x] J3: Plan enforcement — trial/pro/enterprise limits (users, active webhooks) enforced on `POST /api/v1/users` and webhook creation; `GET/PUT /api/v1/admin/plan`; Settings plan + users panel. (Self-signup already provisions a trial tenant + admin.)
+  - Verify: v3 plan case (trial 403s, upgrade lifts limits)
+  - Files: `index.ts` (PLAN_LIMITS + routes), `pages.ts` (plan-settings)

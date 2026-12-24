@@ -1283,6 +1283,8 @@ ${STYLE}
 <button type="button" class="nav-btn" data-view="reports">Reports</button>
 <button type="button" class="nav-btn" data-view="capture">Capture review <span class="nav-badge" id="badge-capture" hidden>0</span></button>
 <button type="button" class="nav-btn" data-view="forecast">Forecast &amp; risk</button>
+<button type="button" class="nav-btn" data-view="gamification" id="nav-gamification" hidden>Gamification</button>
+<button type="button" class="nav-btn" data-view="subscriptions">Subscriptions</button>
 <button type="button" class="nav-btn" data-view="help">Help</button>
       <button type="button" class="nav-btn" data-view="settings" id="nav-settings" hidden>Settings</button>
     </nav>
@@ -1966,6 +1968,149 @@ ${STYLE}
         <caption>Deals needing attention, worst health first</caption>
         <thead><tr><th scope="col">Deal</th><th scope="col">Stage</th><th scope="col">Amount</th><th scope="col">Health</th><th scope="col">Risk</th><th scope="col">Top factors</th></tr></thead>
         <tbody id="atrisk-rows"></tbody>
+      </table>
+    </section>
+  </section>
+  <section class="view" id="view-gamification" hidden>
+    <h1 tabindex="-1">Gamification</h1>
+    <p class="page-sub">Points for closing deals and logging activity, quests with rewards, badges, leaderboards, and territory takeover contests. Enabled per workspace by an admin — turn it off in Settings and this page disappears for everyone.</p>
+    <p class="status" id="gam-status" role="status"></p>
+    <div class="stats-row kpi-row">
+      <div class="stat-card">
+        <div class="kpi-top"><span class="stat-label">My points</span></div>
+        <p class="stat-num" id="gam-my-points">–</p>
+        <div class="kpi-foot"><span id="gam-reset-foot">This period</span></div>
+      </div>
+      <div class="stat-card">
+        <div class="kpi-top"><span class="stat-label">Lifetime points</span></div>
+        <p class="stat-num" id="gam-my-lifetime">–</p>
+        <div class="kpi-foot"><span>All time</span></div>
+      </div>
+      <div class="stat-card">
+        <div class="kpi-top"><span class="stat-label">Badges earned</span></div>
+        <p class="stat-num" id="gam-badge-count">–</p>
+        <div class="kpi-foot"><span id="gam-badges">No badges yet</span></div>
+      </div>
+    </div>
+    <section class="record-card" aria-labelledby="gam-quests-title">
+      <div class="record-head"><h2 id="gam-quests-title">Quests</h2></div>
+      <table class="fields accounts-table">
+        <caption>Your quest progress</caption>
+        <thead><tr><th scope="col">Quest</th><th scope="col">Progress</th><th scope="col">Reward</th><th scope="col">Badge</th><th scope="col" class="right">Action</th></tr></thead>
+        <tbody id="gam-quest-rows"></tbody>
+      </table>
+    </section>
+    <section class="record-card" aria-labelledby="gam-leader-title">
+      <div class="record-head"><h2 id="gam-leader-title">Leaderboard</h2></div>
+      <table class="fields accounts-table">
+        <caption>Top reps by points</caption>
+        <thead><tr><th scope="col">Rank</th><th scope="col">Rep</th><th scope="col">Points</th><th scope="col">Deals closed</th><th scope="col">Activities</th></tr></thead>
+        <tbody id="gam-leader-rows"></tbody>
+      </table>
+    </section>
+    <section class="record-card" aria-labelledby="gam-contests-title">
+      <div class="record-head"><h2 id="gam-contests-title">Territory contests</h2></div>
+      <div class="brief-body" id="gam-contests"></div>
+    </section>
+    <div id="gam-admin-tools" hidden>
+      <section class="record-card" aria-labelledby="gam-admin-settings-title">
+        <div class="record-head"><h2 id="gam-admin-settings-title">Gamification settings</h2></div>
+        <div class="brief-body">
+          <div class="setting-row">
+            <span class="setting-title" id="gam-enabled-label">Gamification enabled for this workspace</span>
+            <label class="switch">
+              <input type="checkbox" id="gam-enabled-toggle" role="switch" aria-labelledby="gam-enabled-label" />
+              <span class="track"></span>
+            </label>
+          </div>
+          <div class="form-grid">
+            <div><label for="gam-reset-select">Leaderboard resets</label><select id="gam-reset-select" class="stage-move"><option value="monthly">Monthly</option><option value="lifetime">Lifetime</option></select></div>
+            <div><label for="gam-deal-points">Points per deal closed</label><input id="gam-deal-points" type="number" min="0" max="100000" /></div>
+          </div>
+          <div class="actions"><button type="button" class="btn primary" id="gam-settings-save">Save settings</button></div>
+        </div>
+      </section>
+      <section class="record-card" aria-labelledby="gam-create-quest-title">
+        <div class="record-head"><h2 id="gam-create-quest-title">New quest</h2></div>
+        <div class="brief-body">
+          <div class="form-grid">
+            <div><label for="gq-name">Name</label><input id="gq-name" type="text" placeholder="Close 3 deals this week" /></div>
+            <div><label for="gq-metric">Metric</label><select id="gq-metric" class="stage-move"><option value="deals_closed">Deals closed</option><option value="activities_logged">Activities logged</option><option value="points_earned">Points earned</option></select></div>
+            <div><label for="gq-target">Target</label><input id="gq-target" type="number" min="1" placeholder="3" /></div>
+            <div><label for="gq-reward">Reward points</label><input id="gq-reward" type="number" min="0" placeholder="50" /></div>
+            <div><label for="gq-badge">Badge on completion (optional)</label><input id="gq-badge" type="text" placeholder="Closer" /></div>
+            <div><label for="gq-period">Period</label><select id="gq-period" class="stage-move"><option value="week">7 days</option><option value="month">30 days</option><option value="all_time">All time</option></select></div>
+          </div>
+          <div class="actions"><button type="button" class="btn primary" id="gq-create-btn">Create quest</button></div>
+        </div>
+      </section>
+      <section class="record-card" aria-labelledby="gam-create-contest-title">
+        <div class="record-head"><h2 id="gam-create-contest-title">New territory contest</h2></div>
+        <div class="brief-body">
+          <div class="form-grid">
+            <div><label for="gc-name">Name</label><input id="gc-name" type="text" placeholder="North Takeover" /></div>
+            <div><label for="gc-territory">Territory (account region)</label><input id="gc-territory" type="text" placeholder="North" /></div>
+            <div><label for="gc-prize">Prize (display only)</label><input id="gc-prize" type="text" placeholder="Team lunch" /></div>
+            <div><label for="gc-ppd">Points per deal</label><input id="gc-ppd" type="number" min="0" value="10" /></div>
+            <div><label for="gc-starts">Starts</label><input id="gc-starts" type="date" /></div>
+            <div><label for="gc-ends">Ends</label><input id="gc-ends" type="date" /></div>
+          </div>
+          <div class="actions"><button type="button" class="btn primary" id="gc-create-btn">Create contest</button></div>
+        </div>
+      </section>
+    </div>
+  </section>
+  <section class="view" id="view-subscriptions" hidden>
+    <h1 tabindex="-1">Subscriptions</h1>
+    <p class="page-sub">Customer recurring revenue linked to accounts and contracts. MRR counts active subscriptions only; renewals due soon are flagged.</p>
+    <p class="status" id="sub-status" role="status"></p>
+    <div class="stats-row kpi-row">
+      <div class="stat-card">
+        <div class="kpi-top"><span class="stat-label">MRR (active)</span></div>
+        <p class="stat-num" id="sub-mrr">–</p>
+        <div class="kpi-foot"><span>Monthly recurring revenue</span></div>
+      </div>
+      <div class="stat-card">
+        <div class="kpi-top"><span class="stat-label">ARR</span></div>
+        <p class="stat-num" id="sub-arr">–</p>
+        <div class="kpi-foot"><span>MRR × 12</span></div>
+      </div>
+      <div class="stat-card">
+        <div class="kpi-top"><span class="stat-label">Active subscriptions</span></div>
+        <p class="stat-num" id="sub-active-count">–</p>
+        <div class="kpi-foot"><span id="sub-renewals-foot">Renewing soon: –</span></div>
+      </div>
+    </div>
+    <section class="record-card" aria-labelledby="sub-renewals-title">
+      <div class="record-head"><h2 id="sub-renewals-title">Renewals in the next 30 days</h2></div>
+      <table class="fields accounts-table">
+        <caption>Upcoming renewals</caption>
+        <thead><tr><th scope="col">Plan</th><th scope="col">Account</th><th scope="col">Renewal</th><th scope="col">MRR</th><th scope="col">Status</th></tr></thead>
+        <tbody id="sub-renewal-rows"></tbody>
+      </table>
+    </section>
+    <section class="record-card" aria-labelledby="sub-create-title">
+      <div class="record-head"><h2 id="sub-create-title">New subscription</h2></div>
+      <div class="brief-body">
+        <div class="form-grid">
+          <div><label for="sub-account">Account</label><select id="sub-account" class="stage-move"></select></div>
+          <div><label for="sub-contract">Contract (optional)</label><select id="sub-contract" class="stage-move"><option value="">None</option></select></div>
+          <div><label for="sub-plan">Plan name</label><input id="sub-plan" type="text" placeholder="Pro Annual" /></div>
+          <div><label for="sub-mrr-input">MRR (USD)</label><input id="sub-mrr-input" type="number" min="0" step="0.01" placeholder="1000" /></div>
+          <div><label for="sub-cycle">Billing cycle</label><select id="sub-cycle" class="stage-move"><option value="monthly">Monthly</option><option value="annual">Annual</option></select></div>
+          <div><label for="sub-status-select">Status</label><select id="sub-status-select" class="stage-move"><option value="trialing">Trialing</option><option value="active">Active</option><option value="past_due">Past due</option></select></div>
+          <div><label for="sub-start">Start date</label><input id="sub-start" type="date" /></div>
+          <div><label for="sub-renewal">Renewal date</label><input id="sub-renewal" type="date" /></div>
+        </div>
+        <div class="actions"><button type="button" class="btn primary" id="sub-create-btn">Create subscription</button></div>
+      </div>
+    </section>
+    <section class="record-card" aria-labelledby="sub-all-title">
+      <div class="record-head"><h2 id="sub-all-title">All subscriptions</h2></div>
+      <table class="fields accounts-table">
+        <caption>Subscriptions by renewal date</caption>
+        <thead><tr><th scope="col">Plan</th><th scope="col">Account</th><th scope="col">Status</th><th scope="col">MRR</th><th scope="col">Renewal</th><th scope="col" class="right">Change status</th></tr></thead>
+        <tbody id="sub-rows"></tbody>
       </table>
     </section>
   </section>
@@ -3603,6 +3748,30 @@ ${STYLE}
         <tbody id="slack-rows"></tbody>
       </table>
     </section>
+    <section id="plan-settings">
+      <h2>Workspace plan</h2>
+      <p class="hint" style="margin-bottom:8px">Commercial plan for this workspace. Trial allows 5 users and 1 active webhook; Pro allows 50 users and 10 webhooks; Enterprise is unlimited. Limits are enforced when adding users or subscriptions.</p>
+      <div class="form-grid">
+        <div><label for="plan-current">Plan</label><select id="plan-current" class="stage-move"><option value="trial">Trial</option><option value="pro">Pro</option><option value="enterprise">Enterprise</option></select></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="plan-save-btn">Save plan</button></div>
+      <p class="setting-status" id="plan-status" role="status"></p>
+      <p class="setting-desc" id="plan-usage"></p>
+      <h2>Workspace users</h2>
+      <p class="hint" style="margin-bottom:8px">Add team members with a role. New users sign in with the email and password you set here.</p>
+      <table class="fields accounts-table">
+        <caption>Users in this workspace</caption>
+        <thead><tr><th scope="col">Email</th><th scope="col">Roles</th></tr></thead>
+        <tbody id="plan-users-rows"></tbody>
+      </table>
+      <div class="form-grid">
+        <div><label for="pu-email">Email</label><input id="pu-email" type="email" placeholder="rep@example.com" /></div>
+        <div><label for="pu-password">Password</label><input id="pu-password" type="password" autocomplete="new-password" placeholder="At least 8 characters" /></div>
+        <div><label for="pu-role">Role</label><select id="pu-role" class="stage-move"><option value="seller">Seller</option><option value="approver">Approver</option><option value="admin">Admin</option><option value="viewer">Viewer</option></select></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="pu-create-btn">Add user</button></div>
+      <p class="setting-status" id="pu-status" role="status"></p>
+    </section>
   </section>
     </main>
   </div>
@@ -3732,8 +3901,8 @@ ${STYLE}
     return wrap;
   }
 
-  var VIEWS = ["home", "dashboard", "accounts", "account", "deal", "simulator", "warroom", "inbox", "cases", "leads", "contracts", "documents", "targets", "quotes", "approvals", "pipeline", "orders", "calls", "campaigns", "campaign", "people", "activity", "audit", "reports", "capture", "forecast", "help", "settings", "notfound"];
-  var VIEW_TITLES = { home: "Home", dashboard: "Dashboard", accounts: "Accounts", account: "Account record", deal: "Deal detail", simulator: "Deal Desk Simulator", warroom: "Renewal War Room", cases: "Cases", leads: "Leads", contracts: "Contracts", documents: "Documents", targets: "Targets", quotes: "Quotes", inbox: "Action inbox", approvals: "Approvals", pipeline: "Pipeline", people: "People", activity: "Activity", help: "Help", settings: "Settings", orders: "Orders", calls: "Calls", campaigns: "Campaigns", campaign: "Campaign detail", audit: "Audit log", reports: "Reports", capture: "Capture review", forecast: "Forecast & risk", notfound: "Not found" };
+  var VIEWS = ["home", "dashboard", "accounts", "account", "deal", "simulator", "warroom", "inbox", "cases", "leads", "contracts", "documents", "targets", "quotes", "approvals", "pipeline", "orders", "calls", "campaigns", "campaign", "people", "activity", "audit", "reports", "capture", "forecast", "gamification", "subscriptions", "help", "settings", "notfound"];
+  var VIEW_TITLES = { home: "Home", dashboard: "Dashboard", accounts: "Accounts", account: "Account record", deal: "Deal detail", simulator: "Deal Desk Simulator", warroom: "Renewal War Room", cases: "Cases", leads: "Leads", contracts: "Contracts", documents: "Documents", targets: "Targets", quotes: "Quotes", inbox: "Action inbox", approvals: "Approvals", pipeline: "Pipeline", people: "People", activity: "Activity", help: "Help", settings: "Settings", orders: "Orders", calls: "Calls", campaigns: "Campaigns", campaign: "Campaign detail", audit: "Audit log", reports: "Reports", capture: "Capture review", forecast: "Forecast & risk", gamification: "Gamification", subscriptions: "Subscriptions", notfound: "Not found" };
   function showView(name) {
     VIEWS.forEach(function (v) {
       document.getElementById("view-" + v).hidden = v !== name;
@@ -10774,6 +10943,444 @@ ${STYLE}
     }
   });
 
+  // ---- Gamification (V1 spec) ---------------------------------------------------
+  async function refreshGamificationNav() {
+    try {
+      var data = await api("/api/v1/gamification/settings");
+      document.getElementById("nav-gamification").hidden = !(data.settings && data.settings.enabled);
+    } catch (e) {
+      document.getElementById("nav-gamification").hidden = true;
+    }
+  }
+  async function loadGamification() {
+    var status = document.getElementById("gam-status");
+    document.getElementById("gam-admin-tools").hidden = !isAdmin;
+    status.className = "status";
+    status.hidden = false;
+    status.textContent = "Loading gamification…";
+    try {
+      var settingsData = await api("/api/v1/gamification/settings");
+      var settings = settingsData.settings || {};
+      document.getElementById("gam-enabled-toggle").checked = Boolean(settings.enabled);
+      document.getElementById("gam-reset-select").value = settings.leaderboardReset || "monthly";
+      document.getElementById("gam-deal-points").value = String(settings.dealClosePoints !== undefined ? settings.dealClosePoints : 100);
+      document.getElementById("gam-reset-foot").textContent = settings.leaderboardReset === "lifetime" ? "Lifetime leaderboard" : "This month";
+      if (!settings.enabled) {
+        status.textContent = "Gamification is disabled for this workspace. " + (isAdmin ? "Turn it on below." : "Ask an admin to enable it in Settings… Gamification.");
+        document.getElementById("gam-my-points").textContent = "–";
+        document.getElementById("gam-my-lifetime").textContent = "–";
+        document.getElementById("gam-badge-count").textContent = "–";
+        document.getElementById("gam-quest-rows").innerHTML = "";
+        document.getElementById("gam-leader-rows").innerHTML = "";
+        document.getElementById("gam-contests").innerHTML = "";
+        return;
+      }
+      var settled = await Promise.all([
+        api("/api/v1/gamification/me"),
+        api("/api/v1/gamification/leaderboard"),
+        api("/api/v1/gamification/contests"),
+      ]);
+      var me = settled[0];
+      var leader = settled[1];
+      var contestData = settled[2];
+      status.hidden = true;
+      document.getElementById("gam-my-points").textContent = String(me.points || 0);
+      document.getElementById("gam-my-lifetime").textContent = String(me.lifetimePoints || 0);
+      document.getElementById("gam-badge-count").textContent = String((me.badges || []).length);
+      document.getElementById("gam-badges").textContent = (me.badges || []).map(function (b) { return b.badgeName; }).join(" · ") || "No badges yet";
+
+      var questBody = document.getElementById("gam-quest-rows");
+      questBody.innerHTML = "";
+      var quests = me.quests || [];
+      if (!quests.length) {
+        var qEmpty = document.createElement("tr");
+        var qEmptyTd = el("td", null, "No active quests right now.");
+        qEmptyTd.colSpan = 5;
+        qEmpty.appendChild(qEmptyTd);
+        questBody.appendChild(qEmpty);
+      }
+      quests.forEach(function (item) {
+        var q = item.quest;
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", q.name));
+        tr.appendChild(el("td", null, item.progress + " / " + item.target));
+        tr.appendChild(el("td", null, (q.rewardPoints || 0) > 0 ? "+" + q.rewardPoints + " pts" : "—"));
+        tr.appendChild(el("td", "acct-meta", q.badgeName || "—"));
+        var td = document.createElement("td");
+        td.className = "right";
+        if (item.claimed) {
+          td.appendChild(el("span", "acct-meta", "Claimed"));
+        } else if (item.claimable) {
+          var claimBtn = document.createElement("button");
+          claimBtn.type = "button";
+          claimBtn.className = "btn primary";
+          claimBtn.textContent = "Claim";
+          claimBtn.addEventListener("click", async function () {
+            claimBtn.disabled = true;
+            try {
+              await api("/api/v1/gamification/quests/" + q.id + "/claim", { method: "POST" });
+              loadGamification();
+            } catch (err) {
+              claimBtn.disabled = false;
+              window.alert("Could not claim quest: " + err.message);
+            }
+          });
+          td.appendChild(claimBtn);
+        } else {
+          td.appendChild(el("span", "acct-meta", "In progress"));
+        }
+        tr.appendChild(td);
+        questBody.appendChild(tr);
+      });
+
+      var leaderBody = document.getElementById("gam-leader-rows");
+      leaderBody.innerHTML = "";
+      var leaderRows = leader.rows || [];
+      if (!leaderRows.length) {
+        var lEmpty = document.createElement("tr");
+        var lEmptyTd = el("td", null, "No points awarded yet this period.");
+        lEmptyTd.colSpan = 5;
+        lEmpty.appendChild(lEmptyTd);
+        leaderBody.appendChild(lEmpty);
+      }
+      leaderRows.forEach(function (r) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", null, String(r.rank)));
+        tr.appendChild(el("td", "acct-name", r.email));
+        tr.appendChild(el("td", null, String(r.points)));
+        tr.appendChild(el("td", null, String(r.dealsClosed)));
+        tr.appendChild(el("td", null, String(r.activitiesLogged)));
+        leaderBody.appendChild(tr);
+      });
+
+      var contestsEl = document.getElementById("gam-contests");
+      contestsEl.innerHTML = "";
+      var contestItems = contestData.contests || [];
+      if (!contestItems.length) contestsEl.appendChild(el("p", "hint", "No territory contests yet."));
+      contestItems.forEach(function (item) {
+        var c = item.contest;
+        var wrap = el("div", null);
+        var title = el("p", "setting-title", c.name + " — " + c.territory);
+        wrap.appendChild(title);
+        var meta = el("p", "acct-meta", (c.prize ? "Prize: " + c.prize + " · " : "") + c.startsAt + " → " + c.endsAt + " · " + c.pointsPerDeal + " pts/deal");
+        wrap.appendChild(meta);
+        if (item.winner) {
+          wrap.appendChild(el("p", "acct-meta", "Winner: " + item.winner.email + " (" + item.winner.points + " pts)"));
+        } else if ((item.leaders || []).length > 1) {
+          wrap.appendChild(el("p", "acct-meta", "Tied at the top: " + item.leaders.map(function (l) { return l.email; }).join(", ")));
+        }
+        var standings = item.standings || [];
+        if (standings.length) {
+          var table = document.createElement("table");
+          table.className = "fields accounts-table";
+          var caption = document.createElement("caption");
+          caption.textContent = "Standings";
+          table.appendChild(caption);
+          var tbody = document.createElement("tbody");
+          standings.forEach(function (s) {
+            var tr = document.createElement("tr");
+            tr.appendChild(el("td", null, String(s.rank)));
+            tr.appendChild(el("td", null, s.email));
+            tr.appendChild(el("td", null, s.points + " pts (" + s.dealsClosedInTerritory + " deals)"));
+            tbody.appendChild(tr);
+          });
+          table.appendChild(tbody);
+          wrap.appendChild(table);
+        } else {
+          wrap.appendChild(el("p", "acct-meta", "No territory deals closed yet."));
+        }
+        contestsEl.appendChild(wrap);
+      });
+    } catch (err) {
+      status.textContent = "Could not load gamification. " + err.message;
+      status.className = "status error";
+    }
+  }
+  document.getElementById("gam-settings-save").addEventListener("click", async function () {
+    var status = document.getElementById("gam-status");
+    try {
+      await api("/api/v1/gamification/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: document.getElementById("gam-enabled-toggle").checked,
+          leaderboardReset: document.getElementById("gam-reset-select").value,
+          dealClosePoints: Number(document.getElementById("gam-deal-points").value || 0),
+        }),
+      });
+      status.hidden = false;
+      status.className = "status";
+      status.textContent = "Gamification settings saved.";
+      refreshGamificationNav();
+      loadGamification();
+    } catch (err) {
+      status.hidden = false;
+      status.className = "status error";
+      status.textContent = "Could not save settings: " + err.message;
+    }
+  });
+  document.getElementById("gq-create-btn").addEventListener("click", async function () {
+    var status = document.getElementById("gam-status");
+    try {
+      await api("/api/v1/gamification/quests", {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("gq-name").value.trim(),
+          metric: document.getElementById("gq-metric").value,
+          target: Number(document.getElementById("gq-target").value || 0),
+          rewardPoints: Number(document.getElementById("gq-reward").value || 0),
+          badgeName: document.getElementById("gq-badge").value.trim() || undefined,
+          periodType: document.getElementById("gq-period").value,
+        }),
+      });
+      status.hidden = false;
+      status.className = "status";
+      status.textContent = "Quest created.";
+      loadGamification();
+    } catch (err) {
+      status.hidden = false;
+      status.className = "status error";
+      status.textContent = "Could not create quest: " + err.message;
+    }
+  });
+  document.getElementById("gc-create-btn").addEventListener("click", async function () {
+    var status = document.getElementById("gam-status");
+    try {
+      await api("/api/v1/gamification/contests", {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("gc-name").value.trim(),
+          territory: document.getElementById("gc-territory").value.trim(),
+          prize: document.getElementById("gc-prize").value.trim() || undefined,
+          pointsPerDeal: Number(document.getElementById("gc-ppd").value || 10),
+          startsAt: document.getElementById("gc-starts").value,
+          endsAt: document.getElementById("gc-ends").value,
+        }),
+      });
+      status.hidden = false;
+      status.className = "status";
+      status.textContent = "Contest created.";
+      loadGamification();
+    } catch (err) {
+      status.hidden = false;
+      status.className = "status error";
+      status.textContent = "Could not create contest: " + err.message;
+    }
+  });
+
+  // ---- Subscriptions --------------------------------------------------------------
+  var SUB_TRANSITIONS = {
+    trialing: ["active", "cancelled"],
+    active: ["past_due", "cancelled"],
+    past_due: ["active", "cancelled"],
+    cancelled: [],
+  };
+  async function loadSubscriptions() {
+    var statusEl = document.getElementById("sub-status");
+    statusEl.className = "status";
+    statusEl.hidden = false;
+    statusEl.textContent = "Loading subscriptions…";
+    try {
+      var settledSub = await Promise.all([
+        api("/api/v1/subscriptions/mrr"),
+        api("/api/v1/subscriptions?limit=200"),
+        api("/api/v1/subscriptions/renewals?withinDays=30"),
+        api("/api/v1/accounts?limit=200"),
+        api("/api/v1/contracts?limit=200"),
+      ]);
+      var summary = settledSub[0];
+      var allSubs = settledSub[1].subscriptions || [];
+      var renewals = settledSub[2].renewals || [];
+      var accounts = settledSub[3].accounts || [];
+      var contracts = settledSub[4].contracts || [];
+      statusEl.hidden = true;
+      document.getElementById("sub-mrr").textContent = fmtMoney(summary.mrrUsd || 0);
+      document.getElementById("sub-arr").textContent = fmtMoney(summary.arrUsd || 0);
+      document.getElementById("sub-active-count").textContent = String(summary.activeCount || 0);
+      document.getElementById("sub-renewals-foot").textContent = "Renewing soon: " + renewals.length;
+
+      var accountNames = {};
+      accounts.forEach(function (a) { accountNames[a.id] = a.name || a.id; });
+
+      var accountSel = document.getElementById("sub-account");
+      accountSel.innerHTML = "";
+      accounts.forEach(function (a) {
+        var opt = document.createElement("option");
+        opt.value = a.id;
+        opt.textContent = a.name || a.id;
+        accountSel.appendChild(opt);
+      });
+      var contractSel = document.getElementById("sub-contract");
+      contractSel.innerHTML = "";
+      var noneOpt = document.createElement("option");
+      noneOpt.value = "";
+      noneOpt.textContent = "None";
+      contractSel.appendChild(noneOpt);
+      contracts.forEach(function (c) {
+        var opt = document.createElement("option");
+        opt.value = c.id;
+        opt.textContent = c.name || c.id;
+        contractSel.appendChild(opt);
+      });
+
+      var renewalBody = document.getElementById("sub-renewal-rows");
+      renewalBody.innerHTML = "";
+      if (!renewals.length) {
+        var rEmpty = document.createElement("tr");
+        var rEmptyTd = el("td", null, "Nothing renews in the next 30 days.");
+        rEmptyTd.colSpan = 5;
+        rEmpty.appendChild(rEmptyTd);
+        renewalBody.appendChild(rEmpty);
+      }
+      renewals.forEach(function (s) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", s.planName));
+        tr.appendChild(el("td", null, accountNames[s.accountId] || s.accountId));
+        tr.appendChild(el("td", null, s.renewalDate || "—"));
+        tr.appendChild(el("td", null, fmtMoney(s.mrrUsd || 0)));
+        tr.appendChild(el("td", null, s.status));
+        renewalBody.appendChild(tr);
+      });
+
+      var subBody = document.getElementById("sub-rows");
+      subBody.innerHTML = "";
+      if (!allSubs.length) {
+        var sEmpty = document.createElement("tr");
+        var sEmptyTd = el("td", null, "No subscriptions yet. Create one above.");
+        sEmptyTd.colSpan = 6;
+        sEmpty.appendChild(sEmptyTd);
+        subBody.appendChild(sEmpty);
+      }
+      allSubs.forEach(function (s) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", s.planName));
+        tr.appendChild(el("td", null, accountNames[s.accountId] || s.accountId));
+        tr.appendChild(el("td", null, s.status + (s.renewingSoon ? " · renewing soon" : "")));
+        tr.appendChild(el("td", null, fmtMoney(s.mrrUsd || 0)));
+        tr.appendChild(el("td", "acct-meta", s.renewalDate || "—"));
+        var td = document.createElement("td");
+        td.className = "right";
+        var allowed = (SUB_TRANSITIONS[s.status] || []).slice();
+        if (s.status === "cancelled" && isAdmin) allowed = ["active", "trialing"];
+        allowed.forEach(function (next) {
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn";
+          btn.textContent = capitalize(next);
+          btn.addEventListener("click", async function () {
+            btn.disabled = true;
+            try {
+              await api("/api/v1/subscriptions/" + s.id + "/status", {
+                method: "PATCH",
+                body: JSON.stringify({ status: next }),
+              });
+              loadSubscriptions();
+            } catch (err) {
+              btn.disabled = false;
+              window.alert("Could not change status: " + err.message);
+            }
+          });
+          td.appendChild(btn);
+          td.appendChild(document.createTextNode(" "));
+        });
+        tr.appendChild(td);
+        subBody.appendChild(tr);
+      });
+    } catch (err) {
+      statusEl.textContent = "Could not load subscriptions. " + err.message;
+      statusEl.className = "status error";
+    }
+  }
+  document.getElementById("sub-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("sub-status");
+    var startVal = document.getElementById("sub-start").value;
+    var renewalVal = document.getElementById("sub-renewal").value;
+    try {
+      await api("/api/v1/subscriptions", {
+        method: "POST",
+        body: JSON.stringify({
+          accountId: document.getElementById("sub-account").value || undefined,
+          contractId: document.getElementById("sub-contract").value || undefined,
+          planName: document.getElementById("sub-plan").value.trim(),
+          mrrUsd: Number(document.getElementById("sub-mrr-input").value || 0),
+          billingCycle: document.getElementById("sub-cycle").value,
+          status: document.getElementById("sub-status-select").value,
+          startDate: startVal || undefined,
+          renewalDate: renewalVal || undefined,
+        }),
+      });
+      statusEl.hidden = false;
+      statusEl.className = "status";
+      statusEl.textContent = "Subscription created.";
+      loadSubscriptions();
+    } catch (err) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Could not create subscription: " + err.message;
+    }
+  });
+
+  // ---- Plan settings --------------------------------------------------------------
+  async function loadPlanSettings() {
+    if (!isAdmin) return;
+    try {
+      var planData = await api("/api/v1/admin/plan");
+      document.getElementById("plan-current").value = planData.plan || "trial";
+      var limits = planData.limits || {};
+      var usage = planData.usage || {};
+      document.getElementById("plan-usage").textContent =
+        "Current plan: " + planData.plan +
+        " · Users: " + usage.users + "/" + (limits.maxUsers === null || limits.maxUsers === undefined ? "∞" : limits.maxUsers) +
+        " · Active webhooks: " + usage.activeWebhooks + "/" + (limits.maxActiveWebhooks === null || limits.maxActiveWebhooks === undefined ? "∞" : limits.maxActiveWebhooks);
+    } catch (e) { /* plan usage is best-effort */ }
+    try {
+      var usersData = await api("/api/v1/users");
+      var tbody = document.getElementById("plan-users-rows");
+      tbody.innerHTML = "";
+      (usersData.users || []).forEach(function (u) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", u.email));
+        tr.appendChild(el("td", "acct-meta", (u.roles || []).join(", ")));
+        tbody.appendChild(tr);
+      });
+    } catch (e) { /* users list is best-effort */ }
+  }
+  document.getElementById("plan-save-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("plan-status");
+    try {
+      await api("/api/v1/admin/plan", {
+        method: "PUT",
+        body: JSON.stringify({ plan: document.getElementById("plan-current").value }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Workspace plan saved.";
+      loadPlanSettings();
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not save plan: " + err.message;
+    }
+  });
+  document.getElementById("pu-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("pu-status");
+    try {
+      await api("/api/v1/users", {
+        method: "POST",
+        body: JSON.stringify({
+          email: document.getElementById("pu-email").value.trim(),
+          password: document.getElementById("pu-password").value,
+          roles: [document.getElementById("pu-role").value],
+        }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "User added.";
+      document.getElementById("pu-email").value = "";
+      document.getElementById("pu-password").value = "";
+      loadPlanSettings();
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not add user: " + err.message;
+    }
+  });
+
   function route() {
     var hash = (window.location.hash || "").replace(/^#/, "");
     if (hash.charAt(0) === "/") hash = hash.slice(1);
@@ -10836,7 +11443,9 @@ ${STYLE}
     else if (view === "reports") { loadReportsOverview(); loadReports(); loadForecast(); loadSavedReports(); }
     else if (view === "capture") loadCapture();
     else if (view === "forecast") loadForecastRisk();
-    else if (view === "settings") { document.getElementById("admin-settings").hidden = !isAdmin; document.getElementById("migration-settings").hidden = !isAdmin; document.getElementById("integration-settings").hidden = !isAdmin; loadIntegrations(); }
+    else if (view === "gamification") loadGamification();
+    else if (view === "subscriptions") loadSubscriptions();
+    else if (view === "settings") { document.getElementById("admin-settings").hidden = !isAdmin; document.getElementById("migration-settings").hidden = !isAdmin; document.getElementById("integration-settings").hidden = !isAdmin; document.getElementById("plan-settings").hidden = !isAdmin; loadIntegrations(); loadPlanSettings(); }
   }
   document.querySelectorAll(".nav-btn").forEach(function (btn) {
     btn.addEventListener("click", function () {
@@ -10852,6 +11461,7 @@ ${STYLE}
   });
   window.addEventListener("hashchange", route);
   updateBadges();
+  refreshGamificationNav();
   loadNotifications();
   pollCallPop();
   setInterval(pollCallPop, 5000);

@@ -142,6 +142,8 @@ describe.skipIf(!shouldRun)("V2 modules (integration)", () => {
 
     const tenant = await insertTenant(adminPool, "V2 Test Tenant");
     tenantId = tenant.id;
+    // Pro plan so the trial active-webhook limit (1) does not bind this suite.
+    await adminPool.query("UPDATE tenants SET plan = 'pro' WHERE id = $1", [tenantId]);
     const passwordHash = await hashPassword("password123");
     const admin = await createUser(adminPool, {
       tenantId,
