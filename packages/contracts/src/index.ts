@@ -11,6 +11,13 @@ export const EntityType = z.enum([
   "deal",
   "activity",
   "document",
+  "case",
+  "order",
+  "lead",
+  "contract",
+  "document",
+  "target",
+  "quote",
 ]);
 export type EntityType = z.infer<typeof EntityType>;
 

@@ -21,6 +21,8 @@ export interface PackRuleCondition {
   field: string;
   withinDays?: number;
   equals?: string;
+  notEquals?: string;
+  contains?: string;
   gte?: number;
   lte?: number;
   missing?: boolean;
@@ -58,6 +60,13 @@ function conditionMatches(
   }
   if (when.equals !== undefined && String(value ?? "") !== when.equals) {
     return { matched: false };
+  }
+  if (when.notEquals !== undefined && String(value ?? "") === when.notEquals) {
+    return { matched: false };
+  }
+  if (when.contains !== undefined) {
+    const s = String(value ?? "");
+    if (!s.includes(when.contains)) return { matched: false };
   }
   if (when.gte !== undefined) {
     const n = Number(value);

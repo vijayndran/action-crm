@@ -310,6 +310,285 @@ ${STYLE}
 </body>
 </html>`;
 
+export const UNSUBSCRIBE_PAGE_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Unsubscribe · Action CRM</title>
+<style>
+${STYLE}
+  .wrap { max-width: 420px; margin: 12vh auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 28px; }
+  h1 { font-size: 22px; margin: 0 0 8px; }
+  p { color: var(--muted); margin: 0 0 18px; }
+  button { width: 100%; padding: 11px 16px; font-size: 15px; font-weight: 600; border: 0; border-radius: 8px; background: var(--primary); color: #fff; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: default; }
+  .status { min-height: 1.4em; color: var(--muted); margin-top: 14px; }
+  .status.ok { color: var(--ok); }
+  .status.error { color: var(--error); }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <h1>Unsubscribe</h1>
+  <p id="unsub-copy">Confirm you no longer want to receive these emails.</p>
+  <button id="unsub-btn" type="button">Unsubscribe me</button>
+  <p class="status" id="unsub-status" role="status"></p>
+</main>
+<script>
+  var params = new URLSearchParams(window.location.search);
+  var payload = params.get("p") || "";
+  var btn = document.getElementById("unsub-btn");
+  var status = document.getElementById("unsub-status");
+  if (!payload) {
+    btn.disabled = true;
+    status.textContent = "This link is incomplete - open the unsubscribe link from your email.";
+    status.className = "status error";
+  }
+  btn.addEventListener("click", async function () {
+    btn.disabled = true;
+    try {
+      var res = await fetch("/api/v1/unsubscribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ p: payload }),
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) {
+        status.textContent = data.message || "Could not unsubscribe. Try again later.";
+        status.className = "status error";
+        btn.disabled = false;
+        return;
+      }
+      document.getElementById("unsub-copy").textContent = "You have been unsubscribed.";
+      status.textContent = data.email ? data.email + " will no longer receive campaign email." : "";
+      status.className = "status ok";
+    } catch (err) {
+      status.textContent = "Could not reach the server. Check your connection and try again.";
+      status.className = "status error";
+      btn.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>`;
+
+export const PORTAL_PAGE_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Portal · Action CRM</title>
+<style>
+${STYLE}
+  .wrap { max-width: 560px; margin: 10vh auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 32px; }
+  h1 { font-size: 24px; margin: 0 0 8px; }
+  p { color: var(--muted); margin: 0 0 24px; }
+  .btn-row { display: flex; gap: 10px; margin-bottom: 24px; }
+  button { padding: 11px 18px; font-size: 15px; font-weight: 600; border: 0; border-radius: 8px; background: var(--primary); color: #fff; cursor: pointer; }
+  button.outline { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 18px; margin-bottom: 16px; }
+  .card h3 { margin: 0 0 10px; font-size: 17px; }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <h1>Customer Portal</h1>
+  <p>Welcome. Submit a new request or get in touch with your account team.</p>
+  <div class="btn-row">
+    <button class="outline" onclick="location.href='/portal/submit-lead'">New Lead</button>
+    <button class="outline" onclick="location.href='/portal/submit-contact'">Contact Us</button>
+  </div>
+  <div class="card">
+    <h3>Tenant header</h3>
+    <p id="portal-tenant">Loading&hellip;</p>
+  </div>
+</main>
+<script>
+  async function loadTenant() {
+    try {
+      var hdr = window.location.search.match(/[?&]tenant=([^&]+)/);
+      var name = hdr ? decodeURIComponent(hdr[1]) : "Demo Tenant";
+      var res = await fetch("/api/v1/portal/tenant?tenant=" + encodeURIComponent(name));
+      if (res.ok) {
+        var data = await res.json();
+        document.getElementById("portal-tenant").textContent = data.tenant.name;
+      } else {
+        document.getElementById("portal-tenant").textContent = "Tenant not found";
+      }
+    } catch (e) {
+      document.getElementById("portal-tenant").textContent = "Error loading tenant";
+    }
+  }
+  loadTenant();
+</script>
+</body>
+</html>`;
+
+export const PORTAL_SUBMIT_LEAD_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>New Lead · Portal</title>
+<style>
+${STYLE}
+  .wrap { max-width: 560px; margin: 10vh auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 32px; }
+  h1 { font-size: 24px; margin: 0 0 8px; }
+  p { color: var(--muted); margin: 0 0 20px; }
+  label { display: block; font-size: 13px; color: var(--ink-soft); margin-bottom: 4px; }
+  input, select, textarea { width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 6px; font-size: 14px; margin-bottom: 14px; box-sizing: border-box; }
+  button { width: 100%; padding: 12px; font-size: 16px; font-weight: 600; border: 0; border-radius: 8px; background: var(--primary); color: #fff; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: default; }
+  .status { min-height: 1.4em; color: var(--muted); margin-top: 14px; }
+  .status.ok { color: var(--ok); }
+  .status.error { color: var(--error); }
+  .back { display: inline-block; margin-bottom: 16px; color: var(--primary); text-decoration: none; font-size: 14px; }
+  .back:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <a class="back" href="/portal">Back to portal</a>
+  <h1>New Lead</h1>
+  <p>Tell us about your opportunity so a rep can follow up.</p>
+  <form id="lead-form">
+    <label>First name</label><input id="f-firstName" type="text" placeholder="First name" />
+    <label>Last name</label><input id="f-lastName" type="text" placeholder="Last name" />
+    <label>Company</label><input id="f-company" type="text" placeholder="Company" />
+    <label>Email</label><input id="f-email" type="email" placeholder="email@example.com" />
+    <label>Title</label><input id="f-title" type="text" placeholder="Job title" />
+    <label>Source</label><select id="f-source"><option value="website">Website</option><option value="referral">Referral</option><option value="event">Event</option><option value="other">Other</option></select>
+    <label>Description</label><textarea id="f-description" rows="3" placeholder="What are you looking for?"></textarea>
+    <button type="submit">Submit lead</button>
+  </form>
+  <p class="status" id="lead-status" role="status"></p>
+</main>
+<script>
+  var params = new URLSearchParams(window.location.search);
+  var tenant = params.get("tenant") || "Demo Tenant";
+  document.getElementById("lead-form").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    var btn = e.target.querySelector("button");
+    var status = document.getElementById("lead-status");
+    btn.disabled = true;
+    status.textContent = "";
+    try {
+      var res = await fetch("/api/v1/portal/leads?tenant=" + encodeURIComponent(tenant), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          firstName: document.getElementById("f-firstName").value,
+          lastName: document.getElementById("f-lastName").value,
+          company: document.getElementById("f-company").value,
+          email: document.getElementById("f-email").value,
+          title: document.getElementById("f-title").value,
+          source: document.getElementById("f-source").value,
+          description: document.getElementById("f-description").value,
+        }),
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) {
+        status.textContent = data.message || "Could not submit. Try again.";
+        status.className = "status error";
+        btn.disabled = false;
+        return;
+      }
+      status.textContent = "Thank you! Your lead has been submitted.";
+      status.className = "status ok";
+      e.target.reset();
+    } catch (err) {
+      status.textContent = "Could not reach the server. Check your connection.";
+      status.className = "status error";
+      btn.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>`;
+
+export const PORTAL_SUBMIT_CONTACT_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Contact Us · Portal</title>
+<style>
+${STYLE}
+  .wrap { max-width: 560px; margin: 10vh auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 32px; }
+  h1 { font-size: 24px; margin: 0 0 8px; }
+  p { color: var(--muted); margin: 0 0 20px; }
+  label { display: block; font-size: 13px; color: var(--ink-soft); margin-bottom: 4px; }
+  input, select, textarea { width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 6px; font-size: 14px; margin-bottom: 14px; box-sizing: border-box; }
+  button { width: 100%; padding: 12px; font-size: 16px; font-weight: 600; border: 0; border-radius: 8px; background: var(--primary); color: #fff; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: default; }
+  .status { min-height: 1.4em; color: var(--muted); margin-top: 14px; }
+  .status.ok { color: var(--ok); }
+  .status.error { color: var(--error); }
+  .back { display: inline-block; margin-bottom: 16px; color: var(--primary); text-decoration: none; font-size: 14px; }
+  .back:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <a class="back" href="/portal">Back to portal</a>
+  <h1>Contact Us</h1>
+  <p>Send a message to your account team.</p>
+  <form id="contact-form">
+    <label>First name</label><input id="f-firstName" type="text" placeholder="First name" />
+    <label>Last name</label><input id="f-lastName" type="text" placeholder="Last name" />
+    <label>Email</label><input id="f-email" type="email" placeholder="email@example.com" />
+    <label>Phone</label><input id="f-phone" type="tel" placeholder="Phone number" />
+    <label>Company</label><input id="f-company" type="text" placeholder="Company" />
+    <label>Title</label><input id="f-title" type="text" placeholder="Job title" />
+    <label>Message</label><textarea id="f-description" rows="4" placeholder="How can we help?"></textarea>
+    <button type="submit">Send message</button>
+  </form>
+  <p class="status" id="contact-status" role="status"></p>
+</main>
+<script>
+  var params = new URLSearchParams(window.location.search);
+  var tenant = params.get("tenant") || "Demo Tenant";
+  document.getElementById("contact-form").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    var btn = e.target.querySelector("button");
+    var status = document.getElementById("contact-status");
+    btn.disabled = true;
+    status.textContent = "";
+    try {
+      var res = await fetch("/api/v1/portal/contacts?tenant=" + encodeURIComponent(tenant), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          firstName: document.getElementById("f-firstName").value,
+          lastName: document.getElementById("f-lastName").value,
+          email: document.getElementById("f-email").value,
+          phone: document.getElementById("f-phone").value,
+          company: document.getElementById("f-company").value,
+          title: document.getElementById("f-title").value,
+          description: document.getElementById("f-description").value,
+        }),
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) {
+        status.textContent = data.message || "Could not send. Try again.";
+        status.className = "status error";
+        btn.disabled = false;
+        return;
+      }
+      status.textContent = "Thank you! Your message has been sent.";
+      status.className = "status ok";
+      e.target.reset();
+    } catch (err) {
+      status.textContent = "Could not reach the server. Check your connection.";
+      status.className = "status error";
+      btn.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>`;
+
 export const APP_PAGE_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -986,11 +1265,17 @@ ${STYLE}
       <button type="button" class="nav-btn" data-view="home">Home</button>
       <button type="button" class="nav-btn" data-view="dashboard">Dashboard</button>
       <button type="button" class="nav-btn" data-view="accounts">Accounts</button>
+      <button type="button" class="nav-btn" data-view="leads">Leads</button>
       <button type="button" class="nav-btn" data-view="inbox">Action inbox <span class="nav-badge" id="badge-inbox" hidden>0</span></button>
       <button type="button" class="nav-btn" data-view="approvals">Approvals <span class="nav-badge" id="badge-approvals" hidden>0</span></button>
       <button type="button" class="nav-btn" data-view="pipeline">Pipeline</button>
       <button type="button" class="nav-btn" data-view="orders">Orders</button>
+      <button type="button" class="nav-btn" data-view="quotes">Quotes</button>
       <button type="button" class="nav-btn" data-view="calls">Calls</button>
+      <button type="button" class="nav-btn" data-view="cases">Cases</button>
+      <button type="button" class="nav-btn" data-view="contracts">Contracts</button>
+      <button type="button" class="nav-btn" data-view="documents">Documents</button>
+      <button type="button" class="nav-btn" data-view="targets">Targets</button>
       <button type="button" class="nav-btn" data-view="campaigns">Campaigns</button>
       <button type="button" class="nav-btn" data-view="people">People</button>
       <button type="button" class="nav-btn" data-view="activity">Activity</button>
@@ -1582,6 +1867,7 @@ ${STYLE}
       <div class="field"><label for="rpt-entity">Entities</label>
         <select id="rpt-entity"><option value="deal">Deals</option><option value="account">Accounts</option><option value="person">People</option><option value="activity">Activities</option></select></div>
       <div class="field"><label for="rpt-group">Group by</label><select id="rpt-group"></select></div>
+      <div class="field"><label for="rpt-group2">Then group by (optional)</label><select id="rpt-group2"><option value="">None</option></select></div>
       <div class="field"><label for="rpt-filter-field">Filter field (optional)</label><select id="rpt-filter-field"><option value="">None</option></select></div>
       <div class="field"><label for="rpt-filter-op">Operator</label>
         <select id="rpt-filter-op"><option value="eq">Equals</option><option value="gte">At least</option><option value="lte">At most</option><option value="contains">Contains</option></select></div>
@@ -1589,6 +1875,7 @@ ${STYLE}
       <button type="button" id="rpt-build-btn" class="btn-primary">Build report</button>
       <div class="field"><label for="rpt-save-name">Save as</label><input id="rpt-save-name" type="text" placeholder="Report name"></div>
       <button type="button" id="rpt-save-btn" class="btn-secondary">Save report</button>
+      <button type="button" id="rpt-export-btn" class="btn-secondary">Export CSV</button>
       <p class="status" id="rpt-status" role="status"></p>
     </div>
     <table class="fields">
@@ -1596,6 +1883,7 @@ ${STYLE}
       <thead><tr><th scope="col">Group</th><th scope="col">Count</th><th scope="col">Total amount (USD)</th></tr></thead>
       <tbody id="rpt-results-body"><tr><td colspan="3">Build a report to see results.</td></tr></tbody>
     </table>
+    <div id="rpt-chart" aria-label="Report chart"></div>
     <h2>Saved reports</h2>
     <ul class="rows" id="saved-reports"></ul>
     <h2>Pipeline by stage</h2>
@@ -1869,6 +2157,8 @@ ${STYLE}
     </header>
     <section class="composer" id="campaign-create-form" hidden aria-label="Create campaign">
       <h2 style="margin-top:0">New campaign</h2>
+      <label for="camp-template">Start from template</label>
+      <select id="camp-template" class="stage-move"><option value="">(no template)</option></select>
       <label for="camp-name">Name</label>
       <input id="camp-name" type="text" placeholder="Q1 fleet upgrade offer" />
       <label for="camp-channel">Channel</label>
@@ -1885,6 +2175,7 @@ ${STYLE}
       <textarea id="camp-emails" style="min-height:90px"></textarea>
       <div class="actions">
         <button type="button" class="btn primary" id="camp-create-btn">Create campaign</button>
+        <button type="button" class="btn" id="camp-save-template">Save as template</button>
       </div>
       <p class="status" id="camp-create-status" role="status"></p>
     </section>
@@ -2000,7 +2291,7 @@ ${STYLE}
           <div class="record-head"><h2 id="campaign-recipients-title">Contact engagement</h2></div>
           <table class="fields accounts-table">
             <caption>Campaign recipients</caption>
-            <thead><tr><th scope="col">Contact</th><th scope="col">Account</th><th scope="col">Send status</th><th scope="col">Outcome</th><th scope="col">Last activity</th></tr></thead>
+            <thead><tr><th scope="col">Contact</th><th scope="col">Account</th><th scope="col">Send status</th><th scope="col">Outcome</th><th scope="col">Engagement</th><th scope="col">Last activity</th></tr></thead>
             <tbody id="campaign-recipients"></tbody>
           </table>
         </section>
@@ -2090,6 +2381,354 @@ ${STYLE}
         </section>
       </aside>
     </div>
+  </section>
+
+  <section class="view" id="view-cases" hidden>
+    <header class="page-head">
+      <div class="approvals-head-row">
+        <div>
+          <h1 tabindex="-1">Cases</h1>
+          <p class="page-sub">Customer support cases linked to accounts, with status and priority tracked on the record.</p>
+        </div>
+        <div class="dash-toolbar">
+          <button type="button" class="btn primary" id="case-new-btn">New case</button>
+        </div>
+      </div>
+    </header>
+    <section class="composer" id="case-create-form" hidden aria-label="Create case">
+      <h2 style="margin-top:0">New case</h2>
+      <label for="case-subject">Subject</label>
+      <input id="case-subject" type="text" />
+      <label for="case-description">Description</label>
+      <textarea id="case-description"></textarea>
+      <label for="case-account">Account (optional)</label>
+      <select id="case-account" class="stage-move"></select>
+      <label for="case-priority">Priority</label>
+      <select id="case-priority" class="stage-move">
+        <option value="low">Low</option><option value="medium" selected>Medium</option><option value="high">High</option><option value="urgent">Urgent</option>
+      </select>
+      <div class="actions">
+        <button type="button" class="btn primary" id="case-create-btn">Create case</button>
+        <button type="button" class="btn" id="case-create-cancel">Cancel</button>
+      </div>
+      <p class="status" id="case-create-status" role="status"></p>
+    </section>
+    <div class="toolbar-card">
+      <div class="tabs" role="tablist" aria-label="Case status filter" id="case-status-tabs">
+        <button type="button" role="tab" class="tab" data-case-status="" aria-selected="true">All</button>
+        <button type="button" role="tab" class="tab" data-case-status="new" aria-selected="false">New</button>
+        <button type="button" role="tab" class="tab" data-case-status="in_progress" aria-selected="false">In progress</button>
+        <button type="button" role="tab" class="tab" data-case-status="resolved" aria-selected="false">Resolved</button>
+        <button type="button" role="tab" class="tab" data-case-status="closed" aria-selected="false">Closed</button>
+      </div>
+      <input id="cases-search" class="toolbar-search" type="search" placeholder="Search subject or account…" aria-label="Search cases" />
+    </div>
+    <p class="status" id="cases-status" role="status">Loading cases…</p>
+    <table class="fields accounts-table">
+      <caption>Cases ledger</caption>
+      <thead><tr><th scope="col">Subject</th><th scope="col">Account</th><th scope="col">Priority</th><th scope="col">Status</th><th scope="col">Updated</th></tr></thead>
+      <tbody id="cases-tbody"></tbody>
+    </table>
+    <section class="record-card" id="case-detail" hidden aria-label="Case detail">
+      <div class="record-head"><h2 id="case-detail-title">–</h2><span class="home-caption" id="case-detail-account"></span></div>
+      <div class="brief-body">
+        <div class="form-grid">
+          <div><label for="case-detail-status-select">Status</label>
+            <select id="case-detail-status-select" class="stage-move">
+              <option value="new">New</option><option value="in_progress">In progress</option><option value="awaiting_customer">Awaiting customer</option><option value="resolved">Resolved</option><option value="closed">Closed</option>
+            </select></div>
+          <div><label for="case-detail-priority-select">Priority</label>
+            <select id="case-detail-priority-select" class="stage-move">
+              <option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="urgent">Urgent</option>
+            </select></div>
+        </div>
+        <label for="case-resolution">Resolution</label>
+        <textarea id="case-resolution"></textarea>
+        <div class="actions">
+          <button type="button" class="btn primary" id="case-save-btn">Save changes</button>
+          <button type="button" class="btn" id="case-close-detail">Close</button>
+        </div>
+        <p class="status" id="case-save-status" role="status"></p>
+        <h3>Field provenance</h3>
+        <table class="fields record-fields">
+          <caption>Case field values with provenance</caption>
+          <thead><tr><th scope="col">Field</th><th scope="col">Value</th><th scope="col">Source &amp; confidence</th></tr></thead>
+          <tbody id="case-detail-fields"></tbody>
+        </table>
+      </div>
+    </section>
+  </section>
+
+  <section class="view" id="view-leads" hidden>
+    <header class="page-head">
+      <div class="approvals-head-row">
+        <div>
+          <h1 tabindex="-1">Leads</h1>
+          <p class="page-sub">Unqualified contacts and companies captured from your channels. Converting a lead creates the account, contact, and optionally a deal.</p>
+        </div>
+        <div class="dash-toolbar">
+          <button type="button" class="btn primary" id="lead-new-btn">New lead</button>
+        </div>
+      </div>
+    </header>
+    <section class="composer" id="lead-create-form" hidden aria-label="Create lead">
+      <h2 style="margin-top:0">New lead</h2>
+      <div class="form-grid">
+        <div><label for="lead-first">First name</label><input id="lead-first" type="text" /></div>
+        <div><label for="lead-last">Last name</label><input id="lead-last" type="text" /></div>
+        <div><label for="lead-company">Company</label><input id="lead-company" type="text" /></div>
+        <div><label for="lead-email">Email</label><input id="lead-email" type="email" /></div>
+        <div><label for="lead-title">Title</label><input id="lead-title" type="text" /></div>
+        <div><label for="lead-source">Source</label><input id="lead-source" type="text" placeholder="Website, referral, event…" /></div>
+      </div>
+      <label for="lead-description">Notes</label>
+      <textarea id="lead-description"></textarea>
+      <div class="actions">
+        <button type="button" class="btn primary" id="lead-create-btn">Create lead</button>
+        <button type="button" class="btn" id="lead-create-cancel">Cancel</button>
+      </div>
+      <p class="status" id="lead-create-status" role="status"></p>
+    </section>
+    <div class="toolbar-card">
+      <div class="tabs" role="tablist" aria-label="Lead status filter" id="lead-status-tabs">
+        <button type="button" role="tab" class="tab" data-lead-status="" aria-selected="true">All</button>
+        <button type="button" role="tab" class="tab" data-lead-status="new" aria-selected="false">New</button>
+        <button type="button" role="tab" class="tab" data-lead-status="in_process" aria-selected="false">In process</button>
+        <button type="button" role="tab" class="tab" data-lead-status="converted" aria-selected="false">Converted</button>
+        <button type="button" role="tab" class="tab" data-lead-status="dead" aria-selected="false">Dead</button>
+      </div>
+      <input id="leads-search" class="toolbar-search" type="search" placeholder="Search name, company, or email…" aria-label="Search leads" />
+    </div>
+    <p class="status" id="leads-status" role="status">Loading leads…</p>
+    <table class="fields accounts-table">
+      <caption>Leads ledger</caption>
+      <thead><tr><th scope="col">Lead</th><th scope="col">Company</th><th scope="col">Email</th><th scope="col">Source</th><th scope="col">Status</th><th scope="col">Created</th></tr></thead>
+      <tbody id="leads-tbody"></tbody>
+    </table>
+    <section class="record-card" id="lead-detail" hidden aria-label="Lead detail">
+      <div class="record-head"><h2 id="lead-detail-title">–</h2><span class="home-caption" id="lead-detail-converted"></span></div>
+      <div class="brief-body">
+        <div class="form-grid">
+          <div><label for="lead-detail-status">Status</label>
+            <select id="lead-detail-status" class="stage-move">
+              <option value="new">New</option><option value="in_process">In process</option><option value="converted">Converted</option><option value="recycled">Recycled</option><option value="dead">Dead</option>
+            </select></div>
+          <div><label for="lead-detail-source">Source</label><input id="lead-detail-source" type="text" /></div>
+        </div>
+        <label for="lead-detail-description">Notes</label>
+        <textarea id="lead-detail-description"></textarea>
+        <div class="actions">
+          <button type="button" class="btn primary" id="lead-save-btn">Save changes</button>
+          <button type="button" class="btn" id="lead-convert-btn">Convert lead</button>
+          <button type="button" class="btn" id="lead-close-detail">Close</button>
+        </div>
+        <p class="status" id="lead-save-status" role="status"></p>
+        <h3>Field provenance</h3>
+        <table class="fields record-fields">
+          <caption>Lead field values with provenance</caption>
+          <thead><tr><th scope="col">Field</th><th scope="col">Value</th><th scope="col">Source &amp; confidence</th></tr></thead>
+          <tbody id="lead-detail-fields"></tbody>
+        </table>
+      </div>
+    </section>
+  </section>
+
+  <section class="view" id="view-contracts" hidden>
+    <header class="page-head">
+      <div class="approvals-head-row">
+        <div>
+          <h1 tabindex="-1">Contracts</h1>
+          <p class="page-sub">Customer contracts with value, term, and status tracked on the record.</p>
+        </div>
+        <div class="dash-toolbar"><button type="button" class="btn primary" id="contract-new-btn">New contract</button></div>
+      </div>
+    </header>
+    <section class="composer" id="contract-create-form" hidden aria-label="Create contract">
+      <h2 style="margin-top:0">New contract</h2>
+      <label for="contract-name">Contract name</label><input id="contract-name" type="text" />
+      <label for="contract-account">Account</label><select id="contract-account" class="stage-move"></select>
+      <label for="contract-value">Value (USD)</label><input id="contract-value" type="number" min="0" step="any" />
+      <div class="form-grid">
+        <div><label for="contract-start">Start date</label><input id="contract-start" type="date" /></div>
+        <div><label for="contract-end">End date</label><input id="contract-end" type="date" /></div>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn primary" id="contract-create-btn">Create contract</button>
+        <button type="button" class="btn" id="contract-create-cancel">Cancel</button>
+      </div>
+      <p class="status" id="contract-create-status" role="status"></p>
+    </section>
+    <div class="toolbar-card">
+      <div class="tabs" role="tablist" aria-label="Contract status filter" id="contract-tabs">
+        <button type="button" role="tab" class="tab" data-filter="" aria-selected="true">All</button>
+        <button type="button" role="tab" class="tab" data-filter="draft" aria-selected="false">Draft</button>
+        <button type="button" role="tab" class="tab" data-filter="active" aria-selected="false">Active</button>
+        <button type="button" role="tab" class="tab" data-filter="expiring" aria-selected="false">Expiring</button>
+        <button type="button" role="tab" class="tab" data-filter="expired" aria-selected="false">Expired</button>
+        <button type="button" role="tab" class="tab" data-filter="terminated" aria-selected="false">Terminated</button>
+      </div>
+      <input id="contracts-search" class="toolbar-search" type="search" placeholder="Search contract or account…" aria-label="Search contracts" />
+    </div>
+    <p class="status" id="contracts-status" role="status">Loading contracts…</p>
+    <table class="fields accounts-table">
+      <caption>Contracts ledger</caption>
+      <thead><tr><th scope="col">Contract</th><th scope="col">Account</th><th scope="col" class="num">Value</th><th scope="col">Term</th><th scope="col">Status</th></tr></thead>
+      <tbody id="contracts-tbody"></tbody>
+    </table>
+  </section>
+
+  <section class="view" id="view-documents" hidden>
+    <header class="page-head">
+      <div class="approvals-head-row">
+        <div>
+          <h1 tabindex="-1">Documents</h1>
+          <p class="page-sub">Proposals, contracts, security packets, and SOWs linked to accounts and deals - metadata and links, with provenance.</p>
+        </div>
+        <div class="dash-toolbar"><button type="button" class="btn primary" id="document-new-btn">New document</button></div>
+      </div>
+    </header>
+    <section class="composer" id="document-create-form" hidden aria-label="Create document">
+      <h2 style="margin-top:0">New document</h2>
+      <label for="document-title">Title</label><input id="document-title" type="text" />
+      <label for="document-kind">Kind</label>
+      <select id="document-kind" class="stage-move">
+        <option value="proposal">Proposal</option><option value="contract">Contract</option><option value="security">Security packet</option><option value="sow">SOW</option><option value="invoice">Invoice</option><option value="other">Other</option>
+      </select>
+      <label for="document-account">Account (optional)</label><select id="document-account" class="stage-move"></select>
+      <label for="document-url">Link (optional)</label><input id="document-url" type="url" placeholder="https://…" />
+      <label for="document-notes">Notes</label><textarea id="document-notes"></textarea>
+      <div class="actions">
+        <button type="button" class="btn primary" id="document-create-btn">Create document</button>
+        <button type="button" class="btn" id="document-create-cancel">Cancel</button>
+      </div>
+      <p class="status" id="document-create-status" role="status"></p>
+    </section>
+    <div class="toolbar-card">
+      <div class="tabs" role="tablist" aria-label="Document kind filter" id="document-tabs">
+        <button type="button" role="tab" class="tab" data-filter="" aria-selected="true">All</button>
+        <button type="button" role="tab" class="tab" data-filter="proposal" aria-selected="false">Proposals</button>
+        <button type="button" role="tab" class="tab" data-filter="contract" aria-selected="false">Contracts</button>
+        <button type="button" role="tab" class="tab" data-filter="security" aria-selected="false">Security</button>
+        <button type="button" role="tab" class="tab" data-filter="sow" aria-selected="false">SOWs</button>
+      </div>
+      <input id="documents-search" class="toolbar-search" type="search" placeholder="Search title or account…" aria-label="Search documents" />
+    </div>
+    <p class="status" id="documents-status" role="status">Loading documents…</p>
+    <table class="fields accounts-table">
+      <caption>Documents ledger</caption>
+      <thead><tr><th scope="col">Document</th><th scope="col">Account</th><th scope="col">Kind</th><th scope="col">Link</th><th scope="col">Status</th></tr></thead>
+      <tbody id="documents-tbody"></tbody>
+    </table>
+  </section>
+
+  <section class="view" id="view-targets" hidden>
+    <header class="page-head">
+      <div class="approvals-head-row">
+        <div>
+          <h1 tabindex="-1">Targets</h1>
+          <p class="page-sub">Prospect companies and people to work before they become leads. Converting a target captures it as a lead.</p>
+        </div>
+        <div class="dash-toolbar"><button type="button" class="btn primary" id="target-new-btn">New target</button></div>
+      </div>
+    </header>
+    <section class="composer" id="target-create-form" hidden aria-label="Create target">
+      <h2 style="margin-top:0">New target</h2>
+      <div class="form-grid">
+        <div><label for="target-first">First name</label><input id="target-first" type="text" /></div>
+        <div><label for="target-last">Last name</label><input id="target-last" type="text" /></div>
+        <div><label for="target-company">Company</label><input id="target-company" type="text" /></div>
+        <div><label for="target-email">Email</label><input id="target-email" type="email" /></div>
+        <div><label for="target-title">Title</label><input id="target-title" type="text" /></div>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn primary" id="target-create-btn">Create target</button>
+        <button type="button" class="btn" id="target-create-cancel">Cancel</button>
+      </div>
+      <p class="status" id="target-create-status" role="status"></p>
+    </section>
+    <div class="toolbar-card">
+      <div class="tabs" role="tablist" aria-label="Target status filter" id="target-tabs">
+        <button type="button" role="tab" class="tab" data-filter="" aria-selected="true">All</button>
+        <button type="button" role="tab" class="tab" data-filter="new" aria-selected="false">New</button>
+        <button type="button" role="tab" class="tab" data-filter="contacted" aria-selected="false">Contacted</button>
+        <button type="button" role="tab" class="tab" data-filter="converted" aria-selected="false">Converted</button>
+        <button type="button" role="tab" class="tab" data-filter="dead" aria-selected="false">Dead</button>
+      </div>
+      <input id="targets-search" class="toolbar-search" type="search" placeholder="Search name, company, or email…" aria-label="Search targets" />
+    </div>
+    <p class="status" id="targets-status" role="status">Loading targets…</p>
+    <table class="fields accounts-table">
+      <caption>Targets ledger</caption>
+      <thead><tr><th scope="col">Target</th><th scope="col">Company</th><th scope="col">Email</th><th scope="col">Status</th><th scope="col" class="right">Action</th></tr></thead>
+      <tbody id="targets-tbody"></tbody>
+    </table>
+  </section>
+
+  <section class="view" id="view-quotes" hidden>
+    <header class="page-head">
+      <div class="approvals-head-row">
+        <div>
+          <h1 tabindex="-1">Quotes</h1>
+          <p class="page-sub">Priced quotes from the catalog with a review lifecycle and approval routing.</p>
+        </div>
+        <div class="dash-toolbar"><button type="button" class="btn primary" id="quote-new-btn">New quote</button></div>
+      </div>
+    </header>
+    <section class="composer" id="quote-create-form" hidden aria-label="Create quote">
+      <h2 style="margin-top:0">New quote</h2>
+      <label for="quote-account">Account (optional)</label><select id="quote-account" class="stage-move"></select>
+      <label for="quote-deal">Deal (optional)</label><select id="quote-deal" class="stage-move"></select>
+      <label for="quote-product">Product</label><select id="quote-product" class="stage-move"></select>
+      <label for="quote-qty">Quantity</label><input id="quote-qty" type="number" min="1" step="1" value="1" />
+      <div class="actions"><button type="button" class="btn" id="quote-add-line">Add line</button></div>
+      <ul class="rows" id="quote-lines"></ul>
+      <div class="form-grid">
+        <div><label for="quote-discount">Discount %</label><input id="quote-discount" type="number" min="0" max="100" step="any" value="0" /></div>
+        <div><label for="quote-valid">Valid until</label><input id="quote-valid" type="date" /></div>
+      </div>
+      <p class="hint" id="quote-total">Total: $0</p>
+      <div class="actions"><button type="button" class="btn primary" id="quote-create-btn">Create quote</button></div>
+      <p class="status" id="quote-create-status" role="status"></p>
+    </section>
+    <div class="toolbar-card">
+      <div class="tabs" role="tablist" aria-label="Quote status filter" id="quote-tabs">
+        <button type="button" role="tab" class="tab" data-filter="" aria-selected="true">All</button>
+        <button type="button" role="tab" class="tab" data-filter="draft" aria-selected="false">Draft</button>
+        <button type="button" role="tab" class="tab" data-filter="in_review" aria-selected="false">In review</button>
+        <button type="button" role="tab" class="tab" data-filter="approved" aria-selected="false">Approved</button>
+        <button type="button" role="tab" class="tab" data-filter="sent" aria-selected="false">Sent</button>
+        <button type="button" role="tab" class="tab" data-filter="accepted" aria-selected="false">Accepted</button>
+      </div>
+      <input id="quotes-search" class="toolbar-search" type="search" placeholder="Search quote, account, or deal…" aria-label="Search quotes" />
+    </div>
+    <p class="status" id="quotes-status" role="status">Loading quotes…</p>
+    <table class="fields accounts-table">
+      <caption>Quotes ledger</caption>
+      <thead><tr><th scope="col">Quote</th><th scope="col">Account &amp; deal</th><th scope="col" class="num">Total</th><th scope="col" class="num">Discount</th><th scope="col">Valid until</th><th scope="col">Status</th></tr></thead>
+      <tbody id="quotes-tbody"></tbody>
+    </table>
+    <section class="record-card" id="quote-detail" hidden aria-label="Quote detail">
+      <div class="record-head"><h2 id="quote-detail-title">–</h2><span class="home-caption" id="quote-detail-status"></span></div>
+      <div class="brief-body">
+        <p class="acct-meta" id="quote-detail-meta"></p>
+        <table class="fields accounts-table">
+          <caption>Line items</caption>
+          <thead><tr><th scope="col">Product</th><th scope="col" class="num">Qty</th><th scope="col" class="num">Unit price</th><th scope="col" class="num">Line total</th></tr></thead>
+          <tbody id="quote-detail-lines"></tbody>
+        </table>
+        <dl class="signal-list" id="quote-detail-totals"></dl>
+        <div class="form-grid">
+          <div><label for="quote-detail-status-select">Move to status</label><select id="quote-detail-status-select" class="stage-move"></select></div>
+          <div><label for="quote-detail-discount">Discount %</label><input id="quote-detail-discount" type="number" min="0" max="100" step="any" /></div>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn primary" id="quote-update-btn">Save changes</button>
+          <button type="button" class="btn" id="quote-submit-btn">Submit for approval</button>
+          <button type="button" class="btn" id="quote-close-detail">Close</button>
+        </div>
+        <p class="status" id="quote-detail-msg" role="status"></p>
+      </div>
+    </section>
   </section>
 
   <section class="view" id="view-accounts" hidden>
@@ -2763,6 +3402,44 @@ ${STYLE}
       </div>
       <p class="setting-status" id="locale-status" role="status"></p>
     </section>
+    <section id="workflow-settings">
+      <h2>Workflow builder</h2>
+      <p class="hint" style="margin-bottom:8px">Tenant rules evaluated by the inbox engine: when an entity field matches, the action is suggested with your reason text on the next refresh.</p>
+      <div class="form-grid">
+        <div><label for="wf-name">Rule name</label><input id="wf-name" type="text" placeholder="Renewal in 60 days" /></div>
+        <div><label for="wf-entity">Entity type</label><select id="wf-entity" class="stage-move"><option value="deal">Deal</option><option value="account">Account</option><option value="person">Person</option><option value="activity">Activity</option></select></div>
+        <div><label for="wf-field">Field</label><input id="wf-field" type="text" placeholder="renewalDate" /></div>
+        <div><label for="wf-op">Condition</label>
+          <select id="wf-op" class="stage-move">
+            <option value="within_days">within days</option>
+            <option value="equals">equals</option>
+            <option value="not_equals">does not equal</option>
+            <option value="contains">contains</option>
+            <option value="gte">at least</option>
+            <option value="lte">at most</option>
+            <option value="missing">is missing</option>
+          </select></div>
+        <div><label for="wf-value">Value</label><input id="wf-value" type="text" placeholder="60 or high" /></div>
+        <div><label for="wf-schedule">Schedule</label><select id="wf-schedule" class="stage-move"><option value="none">none (inbox only)</option><option value="daily">daily scheduled</option><option value="weekly">weekly scheduled</option></select></div>
+        <div><label for="wf-action">Suggest action</label>
+          <select id="wf-action" class="stage-move">
+            <option value="follow_up">Follow up</option>
+            <option value="escalate_risk">Escalate risk</option>
+            <option value="renewal_quote">Renewal quote</option>
+            <option value="churn_save">Churn save</option>
+            <option value="share_pricing">Share pricing</option>
+            <option value="book_meeting">Book meeting</option>
+          </select></div>
+        <div><label for="wf-reason">Reason shown to the rep</label><input id="wf-reason" type="text" placeholder="Renewal window is open" /></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="wf-create-btn">Add rule</button></div>
+      <p class="setting-status" id="wf-status" role="status"></p>
+      <table class="fields accounts-table">
+        <caption>Workflow rules</caption>
+        <thead><tr><th scope="col">Rule</th><th scope="col">Entity</th><th scope="col">Condition</th><th scope="col">Schedule</th><th scope="col">Suggests</th><th scope="col">Enabled</th><th scope="col" class="right">Action</th></tr></thead>
+        <tbody id="wf-rows"></tbody>
+      </table>
+    </section>
     <section id="deal-desk-settings">
       <h2>Deal Desk &amp; Approvals</h2>
       <p class="hint" style="margin-bottom:8px">Discount bands, approval routing, and renewal watch settings for this workspace. Bands follow the workspace policy engine; changes apply to new quote and discount actions.</p>
@@ -2942,8 +3619,8 @@ ${STYLE}
     return wrap;
   }
 
-  var VIEWS = ["home", "dashboard", "accounts", "account", "deal", "simulator", "warroom", "inbox", "approvals", "pipeline", "orders", "calls", "campaigns", "campaign", "people", "activity", "audit", "reports", "help", "settings", "notfound"];
-  var VIEW_TITLES = { home: "Home", dashboard: "Dashboard", accounts: "Accounts", account: "Account record", deal: "Deal detail", simulator: "Deal Desk Simulator", warroom: "Renewal War Room", inbox: "Action inbox", approvals: "Approvals", pipeline: "Pipeline", people: "People", activity: "Activity", help: "Help", settings: "Settings", orders: "Orders", calls: "Calls", campaigns: "Campaigns", campaign: "Campaign detail", audit: "Audit log", reports: "Reports", notfound: "Not found" };
+  var VIEWS = ["home", "dashboard", "accounts", "account", "deal", "simulator", "warroom", "inbox", "cases", "leads", "contracts", "documents", "targets", "quotes", "approvals", "pipeline", "orders", "calls", "campaigns", "campaign", "people", "activity", "audit", "reports", "help", "settings", "notfound"];
+  var VIEW_TITLES = { home: "Home", dashboard: "Dashboard", accounts: "Accounts", account: "Account record", deal: "Deal detail", simulator: "Deal Desk Simulator", warroom: "Renewal War Room", cases: "Cases", leads: "Leads", contracts: "Contracts", documents: "Documents", targets: "Targets", quotes: "Quotes", inbox: "Action inbox", approvals: "Approvals", pipeline: "Pipeline", people: "People", activity: "Activity", help: "Help", settings: "Settings", orders: "Orders", calls: "Calls", campaigns: "Campaigns", campaign: "Campaign detail", audit: "Audit log", reports: "Reports", notfound: "Not found" };
   function showView(name) {
     VIEWS.forEach(function (v) {
       document.getElementById("view-" + v).hidden = v !== name;
@@ -6251,6 +6928,8 @@ ${STYLE}
       .map((f) => '<option value="' + f + '">' + f + "</option>")
       .join("");
     document.getElementById("rpt-group").innerHTML = opts;
+    document.getElementById("rpt-group2").innerHTML =
+      '<option value="">None</option>' + opts;
     document.getElementById("rpt-filter-field").innerHTML =
       '<option value="">None</option>' + opts;
   }
@@ -6259,6 +6938,8 @@ ${STYLE}
       entity: document.getElementById("rpt-entity").value,
       groupBy: document.getElementById("rpt-group").value,
     };
+    const g2 = document.getElementById("rpt-group2").value;
+    if (g2 && g2 !== def.groupBy) def.groupBy2 = g2;
     const ff = document.getElementById("rpt-filter-field").value;
     if (ff) {
       def.filterField = ff;
@@ -6270,6 +6951,7 @@ ${STYLE}
     }
     return def;
   }
+  var lastReportRows = [];
   async function runReportBuild(def) {
     const status = document.getElementById("rpt-status");
     try {
@@ -6296,6 +6978,14 @@ ${STYLE}
           .join("");
       }
       status.textContent = res.rows.length + " groups";
+      lastReportRows = res.rows || [];
+      const chart = document.getElementById("rpt-chart");
+      chart.innerHTML = "";
+      if (lastReportRows.length) {
+        chart.appendChild(barRows(lastReportRows.slice(0, 20).map(function (r) {
+          return { label: r.group, value: r.count, text: r.count + " · " + fmtMoney(r.sumAmountUsd) };
+        })));
+      }
     } catch (e) {
       status.textContent = "Could not build report: " + e.message;
     }
@@ -6756,6 +7446,13 @@ ${STYLE}
   document
     .getElementById("rpt-build-btn")
     .addEventListener("click", () => runReportBuild(currentReportDefinition()));
+  document.getElementById("rpt-export-btn").addEventListener("click", function () {
+    var lines = ["Group,Count,Total amount (USD)"];
+    lastReportRows.forEach(function (r) {
+      lines.push([csvCell(r.group), csvCell(r.count), csvCell(r.sumAmountUsd)].join(","));
+    });
+    downloadCsv("report.csv", lines);
+  });
   document.getElementById("rpt-save-btn").addEventListener("click", async () => {
     const status = document.getElementById("rpt-status");
     const name = document.getElementById("rpt-save-name").value.trim();
@@ -6787,6 +7484,7 @@ ${STYLE}
       document.getElementById("rpt-entity").value = d.entity;
       syncReportFields(d.entity);
       document.getElementById("rpt-group").value = d.groupBy;
+      document.getElementById("rpt-group2").value = d.groupBy2 || "";
       document.getElementById("rpt-filter-field").value = d.filterField || "";
       if (d.filterOp) document.getElementById("rpt-filter-op").value = d.filterOp;
       document.getElementById("rpt-filter-value").value =
@@ -8101,7 +8799,63 @@ ${STYLE}
   document.getElementById("camp-new-btn").addEventListener("click", function () {
     var f = document.getElementById("campaign-create-form");
     f.hidden = !f.hidden;
-    if (!f.hidden) document.getElementById("camp-name").focus();
+    if (!f.hidden) {
+      loadCampaignTemplates();
+      document.getElementById("camp-name").focus();
+    }
+  });
+  var campaignTemplates = [];
+  async function loadCampaignTemplates() {
+    try {
+      var data = await api("/api/v1/email-templates");
+      campaignTemplates = data.templates || [];
+      var select = document.getElementById("camp-template");
+      var current = select.value;
+      select.innerHTML = "";
+      var none = document.createElement("option");
+      none.value = "";
+      none.textContent = "(no template)";
+      select.appendChild(none);
+      campaignTemplates.forEach(function (t) {
+        var opt = document.createElement("option");
+        opt.value = t.id;
+        opt.textContent = t.name;
+        select.appendChild(opt);
+      });
+      select.value = current;
+    } catch (e) { /* templates are optional */ }
+  }
+  document.getElementById("camp-template").addEventListener("change", function () {
+    var id = document.getElementById("camp-template").value;
+    var tpl = null;
+    campaignTemplates.forEach(function (t) { if (t.id === id) tpl = t; });
+    if (!tpl) return;
+    document.getElementById("camp-subject").value = tpl.subject;
+    document.getElementById("camp-body").value = tpl.bodyText;
+  });
+  document.getElementById("camp-save-template").addEventListener("click", async function () {
+    var status = document.getElementById("camp-create-status");
+    var name = document.getElementById("camp-name").value.trim() || document.getElementById("camp-subject").value.trim();
+    var subject = document.getElementById("camp-subject").value.trim();
+    var bodyText = document.getElementById("camp-body").value;
+    if (!name || !subject || !bodyText.trim()) {
+      status.className = "status error";
+      status.textContent = "Fill the campaign name, subject, and message first.";
+      return;
+    }
+    try {
+      await api("/api/v1/email-templates", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name, subject: subject, bodyText: bodyText }),
+      });
+      status.className = "status ok";
+      status.textContent = "Template saved.";
+      loadCampaignTemplates();
+    } catch (err) {
+      status.className = "status error";
+      status.textContent = "Could not save template: " + err.message;
+    }
   });
   document.getElementById("campaign-search").addEventListener("input", function () {
     campaignsFilter.q = document.getElementById("campaign-search").value.trim().toLowerCase();
@@ -8184,7 +8938,7 @@ ${STYLE}
       if (!data.recipients.length) {
         var emptyTr = document.createElement("tr");
         var emptyTd = el("td", null, "No recipients recorded.");
-        emptyTd.colSpan = 5;
+        emptyTd.colSpan = 6;
         emptyTr.appendChild(emptyTd);
         tbody.appendChild(emptyTr);
       }
@@ -8206,6 +8960,7 @@ ${STYLE}
         tr.appendChild(accountTd);
         tr.appendChild(el("td", null, rec.actionStatus ? capitalize(statusLabel(rec.actionStatus)) : "No action"));
         tr.appendChild(el("td", null, rec.outcome ? capitalize(statusLabel(rec.outcome)) : "–"));
+        tr.appendChild(el("td", null, rec.engagement ? capitalize(statusLabel(rec.engagement)) : "–"));
         tr.appendChild(el("td", "acct-meta", rec.executedAt ? fmtWhen(rec.executedAt) : "–"));
         tbody.appendChild(tr);
       });
@@ -8236,6 +8991,12 @@ ${STYLE}
         row.appendChild(el("dd", null, value));
         guardrails.appendChild(row);
       }
+      var engagement = data.engagement || {};
+      grow("Opened", String(engagement.opened || 0));
+      grow("Clicked", String(engagement.clicked || 0));
+      grow("Replied", String(engagement.replied || 0));
+      grow("Bounced", String(engagement.bounced || 0));
+      grow("Unsubscribed", String(engagement.unsubscribed || 0));
       grow("Approval", data.guardrails.needsApproval ? "Requires approver" : "Cleared");
       grow("Queued sends", String(data.guardrails.pending));
       grow("Attribution model", data.guardrails.attributionModel);
@@ -8552,6 +9313,967 @@ ${STYLE}
     dispatchPlay(warData.renewals.filter(function (r) { return r.status === "At Risk"; }));
   });
 
+  // ---- Cases --------------------------------------------------------------------
+  var casesPage = { offset: 0, limit: 50, total: 0, status: "", q: "" };
+  var selectedCaseId = null;
+  async function loadCases(reset) {
+    if (reset) casesPage.offset = 0;
+    var status = document.getElementById("cases-status");
+    var tbody = document.getElementById("cases-tbody");
+    tbody.innerHTML = "";
+    status.className = "status";
+    status.hidden = false;
+    status.textContent = "Loading cases…";
+    try {
+      var path = "/api/v1/cases?limit=" + casesPage.limit + "&offset=" + casesPage.offset
+        + (casesPage.status ? "&status=" + encodeURIComponent(casesPage.status) : "")
+        + (casesPage.q ? "&q=" + encodeURIComponent(casesPage.q) : "");
+      var data = await api(path);
+      var caseItems = data.cases || [];
+      casesPage.total = data.total || 0;
+      status.hidden = caseItems.length > 0;
+      status.textContent = caseItems.length ? "" : "No cases yet. Create one with New case.";
+      caseItems.forEach(function (c) {
+        var tr = document.createElement("tr");
+        tr.className = "war-row" + (selectedCaseId === c.id ? " selected" : "");
+        var subjectTd = document.createElement("td");
+        var subjectBtn = el("button", "deal-link", c.subject);
+        subjectBtn.type = "button";
+        subjectBtn.addEventListener("click", function (event) {
+          event.stopPropagation();
+          openCase(c.id);
+        });
+        subjectTd.appendChild(subjectBtn);
+        tr.appendChild(subjectTd);
+        tr.appendChild(el("td", null, c.accountName || "–"));
+        var priorityTd = document.createElement("td");
+        priorityTd.appendChild(el("span", "deal-badge" + (c.priority === "urgent" ? " risk" : c.priority === "high" ? " warn" : ""), capitalize(c.priority)));
+        tr.appendChild(priorityTd);
+        tr.appendChild(el("td", null, capitalize(statusLabel(c.status))));
+        tr.appendChild(el("td", "acct-meta", fmtWhen(c.updatedAt)));
+        tr.addEventListener("click", function () { openCase(c.id); });
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      status.textContent = "Could not load cases. " + err.message;
+      status.className = "status error";
+    }
+  }
+  async function openCase(id) {
+    selectedCaseId = id;
+    var detail = document.getElementById("case-detail");
+    detail.hidden = false;
+    try {
+      var data = await api("/api/v1/cases/" + encodeURIComponent(id));
+      var fmap = {};
+      (data.fields || []).forEach(function (f) { fmap[f.field] = f.value; });
+      document.getElementById("case-detail-title").textContent = fmap.subject || data.entity.name || "Case";
+      document.getElementById("case-detail-account").textContent = data.account ? data.account.name : "No account";
+      document.getElementById("case-detail-status-select").value = fmap.status || "new";
+      document.getElementById("case-detail-priority-select").value = fmap.priority || "medium";
+      document.getElementById("case-resolution").value = fmap.resolution || "";
+      var tbody = document.getElementById("case-detail-fields");
+      tbody.innerHTML = "";
+      (data.fields || []).forEach(function (f) { renderFieldRow(f, tbody); });
+      loadCases();
+    } catch (err) {
+      detail.hidden = true;
+    }
+  }
+  document.getElementById("case-new-btn").addEventListener("click", async function () {
+    var form = document.getElementById("case-create-form");
+    form.hidden = !form.hidden;
+    if (form.hidden) return;
+    document.getElementById("case-subject").focus();
+    var select = document.getElementById("case-account");
+    if (select.options.length === 0) {
+      try {
+        var accountsData = await api("/api/v1/accounts?limit=200&offset=0");
+        var none = document.createElement("option");
+        none.value = "";
+        none.textContent = "(no linked account)";
+        select.appendChild(none);
+        (accountsData.accounts || []).forEach(function (a) {
+          var opt = document.createElement("option");
+          opt.value = a.id;
+          opt.textContent = a.name || a.id;
+          select.appendChild(opt);
+        });
+      } catch (e) { /* account list is optional */ }
+    }
+  });
+  document.getElementById("case-create-cancel").addEventListener("click", function () {
+    document.getElementById("case-create-form").hidden = true;
+  });
+  document.getElementById("case-create-btn").addEventListener("click", async function () {
+    var status = document.getElementById("case-create-status");
+    var subject = document.getElementById("case-subject").value.trim();
+    if (!subject) {
+      status.className = "status error";
+      status.textContent = "Add a subject first.";
+      return;
+    }
+    try {
+      await api("/api/v1/cases", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          subject: subject,
+          description: document.getElementById("case-description").value.trim() || undefined,
+          accountId: document.getElementById("case-account").value || undefined,
+          priority: document.getElementById("case-priority").value,
+        }),
+      });
+      status.className = "status ok";
+      status.textContent = "Case created.";
+      document.getElementById("case-subject").value = "";
+      document.getElementById("case-description").value = "";
+      document.getElementById("case-create-form").hidden = true;
+      loadCases(true);
+    } catch (err) {
+      status.className = "status error";
+      status.textContent = "Could not create case: " + err.message;
+    }
+  });
+  document.getElementById("case-save-btn").addEventListener("click", async function () {
+    if (!selectedCaseId) return;
+    var status = document.getElementById("case-save-status");
+    try {
+      await api("/api/v1/cases/" + encodeURIComponent(selectedCaseId), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          status: document.getElementById("case-detail-status-select").value,
+          priority: document.getElementById("case-detail-priority-select").value,
+          resolution: document.getElementById("case-resolution").value,
+        }),
+      });
+      status.className = "status ok";
+      status.textContent = "Case updated.";
+      openCase(selectedCaseId);
+    } catch (err) {
+      status.className = "status error";
+      status.textContent = "Could not save: " + err.message;
+    }
+  });
+  document.getElementById("case-close-detail").addEventListener("click", function () {
+    selectedCaseId = null;
+    document.getElementById("case-detail").hidden = true;
+    loadCases();
+  });
+  document.querySelectorAll("#case-status-tabs .tab").forEach(function (tab) {
+    tab.addEventListener("click", function () {
+      casesPage.status = tab.getAttribute("data-case-status") || "";
+      document.querySelectorAll("#case-status-tabs .tab").forEach(function (t) {
+        t.setAttribute("aria-selected", t === tab ? "true" : "false");
+      });
+      loadCases(true);
+    });
+  });
+  document.getElementById("cases-search").addEventListener("input", function () {
+    clearTimeout(casesPage.timer);
+    var value = document.getElementById("cases-search").value;
+    casesPage.timer = setTimeout(function () {
+      casesPage.q = value.trim();
+      loadCases(true);
+    }, 250);
+  });
+
+  // ---- Leads --------------------------------------------------------------------
+  var leadsPage = { offset: 0, limit: 50, total: 0, status: "", q: "" };
+  var selectedLeadId = null;
+  async function loadLeads(reset) {
+    if (reset) leadsPage.offset = 0;
+    var status = document.getElementById("leads-status");
+    var tbody = document.getElementById("leads-tbody");
+    tbody.innerHTML = "";
+    status.className = "status";
+    status.hidden = false;
+    status.textContent = "Loading leads…";
+    try {
+      var path = "/api/v1/leads?limit=" + leadsPage.limit + "&offset=" + leadsPage.offset
+        + (leadsPage.status ? "&status=" + encodeURIComponent(leadsPage.status) : "")
+        + (leadsPage.q ? "&q=" + encodeURIComponent(leadsPage.q) : "");
+      var data = await api(path);
+      var leadItems = data.leads || [];
+      leadsPage.total = data.total || 0;
+      status.hidden = leadItems.length > 0;
+      status.textContent = leadItems.length ? "" : "No leads yet. Capture one with New lead.";
+      leadItems.forEach(function (l) {
+        var tr = document.createElement("tr");
+        tr.className = "war-row" + (selectedLeadId === l.id ? " selected" : "");
+        var leadTd = document.createElement("td");
+        var leadBtn = el("button", "deal-link", l.name);
+        leadBtn.type = "button";
+        leadBtn.addEventListener("click", function (event) {
+          event.stopPropagation();
+          openLead(l.id);
+        });
+        leadTd.appendChild(leadBtn);
+        if (l.title) leadTd.appendChild(el("div", "acct-meta", l.title));
+        tr.appendChild(leadTd);
+        tr.appendChild(el("td", null, l.company || "–"));
+        tr.appendChild(el("td", "acct-meta", l.email || "–"));
+        tr.appendChild(el("td", null, l.source || "–"));
+        tr.appendChild(el("td", null, capitalize(statusLabel(l.status))));
+        tr.appendChild(el("td", "acct-meta", fmtDate(l.createdAt)));
+        tr.addEventListener("click", function () { openLead(l.id); });
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      status.textContent = "Could not load leads. " + err.message;
+      status.className = "status error";
+    }
+  }
+  async function openLead(id) {
+    selectedLeadId = id;
+    var detail = document.getElementById("lead-detail");
+    detail.hidden = false;
+    try {
+      var data = await api("/api/v1/leads/" + encodeURIComponent(id));
+      var fmap = {};
+      (data.fields || []).forEach(function (f) { fmap[f.field] = f.value; });
+      document.getElementById("lead-detail-title").textContent = data.entity.name || "Lead";
+      document.getElementById("lead-detail-converted").textContent = data.convertedAccount ? "Converted to " + (data.convertedAccount.name || "account") : "";
+      document.getElementById("lead-detail-status").value = fmap.status || "new";
+      document.getElementById("lead-detail-source").value = fmap.source || "";
+      document.getElementById("lead-detail-description").value = fmap.description || "";
+      var convertBtn = document.getElementById("lead-convert-btn");
+      convertBtn.disabled = fmap.status === "converted";
+      var tbody = document.getElementById("lead-detail-fields");
+      tbody.innerHTML = "";
+      (data.fields || []).forEach(function (f) { renderFieldRow(f, tbody); });
+      loadLeads();
+    } catch (err) {
+      detail.hidden = true;
+    }
+  }
+  document.getElementById("lead-new-btn").addEventListener("click", function () {
+    var form = document.getElementById("lead-create-form");
+    form.hidden = !form.hidden;
+    if (!form.hidden) document.getElementById("lead-first").focus();
+  });
+  document.getElementById("lead-create-cancel").addEventListener("click", function () {
+    document.getElementById("lead-create-form").hidden = true;
+  });
+  document.getElementById("lead-create-btn").addEventListener("click", async function () {
+    var status = document.getElementById("lead-create-status");
+    var payload = {
+      firstName: document.getElementById("lead-first").value.trim() || undefined,
+      lastName: document.getElementById("lead-last").value.trim() || undefined,
+      company: document.getElementById("lead-company").value.trim() || undefined,
+      email: document.getElementById("lead-email").value.trim() || undefined,
+      title: document.getElementById("lead-title").value.trim() || undefined,
+      source: document.getElementById("lead-source").value.trim() || undefined,
+      description: document.getElementById("lead-description").value.trim() || undefined,
+    };
+    if (!payload.firstName && !payload.lastName && !payload.company) {
+      status.className = "status error";
+      status.textContent = "Add a name or company first.";
+      return;
+    }
+    try {
+      await api("/api/v1/leads", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      status.className = "status ok";
+      status.textContent = "Lead captured.";
+      ["lead-first", "lead-last", "lead-company", "lead-email", "lead-title", "lead-source", "lead-description"].forEach(function (id) {
+        document.getElementById(id).value = "";
+      });
+      document.getElementById("lead-create-form").hidden = true;
+      loadLeads(true);
+    } catch (err) {
+      status.className = "status error";
+      status.textContent = "Could not create lead: " + err.message;
+    }
+  });
+  document.getElementById("lead-save-btn").addEventListener("click", async function () {
+    if (!selectedLeadId) return;
+    var status = document.getElementById("lead-save-status");
+    try {
+      await api("/api/v1/leads/" + encodeURIComponent(selectedLeadId), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          status: document.getElementById("lead-detail-status").value,
+          source: document.getElementById("lead-detail-source").value,
+          description: document.getElementById("lead-detail-description").value,
+        }),
+      });
+      status.className = "status ok";
+      status.textContent = "Lead updated.";
+      openLead(selectedLeadId);
+    } catch (err) {
+      status.className = "status error";
+      status.textContent = "Could not save: " + err.message;
+    }
+  });
+  document.getElementById("lead-convert-btn").addEventListener("click", async function () {
+    if (!selectedLeadId) return;
+    if (!window.confirm("Convert this lead? This creates (or links) the account and contact, and opens a new opportunity when the lead has a company.")) return;
+    var status = document.getElementById("lead-save-status");
+    try {
+      var result = await api("/api/v1/leads/" + encodeURIComponent(selectedLeadId) + "/convert", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ createDeal: true }),
+      });
+      status.className = "status ok";
+      status.textContent = "Converted." + (result.accountId ? " Account created." : "") + (result.dealId ? " Opportunity opened." : "");
+      openLead(selectedLeadId);
+    } catch (err) {
+      status.className = "status error";
+      status.textContent = "Could not convert: " + err.message;
+    }
+  });
+  document.getElementById("lead-close-detail").addEventListener("click", function () {
+    selectedLeadId = null;
+    document.getElementById("lead-detail").hidden = true;
+    loadLeads();
+  });
+  document.querySelectorAll("#lead-status-tabs .tab").forEach(function (tab) {
+    tab.addEventListener("click", function () {
+      leadsPage.status = tab.getAttribute("data-lead-status") || "";
+      document.querySelectorAll("#lead-status-tabs .tab").forEach(function (t) {
+        t.setAttribute("aria-selected", t === tab ? "true" : "false");
+      });
+      loadLeads(true);
+    });
+  });
+  document.getElementById("leads-search").addEventListener("input", function () {
+    clearTimeout(leadsPage.timer);
+    var value = document.getElementById("leads-search").value;
+    leadsPage.timer = setTimeout(function () {
+      leadsPage.q = value.trim();
+      loadLeads(true);
+    }, 250);
+  });
+
+  // ---- Ledger modules: contracts, documents, targets ---------------------------
+  function statusControl(endpoint, item, statuses) {
+    var select = document.createElement("select");
+    select.className = "stage-move";
+    select.setAttribute("aria-label", "Status for " + (item.name || item.title || item.id));
+    statuses.forEach(function (s) {
+      var opt = document.createElement("option");
+      opt.value = s;
+      opt.textContent = capitalize(statusLabel(s));
+      if (s === item.status) opt.selected = true;
+      select.appendChild(opt);
+    });
+    select.addEventListener("change", async function () {
+      try {
+        await api(endpoint + "/" + item.id, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: select.value }),
+        });
+      } catch (err) {
+        select.value = item.status;
+      }
+    });
+    return select;
+  }
+  function createLedgerModule(cfg) {
+    var state = { filter: "", q: "" };
+    async function load() {
+      var status = document.getElementById(cfg.statusId);
+      var tbody = document.getElementById(cfg.tbodyId);
+      tbody.innerHTML = "";
+      status.className = "status";
+      status.hidden = false;
+      status.textContent = "Loading " + cfg.plural + "…";
+      try {
+        var path = cfg.endpoint + "?limit=100&offset=0"
+          + (state.filter ? "&" + cfg.filterParam + "=" + encodeURIComponent(state.filter) : "")
+          + (state.q ? "&q=" + encodeURIComponent(state.q) : "");
+        var data = await api(path);
+        var items = data[cfg.rowsKey] || [];
+        status.hidden = items.length > 0;
+        status.textContent = items.length ? "" : "No " + cfg.plural + " yet.";
+        items.forEach(function (item) {
+          var tr = document.createElement("tr");
+          cfg.cells(item).forEach(function (cell) {
+            var td = document.createElement("td");
+            if (cell !== null && typeof cell === "object" && cell.nodeType) td.appendChild(cell);
+            else td.textContent = cell === null || cell === undefined ? "–" : String(cell);
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        });
+      } catch (err) {
+        status.textContent = "Could not load " + cfg.plural + ": " + err.message;
+        status.className = "status error";
+      }
+    }
+    document.querySelectorAll("#" + cfg.tabsId + " .tab").forEach(function (tab) {
+      tab.addEventListener("click", function () {
+        state.filter = tab.getAttribute("data-filter") || "";
+        document.querySelectorAll("#" + cfg.tabsId + " .tab").forEach(function (t) {
+          t.setAttribute("aria-selected", t === tab ? "true" : "false");
+        });
+        load();
+      });
+    });
+    document.getElementById(cfg.searchId).addEventListener("input", function () {
+      clearTimeout(state.timer);
+      var value = document.getElementById(cfg.searchId).value;
+      state.timer = setTimeout(function () { state.q = value.trim(); load(); }, 250);
+    });
+    document.getElementById(cfg.newBtnId).addEventListener("click", async function () {
+      var form = document.getElementById(cfg.formId);
+      form.hidden = !form.hidden;
+      if (form.hidden) return;
+      var select = cfg.accountSelectId ? document.getElementById(cfg.accountSelectId) : null;
+      if (select && select.options.length === 0) {
+        try {
+          var accountsData = await api("/api/v1/accounts?limit=200&offset=0");
+          var none = document.createElement("option");
+          none.value = "";
+          none.textContent = "(no linked account)";
+          select.appendChild(none);
+          (accountsData.accounts || []).forEach(function (a) {
+            var opt = document.createElement("option");
+            opt.value = a.id;
+            opt.textContent = a.name || a.id;
+            select.appendChild(opt);
+          });
+        } catch (e) { /* account list is optional */ }
+      }
+    });
+    document.getElementById(cfg.cancelId).addEventListener("click", function () {
+      document.getElementById(cfg.formId).hidden = true;
+    });
+    document.getElementById(cfg.createId).addEventListener("click", async function () {
+      var status = document.getElementById(cfg.createStatusId);
+      var payload = cfg.collect();
+      if (!payload) {
+        status.className = "status error";
+        status.textContent = cfg.requiredMessage;
+        return;
+      }
+      try {
+        await api(cfg.endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        status.className = "status ok";
+        status.textContent = cfg.createdMessage;
+        cfg.clear();
+        document.getElementById(cfg.formId).hidden = true;
+        load();
+      } catch (err) {
+        status.className = "status error";
+        status.textContent = "Could not create: " + err.message;
+      }
+    });
+    return { load: load, state: state };
+  }
+
+  var contractModule = createLedgerModule({
+    endpoint: "/api/v1/contracts", rowsKey: "contracts", plural: "contracts", filterParam: "status",
+    statusId: "contracts-status", tbodyId: "contracts-tbody", tabsId: "contract-tabs", searchId: "contracts-search",
+    newBtnId: "contract-new-btn", formId: "contract-create-form", cancelId: "contract-create-cancel", createId: "contract-create-btn",
+    createStatusId: "contract-create-status", accountSelectId: "contract-account",
+    requiredMessage: "Add a contract name first.", createdMessage: "Contract created.",
+    collect: function () {
+      var name = document.getElementById("contract-name").value.trim();
+      if (!name) return null;
+      var value = document.getElementById("contract-value").value;
+      return {
+        name: name,
+        accountId: document.getElementById("contract-account").value || undefined,
+        valueUsd: value === "" ? undefined : Number(value),
+        startDate: document.getElementById("contract-start").value || undefined,
+        endDate: document.getElementById("contract-end").value || undefined,
+      };
+    },
+    clear: function () {
+      ["contract-name", "contract-value", "contract-start", "contract-end"].forEach(function (id) {
+        document.getElementById(id).value = "";
+      });
+    },
+    cells: function (item) {
+      return [
+        item.name,
+        item.accountName,
+        item.valueUsd === null ? null : fmtMoney(item.valueUsd),
+        [item.startDate, item.endDate].filter(Boolean).join(" → ") || null,
+        statusControl("/api/v1/contracts", item, ["draft", "active", "expiring", "expired", "terminated"]),
+      ];
+    },
+  });
+
+  var documentModule = createLedgerModule({
+    endpoint: "/api/v1/documents", rowsKey: "documents", plural: "documents", filterParam: "kind",
+    statusId: "documents-status", tbodyId: "documents-tbody", tabsId: "document-tabs", searchId: "documents-search",
+    newBtnId: "document-new-btn", formId: "document-create-form", cancelId: "document-create-cancel", createId: "document-create-btn",
+    createStatusId: "document-create-status", accountSelectId: "document-account",
+    requiredMessage: "Add a document title first.", createdMessage: "Document created.",
+    collect: function () {
+      var title = document.getElementById("document-title").value.trim();
+      if (!title) return null;
+      return {
+        title: title,
+        kind: document.getElementById("document-kind").value,
+        accountId: document.getElementById("document-account").value || undefined,
+        url: document.getElementById("document-url").value.trim() || undefined,
+        notes: document.getElementById("document-notes").value.trim() || undefined,
+      };
+    },
+    clear: function () {
+      ["document-title", "document-url", "document-notes"].forEach(function (id) {
+        document.getElementById(id).value = "";
+      });
+    },
+    cells: function (item) {
+      var linkTd = document.createElement("span");
+      if (item.url) {
+        var link = document.createElement("a");
+        link.href = item.url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = "Open";
+        linkTd.appendChild(link);
+      } else {
+        linkTd.textContent = "–";
+      }
+      return [
+        item.title,
+        item.accountName,
+        capitalize(statusLabel(item.kind)),
+        linkTd,
+        statusControl("/api/v1/documents", item, ["draft", "final", "archived"]),
+      ];
+    },
+  });
+
+  var targetModule = createLedgerModule({
+    endpoint: "/api/v1/targets", rowsKey: "targets", plural: "targets", filterParam: "status",
+    statusId: "targets-status", tbodyId: "targets-tbody", tabsId: "target-tabs", searchId: "targets-search",
+    newBtnId: "target-new-btn", formId: "target-create-form", cancelId: "target-create-cancel", createId: "target-create-btn",
+    createStatusId: "target-create-status",
+    requiredMessage: "Add a name or company first.", createdMessage: "Target captured.",
+    collect: function () {
+      var first = document.getElementById("target-first").value.trim();
+      var last = document.getElementById("target-last").value.trim();
+      var company = document.getElementById("target-company").value.trim();
+      if (!first && !last && !company) return null;
+      return {
+        firstName: first || undefined,
+        lastName: last || undefined,
+        company: company || undefined,
+        email: document.getElementById("target-email").value.trim() || undefined,
+        title: document.getElementById("target-title").value.trim() || undefined,
+      };
+    },
+    clear: function () {
+      ["target-first", "target-last", "target-company", "target-email", "target-title"].forEach(function (id) {
+        document.getElementById(id).value = "";
+      });
+    },
+    cells: function (item) {
+      var actionTd = document.createElement("span");
+      if (item.status === "converted") {
+        actionTd.textContent = "Converted";
+      } else {
+        var convert = document.createElement("button");
+        convert.className = "btn";
+        convert.type = "button";
+        convert.textContent = "Convert";
+        convert.addEventListener("click", async function () {
+          if (!window.confirm("Convert this target into a lead?")) return;
+          try {
+            await api("/api/v1/targets/" + item.id + "/convert", { method: "POST" });
+            targetModule.load();
+          } catch (err) {
+            window.alert("Could not convert: " + err.message);
+          }
+        });
+        actionTd.appendChild(convert);
+      }
+      return [item.name, item.company, item.email, capitalize(statusLabel(item.status)), actionTd];
+    },
+  });
+
+  // ---- Workflow rules (Settings) -----------------------------------------------
+  async function loadWorkflows() {
+    var tbody = document.getElementById("wf-rows");
+    tbody.innerHTML = "";
+    try {
+      var data = await api("/api/v1/workflows");
+      var rules = data.rules || [];
+      if (!rules.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No workflow rules yet. Add one above.");
+        emptyTd.colSpan = 5;
+        emptyTr.appendChild(emptyTd);
+        tbody.appendChild(emptyTr);
+        return;
+      }
+      rules.forEach(function (r) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", r.name));
+        tr.appendChild(el("td", "acct-meta", r.entityType || "deal"));
+        tr.appendChild(el("td", "acct-meta", r.field + " " + statusLabel(r.op) + (r.value ? " " + r.value : "")));
+        tr.appendChild(el("td", null, r.schedule || "none"));
+        tr.appendChild(el("td", null, actionLabel(r.actionType)));
+        var enabledTd = document.createElement("td");
+        var toggle = document.createElement("input");
+        toggle.type = "checkbox";
+        toggle.checked = r.enabled;
+        toggle.setAttribute("aria-label", "Enable " + r.name);
+        toggle.addEventListener("change", async function () {
+          try {
+            await api("/api/v1/workflows/" + r.id, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ enabled: toggle.checked }),
+            });
+          } catch (err) {
+            toggle.checked = !toggle.checked;
+          }
+        });
+        enabledTd.appendChild(toggle);
+        tr.appendChild(enabledTd);
+        var actionTd = document.createElement("td");
+        actionTd.className = "right";
+        var del = document.createElement("button");
+        del.className = "btn danger";
+        del.type = "button";
+        del.textContent = "Delete";
+        del.addEventListener("click", async function () {
+          if (!window.confirm("Delete this workflow rule?")) return;
+          try {
+            await api("/api/v1/workflows/" + r.id, { method: "DELETE" });
+            loadWorkflows();
+          } catch (err) {
+            window.alert("Could not delete: " + err.message);
+          }
+        });
+        actionTd.appendChild(del);
+        tr.appendChild(actionTd);
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      var errTr = document.createElement("tr");
+      var errTd = el("td", "error-text", "Could not load workflow rules: " + err.message);
+      errTd.colSpan = 7;
+      errTr.appendChild(errTd);
+      tbody.appendChild(errTr);
+    }
+  }
+  document.getElementById("wf-create-btn").addEventListener("click", async function () {
+    var status = document.getElementById("wf-status");
+    try {
+      await api("/api/v1/workflows", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: document.getElementById("wf-name").value.trim(),
+          entityType: document.getElementById("wf-entity").value,
+          field: document.getElementById("wf-field").value.trim(),
+          op: document.getElementById("wf-op").value,
+          value: document.getElementById("wf-value").value.trim() || undefined,
+          schedule: document.getElementById("wf-schedule").value,
+          actionType: document.getElementById("wf-action").value,
+          reason: document.getElementById("wf-reason").value.trim(),
+        }),
+      });
+      status.className = "setting-status ok";
+      status.textContent = "Rule added - it applies on the next inbox refresh.";
+      ["wf-name", "wf-entity", "wf-field", "wf-value", "wf-reason"].forEach(function (id) {
+        document.getElementById(id).value = "";
+      });
+      loadWorkflows();
+    } catch (err) {
+      status.className = "setting-status error";
+      status.textContent = "Could not add rule: " + err.message;
+    }
+  });
+  loadWorkflows();
+
+  // ---- Quotes -------------------------------------------------------------------
+  var QUOTE_TRANSITIONS = {
+    draft: ["in_review", "expired"],
+    in_review: ["approved", "rejected", "draft"],
+    approved: ["sent", "expired"],
+    sent: ["accepted", "rejected", "expired"],
+    accepted: [],
+    rejected: ["draft"],
+    expired: ["draft"],
+  };
+  var quotesPage = { filter: "", q: "", selectedId: null };
+  var quoteLines = [];
+  var quoteProducts = [];
+  function renderQuoteLines() {
+    var list = document.getElementById("quote-lines");
+    list.innerHTML = "";
+    var subtotal = 0;
+    quoteLines.forEach(function (line) {
+      subtotal += line.unitPriceUsd * line.qty;
+      var li = el("li", "row");
+      var info = document.createElement("div");
+      info.appendChild(el("div", "applet-title", line.name));
+      info.appendChild(el("div", "summary", line.qty + " × " + fmtMoney(line.unitPriceUsd) + " = " + fmtMoney(line.qty * line.unitPriceUsd)));
+      li.appendChild(info);
+      list.appendChild(li);
+    });
+    var discount = Number(document.getElementById("quote-discount").value) || 0;
+    var total = Math.round(subtotal * (1 - Math.min(100, Math.max(0, discount)) / 100) * 100) / 100;
+    document.getElementById("quote-total").textContent = "Subtotal " + fmtMoney(subtotal) + " · discount " + discount + "% · total " + fmtMoney(total);
+  }
+  async function loadQuotes() {
+    var status = document.getElementById("quotes-status");
+    var tbody = document.getElementById("quotes-tbody");
+    tbody.innerHTML = "";
+    status.className = "status";
+    status.hidden = false;
+    status.textContent = "Loading quotes…";
+    try {
+      var path = "/api/v1/quotes?limit=100&offset=0"
+        + (quotesPage.filter ? "&status=" + encodeURIComponent(quotesPage.filter) : "")
+        + (quotesPage.q ? "&q=" + encodeURIComponent(quotesPage.q) : "");
+      var data = await api(path);
+      var items = data.quotes || [];
+      status.hidden = items.length > 0;
+      status.textContent = items.length ? "" : "No quotes yet. Create one with New quote.";
+      items.forEach(function (q) {
+        var tr = document.createElement("tr");
+        tr.className = "war-row" + (quotesPage.selectedId === q.id ? " selected" : "");
+        var nameTd = document.createElement("td");
+        var btn = el("button", "deal-link", q.name);
+        btn.type = "button";
+        btn.addEventListener("click", function (event) { event.stopPropagation(); openQuote(q.id); });
+        nameTd.appendChild(btn);
+        tr.appendChild(nameTd);
+        var linkTd = document.createElement("td");
+        linkTd.appendChild(el("div", "acct-name", q.accountName || "No account"));
+        linkTd.appendChild(el("div", "acct-meta", q.dealName || "No deal"));
+        tr.appendChild(linkTd);
+        tr.appendChild(el("td", "num", q.totalUsd === null ? "–" : fmtMoney(q.totalUsd)));
+        tr.appendChild(el("td", "num", q.discountPct === null ? "–" : q.discountPct + "%"));
+        tr.appendChild(el("td", "acct-meta", q.validUntil ? fmtDate(q.validUntil) : "No expiry"));
+        tr.appendChild(el("td", null, capitalize(statusLabel(q.status))));
+        tr.addEventListener("click", function () { openQuote(q.id); });
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      status.textContent = "Could not load quotes. " + err.message;
+      status.className = "status error";
+    }
+  }
+  async function openQuote(id) {
+    quotesPage.selectedId = id;
+    var detail = document.getElementById("quote-detail");
+    detail.hidden = false;
+    try {
+      var data = await api("/api/v1/quotes/" + encodeURIComponent(id));
+      var fmap = {};
+      (data.fields || []).forEach(function (f) { fmap[f.field] = f.value; });
+      document.getElementById("quote-detail-title").textContent = data.entity.name || "Quote";
+      document.getElementById("quote-detail-status").textContent = capitalize(statusLabel(fmap.status || "draft"));
+      document.getElementById("quote-detail-meta").textContent = [
+        data.account ? data.account.name : "No account",
+        data.deal ? data.deal.name : "No deal",
+        fmap.validUntil ? "Valid until " + fmtDate(fmap.validUntil) : null
+      ].filter(Boolean).join(" · ");
+      var linesBody = document.getElementById("quote-detail-lines");
+      linesBody.innerHTML = "";
+      var lines = Array.isArray(fmap.lines) ? fmap.lines : [];
+      lines.forEach(function (line) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", null, line.name));
+        tr.appendChild(el("td", "num", String(line.qty)));
+        tr.appendChild(el("td", "num", fmtMoney(line.unitPriceUsd)));
+        tr.appendChild(el("td", "num", fmtMoney(line.qty * line.unitPriceUsd)));
+        linesBody.appendChild(tr);
+      });
+      var totals = document.getElementById("quote-detail-totals");
+      totals.innerHTML = "";
+      [["Subtotal", fmtMoney(Number(fmap.subtotalUsd || 0))], ["Discount", Number(fmap.discountPct || 0) + "%"], ["Total", fmtMoney(Number(fmap.totalUsd || 0))]].forEach(function (pair) {
+        var row = document.createElement("div");
+        row.appendChild(el("dt", null, pair[0]));
+        row.appendChild(el("dd", null, pair[1]));
+        totals.appendChild(row);
+      });
+      var statusSelect = document.getElementById("quote-detail-status-select");
+      statusSelect.innerHTML = "";
+      var current = String(fmap.status || "draft");
+      var transitions = QUOTE_TRANSITIONS[current] || [];
+      if (!transitions.length) {
+        var opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "No transitions from " + statusLabel(current);
+        statusSelect.appendChild(opt);
+        statusSelect.disabled = true;
+      } else {
+        statusSelect.disabled = false;
+        transitions.forEach(function (s) {
+          var opt = document.createElement("option");
+          opt.value = s;
+          opt.textContent = capitalize(statusLabel(s));
+          statusSelect.appendChild(opt);
+        });
+      }
+      document.getElementById("quote-detail-discount").value = String(fmap.discountPct ?? 0);
+      document.getElementById("quote-submit-btn").disabled = current !== "draft";
+    } catch (err) {
+      detail.hidden = true;
+    }
+  }
+  document.getElementById("quote-new-btn").addEventListener("click", async function () {
+    var form = document.getElementById("quote-create-form");
+    form.hidden = !form.hidden;
+    if (form.hidden) return;
+    try {
+      var results = await Promise.all([
+        api("/api/v1/products"),
+        api("/api/v1/accounts?limit=200&offset=0"),
+        api("/api/v1/pipeline"),
+      ]);
+      quoteProducts = results[0].products || [];
+      var productSelect = document.getElementById("quote-product");
+      productSelect.innerHTML = "";
+      quoteProducts.forEach(function (p) {
+        var opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = p.name + " · " + fmtMoney(p.unitPriceUsd);
+        productSelect.appendChild(opt);
+      });
+      var accountSelect = document.getElementById("quote-account");
+      accountSelect.innerHTML = "";
+      var noneA = document.createElement("option");
+      noneA.value = "";
+      noneA.textContent = "(no account)";
+      accountSelect.appendChild(noneA);
+      (results[1].accounts || []).forEach(function (a) {
+        var opt = document.createElement("option");
+        opt.value = a.id;
+        opt.textContent = a.name || a.id;
+        accountSelect.appendChild(opt);
+      });
+      var dealSelect = document.getElementById("quote-deal");
+      dealSelect.innerHTML = "";
+      var noneD = document.createElement("option");
+      noneD.value = "";
+      noneD.textContent = "(no deal)";
+      dealSelect.appendChild(noneD);
+      (results[2].columns || []).forEach(function (col) {
+        col.deals.forEach(function (d) {
+          if (d.stage === "closed") return;
+          var opt = document.createElement("option");
+          opt.value = d.id;
+          opt.textContent = d.name || d.id;
+          dealSelect.appendChild(opt);
+        });
+      });
+    } catch (e) { /* selects stay minimal */ }
+  });
+  document.getElementById("quote-add-line").addEventListener("click", function () {
+    var productId = document.getElementById("quote-product").value;
+    var qty = parseInt(document.getElementById("quote-qty").value, 10);
+    var product = null;
+    quoteProducts.forEach(function (p) { if (p.id === productId) product = p; });
+    if (!product || !(qty > 0)) return;
+    quoteLines.push({ productId: product.id, name: product.name, qty: qty, unitPriceUsd: product.unitPriceUsd });
+    renderQuoteLines();
+  });
+  document.getElementById("quote-discount").addEventListener("input", renderQuoteLines);
+  document.getElementById("quote-create-btn").addEventListener("click", async function () {
+    var status = document.getElementById("quote-create-status");
+    if (!quoteLines.length) {
+      status.className = "status error";
+      status.textContent = "Add at least one line first.";
+      return;
+    }
+    try {
+      var created = await api("/api/v1/quotes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accountId: document.getElementById("quote-account").value || undefined,
+          dealId: document.getElementById("quote-deal").value || undefined,
+          lines: quoteLines.map(function (l) { return { productId: l.productId, qty: l.qty }; }),
+          discountPct: Number(document.getElementById("quote-discount").value) || 0,
+          validUntil: document.getElementById("quote-valid").value || undefined,
+        }),
+      });
+      status.className = "status ok";
+      status.textContent = "Quote created.";
+      quoteLines = [];
+      renderQuoteLines();
+      document.getElementById("quote-create-form").hidden = true;
+      loadQuotes();
+      openQuote(created.quote.id);
+    } catch (err) {
+      status.className = "status error";
+      status.textContent = "Could not create quote: " + err.message;
+    }
+  });
+  document.getElementById("quote-update-btn").addEventListener("click", async function () {
+    if (!quotesPage.selectedId) return;
+    var msg = document.getElementById("quote-detail-msg");
+    try {
+      var payload = { discountPct: Number(document.getElementById("quote-detail-discount").value) || 0 };
+      var nextStatus = document.getElementById("quote-detail-status-select").value;
+      if (nextStatus) payload.status = nextStatus;
+      await api("/api/v1/quotes/" + encodeURIComponent(quotesPage.selectedId), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      msg.className = "status ok";
+      msg.textContent = "Quote updated.";
+      openQuote(quotesPage.selectedId);
+      loadQuotes();
+    } catch (err) {
+      msg.className = "status error";
+      msg.textContent = "Could not save: " + err.message;
+    }
+  });
+  document.getElementById("quote-submit-btn").addEventListener("click", async function () {
+    if (!quotesPage.selectedId) return;
+    var msg = document.getElementById("quote-detail-msg");
+    try {
+      var result = await api("/api/v1/quotes/" + encodeURIComponent(quotesPage.selectedId) + "/submit", { method: "POST" });
+      msg.className = "status ok";
+      msg.textContent = "Submitted for approval - action " + String(result.actionId).slice(0, 8) + "… is in Approvals.";
+      openQuote(quotesPage.selectedId);
+      loadQuotes();
+      updateBadges();
+    } catch (err) {
+      msg.className = "status error";
+      msg.textContent = "Could not submit: " + err.message;
+    }
+  });
+  document.getElementById("quote-close-detail").addEventListener("click", function () {
+    quotesPage.selectedId = null;
+    document.getElementById("quote-detail").hidden = true;
+    loadQuotes();
+  });
+  document.querySelectorAll("#quote-tabs .tab").forEach(function (tab) {
+    tab.addEventListener("click", function () {
+      quotesPage.filter = tab.getAttribute("data-filter") || "";
+      document.querySelectorAll("#quote-tabs .tab").forEach(function (t) {
+        t.setAttribute("aria-selected", t === tab ? "true" : "false");
+      });
+      loadQuotes();
+    });
+  });
+  document.getElementById("quotes-search").addEventListener("input", function () {
+    clearTimeout(quotesPage.timer);
+    var value = document.getElementById("quotes-search").value;
+    quotesPage.timer = setTimeout(function () {
+      quotesPage.q = value.trim();
+      loadQuotes();
+    }, 250);
+  });
+
   function route() {
     var hash = (window.location.hash || "").replace(/^#/, "");
     if (hash.charAt(0) === "/") hash = hash.slice(1);
@@ -8600,6 +10322,12 @@ ${STYLE}
     else if (view === "pipeline") loadPipeline();
     else if (view === "orders") loadOrdersPage();
     else if (view === "calls") loadCalls();
+    else if (view === "cases") loadCases();
+    else if (view === "leads") loadLeads();
+    else if (view === "contracts") contractModule.load();
+    else if (view === "documents") documentModule.load();
+    else if (view === "targets") targetModule.load();
+    else if (view === "quotes") loadQuotes();
     else if (view === "campaigns") loadCampaigns();
     else if (view === "audit") loadAudit();
     else if (view === "people") loadPeople();

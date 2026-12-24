@@ -3,6 +3,8 @@ import type { Queryable } from "../client.js";
 export interface ReportDefinition {
   entity: string;
   groupBy: string;
+  /** Optional second grouping dimension (multi-column summary). */
+  groupBy2?: string;
   filterField?: string;
   filterOp?: string;
   filterValue?: string | number | boolean;

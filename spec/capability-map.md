@@ -18,6 +18,7 @@ The engine is one horizontal loop — *capture → living record → next-best-a
 | `action-runtime` | Action library + execution (draft/send/book/update/quote), idempotency, rollback | `intelligence`, `record-graph`, `policy` |
 | `learning` | Feedback capture, outcome attribution, eval harness, prompt/model improvement, drift | `action-runtime`, `intelligence` |
 | `vertical-packs` | Per-vertical schema + action library + rules + eval sets | `record-graph`, `action-runtime`, `policy` |
+| `gamification` | Quests/goals, points, badges, leaderboards, territory takeover contests | `record-graph`, `action-runtime`, `policy` |
 
 ## Dependency direction
 
@@ -26,8 +27,9 @@ platform-core
  ├─ connectors → capture → record-graph → intelligence
  ├─ policy
  └──────────────┴────────────────────────┴─ action-runtime
-                                                 ├─ learning
-                                                 └─ vertical-packs
+├─ learning
+                                                  ├─ gamification
+                                                  └─ vertical-packs
 ```
 
 No cycles. Interfaces live at the boundary of the *provider* module (e.g. the `intelligence` spec owns its model-serving contract).
@@ -42,7 +44,8 @@ No cycles. Interfaces live at the boundary of the *provider* module (e.g. the `i
 6. `policy`
 7. `action-runtime`
 8. `learning`
-9. `vertical-packs` (in parallel once `action-runtime` lands)
+9. `gamification` (after `record-graph` + `action-runtime` + `policy`)
+10. `vertical-packs` (in parallel once `action-runtime` lands)
 
 ## Scoping decisions
 
