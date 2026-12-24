@@ -3346,7 +3346,7 @@ ${STYLE}
       </table>
     </section>
     <section class="record-card" aria-labelledby="ai-scores-title">
-      <div class="record-head"><h2 id="ai-scores-title">AI scores (Einstein)</h2></div>
+      <div class="record-head"><h2 id="ai-scores-title">AI scores (Einstein)</h2><button type="button" class="btn primary" id="ai-train-btn">Train ML models</button><span class="status" id="ai-train-status" role="status"></span></div>
       <table class="fields accounts-table">
         <caption>Most recent lead, win-probability, and next-best-action scores</caption>
         <thead><tr><th scope="col">Entity</th><th scope="col">Type</th><th scope="col">Score</th><th scope="col">Computed</th></tr></thead>
@@ -3579,6 +3579,10 @@ ${STYLE}
       <div class="record-head"><h2 id="ch-feed-title">My feed</h2><button type="button" class="btn" id="ch-refresh-btn">Refresh</button></div>
       <div class="brief-body" id="ch-feed"></div>
     </section>
+    <section class="record-card" aria-labelledby="ch-inbox-title">
+      <div class="record-head"><h2 id="ch-inbox-title">All channels</h2></div>
+      <div class="brief-body" id="ch-inbox"></div>
+    </section>
   </section>
   <section class="view" id="view-projects" hidden>
     <h1 tabindex="-1">Projects &amp; tasks</h1>
@@ -3696,8 +3700,10 @@ ${STYLE}
     <div id="qb-lines"></div>
     <div class="actions">
       <button type="button" class="btn" id="qb-add-line-btn">Add product line</button>
+      <button type="button" class="btn" id="qb-configure-btn">Configure (apply CPQ rules)</button>
       <button type="button" class="btn primary" id="qb-create-btn">Create quote</button>
     </div>
+    <div id="qb-warnings"></div>
     <p class="hint" id="qb-total"></p>
   </section>
   <section class="view" id="view-orders" hidden>
@@ -5394,6 +5400,86 @@ ${STYLE}
       </div>
       <div class="actions"><button type="button" class="btn primary" id="cap-save-btn">Save capture policy</button></div>
       <p class="setting-status" id="cap-status" role="status"></p>
+      <h2>CPQ rules</h2>
+      <p class="hint" style="margin-bottom:8px">Configurator rules evaluated by the quote builder's Configure step: required products auto-added, bundle discounts applied, incompatible combinations warned.</p>
+      <div class="form-grid">
+        <div><label for="cpq-rule-name">Name</label><input id="cpq-rule-name" type="text" placeholder="Laptop needs dock" /></div>
+        <div><label for="cpq-rule-kind">Kind</label><select id="cpq-rule-kind" class="stage-move"><option value="required_product">Required product</option><option value="bundle_discount">Bundle discount</option><option value="incompatible">Incompatible</option></select></div>
+        <div><label for="cpq-rule-trigger">Trigger SKU</label><input id="cpq-rule-trigger" type="text" placeholder="LAPTOP-14" /></div>
+        <div><label for="cpq-rule-target">Target SKU</label><input id="cpq-rule-target" type="text" placeholder="DOCK-USBC" /></div>
+        <div><label for="cpq-rule-discount">Discount % (bundle)</label><input id="cpq-rule-discount" type="number" min="0" max="100" step="0.1" placeholder="10" /></div>
+        <div><label for="cpq-rule-message">Message (optional)</label><input id="cpq-rule-message" type="text" placeholder="Docking station included" /></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="cpq-rule-create-btn">Add rule</button></div>
+      <p class="setting-status" id="cpq-rule-status" role="status"></p>
+      <table class="fields accounts-table">
+        <caption>CPQ rules</caption>
+        <thead><tr><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">Trigger → Target</th><th scope="col" class="right">Action</th></tr></thead>
+        <tbody id="cpq-rule-rows"></tbody>
+      </table>
+      <h2>Segments</h2>
+      <p class="hint" style="margin-bottom:8px">Saved filters over leads, deals, people, accounts, and tickets. Conditions are JSON: [{"field":"status","op":"equals","value":"open"}]. Evaluate counts matches without leaving this page.</p>
+      <div class="form-grid">
+        <div><label for="seg-name">Name</label><input id="seg-name" type="text" placeholder="Hot leads" /></div>
+        <div><label for="seg-type">Type</label><select id="seg-type" class="stage-move"><option value="lead">Lead</option><option value="deal">Deal</option><option value="person">Person</option><option value="account">Account</option><option value="ticket">Ticket</option></select></div>
+        <div><label for="seg-cond">Conditions (JSON)</label><textarea id="seg-cond" rows="3" placeholder='[{"field":"status","op":"equals","value":"open"}]'></textarea></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="seg-create-btn">Create segment</button></div>
+      <p class="setting-status" id="seg-status" role="status"></p>
+      <table class="fields accounts-table">
+        <caption>Segments</caption>
+        <thead><tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Conditions</th><th scope="col" class="right">Actions</th></tr></thead>
+        <tbody id="seg-rows"></tbody>
+      </table>
+      <h2>Cadences</h2>
+      <p class="hint" style="margin-bottom:8px">Multi-touch sequences per record type. Steps are JSON with a per-step delay, channel, and optional subject/body (use {"{{name}}"} template tags in the body). Enrolling a whole segment starts every matching record at step one.</p>
+      <div class="form-grid">
+        <div><label for="cad-name">Name</label><input id="cad-name" type="text" placeholder="Welcome sequence" /></div>
+        <div><label for="cad-type">Type</label><select id="cad-type" class="stage-move"><option value="lead">Lead</option><option value="deal">Deal</option><option value="person">Person</option><option value="account">Account</option><option value="ticket">Ticket</option></select></div>
+        <div><label for="cad-steps">Steps (JSON)</label><textarea id="cad-steps" rows="3" placeholder='[{"delayDays":0,"channel":"email","subject":"Hi","body":"Hello {{name}}"}]'></textarea></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="cad-create-btn">Create cadence</button></div>
+      <p class="setting-status" id="cad-status" role="status"></p>
+      <div class="form-grid">
+        <div><label for="cad-enroll-cad">Cadence</label><select id="cad-enroll-cad" class="stage-move"></select></div>
+        <div><label for="cad-enroll-seg">Segment</label><select id="cad-enroll-seg" class="stage-move"><option value="">Select a segment</option></select></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="cad-enroll-btn">Enroll segment</button></div>
+      <div class="form-grid">
+        <div><label for="cad-view-sel">Cadence</label><select id="cad-view-sel" class="stage-move"></select></div>
+      </div>
+      <div class="actions"><button type="button" class="btn" id="cad-view-btn">View enrollments</button></div>
+      <table class="fields accounts-table">
+        <caption>Cadence enrollments</caption>
+        <thead><tr><th scope="col">Entity</th><th scope="col">Step</th><th scope="col">Status</th><th scope="col">Next due</th></tr></thead>
+        <tbody id="cad-enr-rows"></tbody>
+      </table>
+      <h2>Custom modules</h2>
+      <p class="hint" style="margin-bottom:8px">Workspace-defined record types alongside the built-in modules. Create a module, then open its Records to add rows with JSON fields.</p>
+      <div class="form-grid">
+        <div><label for="mod-key">Key</label><input id="mod-key" type="text" placeholder="partners" /></div>
+        <div><label for="mod-label">Label</label><input id="mod-label" type="text" placeholder="Partner" /></div>
+        <div><label for="mod-plural">Plural label (optional)</label><input id="mod-plural" type="text" placeholder="Partners" /></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="mod-create-btn">Create module</button></div>
+      <p class="setting-status" id="mod-status" role="status"></p>
+      <table class="fields accounts-table">
+        <caption>Custom modules</caption>
+        <thead><tr><th scope="col">Module</th><th scope="col" class="right">Actions</th></tr></thead>
+        <tbody id="mod-rows"></tbody>
+      </table>
+      <h3 id="mod-records-title">Records</h3>
+      <div class="form-grid">
+        <div><label for="mod-rec-name">Name</label><input id="mod-rec-name" type="text" placeholder="Acme Partner" /></div>
+        <div><label for="mod-rec-fields">Fields (JSON)</label><textarea id="mod-rec-fields" rows="3" placeholder='{"industry":"Software"}'></textarea></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="mod-rec-create-btn">Add record</button></div>
+      <p class="setting-status" id="mod-rec-status" role="status"></p>
+      <table class="fields accounts-table">
+        <caption>Module records</caption>
+        <thead><tr><th scope="col">Name</th><th scope="col">Fields</th><th scope="col">Updated</th></tr></thead>
+        <tbody id="mod-rec-rows"></tbody>
+      </table>
       <h2>Territories</h2>
       <p class="hint" style="margin-bottom:8px">Territories auto-assign matching accounts and leads to an owner (first matching territory wins). Criteria are JSON: [{"field":"region","op":"equals","value":"North"}]. Ops: equals, contains, gte, lte — all conditions must match.</p>
       <div class="form-grid">
@@ -12591,6 +12677,29 @@ ${STYLE}
       status.textContent = "Could not create recommendations: " + err.message;
     }
   });
+  document.getElementById("ai-train-btn").addEventListener("click", async function () {
+    var btn = document.getElementById("ai-train-btn");
+    var statusEl = document.getElementById("ai-train-status");
+    function accPct(data) {
+      var acc = data && data.model && data.model.metrics ? data.model.metrics.accuracy : null;
+      if (typeof acc !== "number") return "—";
+      return Math.round(acc <= 1 ? acc * 100 : acc) + "%";
+    }
+    btn.disabled = true;
+    statusEl.className = "status";
+    statusEl.textContent = "Training models…";
+    try {
+      var dealData = await api("/api/v1/einstein/models/train", { method: "POST", body: JSON.stringify({ entityType: "deal" }) });
+      var leadData = await api("/api/v1/einstein/models/train", { method: "POST", body: JSON.stringify({ entityType: "lead" }) });
+      statusEl.textContent = "Deal model: " + accPct(dealData) + " · Lead model: " + accPct(leadData);
+    } catch (err) {
+      statusEl.className = "status error";
+      statusEl.textContent = "Could not train models: " + err.message;
+    } finally {
+      btn.disabled = false;
+    }
+    loadForecastRisk();
+  });
 
   // ---- Integrations settings (V2 webhooks, deliveries, Slack identities) -------
   var v2UserEmails = {};
@@ -13537,6 +13646,22 @@ ${STYLE}
         sel.appendChild(opt);
       });
     } catch (e) { /* groups list is best-effort */ }
+    try {
+      var inboxData = await api("/api/v1/omnichannel/inbox");
+      var inboxEl = document.getElementById("ch-inbox");
+      inboxEl.innerHTML = "";
+      var inboxItems = inboxData.items || [];
+      if (!inboxItems.length) inboxEl.appendChild(el("p", "hint", "Nothing yet."));
+      inboxItems.forEach(function (item) {
+        var row = el("div", "acct-meta", "");
+        row.appendChild(el("span", null, item.channel + " — " + item.text));
+        var metaParts = [];
+        if (item.label) metaParts.push(item.label);
+        if (item.at) metaParts.push(fmtDate(item.at));
+        if (metaParts.length) row.appendChild(el("span", "hint", " · " + metaParts.join(" · ")));
+        inboxEl.appendChild(row);
+      });
+    } catch (e) { /* omnichannel inbox is best-effort */ }
   }
   document.getElementById("ch-group-select").addEventListener("change", function () {
     var gid = document.getElementById("ch-group-select").value;
@@ -13602,6 +13727,87 @@ ${STYLE}
       opt.textContent = email;
       sel.appendChild(opt);
     });
+  }
+  var currentModuleKey = null;
+  async function loadModuleRecords() {
+    var tbody = document.getElementById("mod-rec-rows");
+    tbody.innerHTML = "";
+    if (!currentModuleKey) return;
+    try {
+      var data = await api("/api/v1/modules/" + encodeURIComponent(currentModuleKey) + "/records");
+      var records = data.records || [];
+      if (!records.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No records yet.");
+        emptyTd.colSpan = 3;
+        emptyTr.appendChild(emptyTd);
+        tbody.appendChild(emptyTr);
+        return;
+      }
+      records.forEach(function (r) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", r.name || ""));
+        tr.appendChild(el("td", "acct-meta", JSON.stringify(r.fields || {})));
+        tr.appendChild(el("td", "acct-meta", fmtDate(r.updatedAt)));
+        tbody.appendChild(tr);
+      });
+    } catch (e) { /* module records are best-effort */ }
+  }
+  async function loadModules() {
+    var tbody = document.getElementById("mod-rows");
+    if (!tbody) return;
+    tbody.innerHTML = "";
+    try {
+      var data = await api("/api/v1/modules");
+      var customs = data.custom || [];
+      if (!customs.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No custom modules yet.");
+        emptyTd.colSpan = 2;
+        emptyTr.appendChild(emptyTd);
+        tbody.appendChild(emptyTr);
+        return;
+      }
+      customs.forEach(function (m) {
+        var key = m.key;
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", m.label || key));
+        var td = document.createElement("td");
+        td.className = "right";
+        var recordsBtn = document.createElement("button");
+        recordsBtn.type = "button";
+        recordsBtn.className = "btn";
+        recordsBtn.textContent = "Records";
+        recordsBtn.addEventListener("click", function () {
+          currentModuleKey = key;
+          document.getElementById("mod-records-title").textContent = (m.label || key) + " records";
+          loadModuleRecords();
+        });
+        var delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn danger";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", async function () {
+          if (!window.confirm("Delete module " + (m.label || key) + "?")) return;
+          try {
+            await api("/api/v1/modules/" + encodeURIComponent(key), { method: "DELETE" });
+            if (currentModuleKey === key) {
+              currentModuleKey = null;
+              document.getElementById("mod-records-title").textContent = "Records";
+              document.getElementById("mod-rec-rows").innerHTML = "";
+            }
+            loadModules();
+          } catch (err) {
+            window.alert("Could not delete module: " + err.message);
+          }
+        });
+        td.appendChild(recordsBtn);
+        td.appendChild(document.createTextNode(" "));
+        td.appendChild(delBtn);
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      });
+    } catch (e) { /* custom modules are best-effort */ }
   }
   async function loadCollabSettings() {
     if (!isAdmin) return;
@@ -13810,7 +14016,149 @@ ${STYLE}
       document.getElementById("cap-fields").value = (capData.autoApplyFields || []).join(", ");
       document.getElementById("cap-confidence").value = String(capData.minConfidence !== undefined ? capData.minConfidence : 0.9);
     } catch (e) { /* capture policy is best-effort */ }
+    try {
+      var rulesData = await api("/api/v1/cpq/rules");
+      var rulesBody = document.getElementById("cpq-rule-rows");
+      rulesBody.innerHTML = "";
+      var ruleRows = rulesData.rules || [];
+      if (!ruleRows.length) {
+        var rEmpty = document.createElement("tr");
+        var rEmptyTd = el("td", null, "No CPQ rules yet.");
+        rEmptyTd.colSpan = 4;
+        rEmpty.appendChild(rEmptyTd);
+        rulesBody.appendChild(rEmpty);
+      }
+      ruleRows.forEach(function (r) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", r.name));
+        tr.appendChild(el("td", null, r.kind));
+        tr.appendChild(el("td", "acct-meta", r.triggerSku + " → " + r.targetSku + (r.discountPct ? " (" + r.discountPct + "%)" : "")));
+        var td = document.createElement("td");
+        td.className = "right";
+        var del = document.createElement("button");
+        del.type = "button";
+        del.className = "btn danger";
+        del.textContent = "Delete";
+        del.addEventListener("click", async function () {
+          if (!window.confirm("Delete CPQ rule " + r.name + "?")) return;
+          try {
+            await api("/api/v1/cpq/rules/" + r.id, { method: "DELETE" });
+            loadCollabSettings();
+          } catch (err) {
+            window.alert("Could not delete rule: " + err.message);
+          }
+        });
+        td.appendChild(del);
+        tr.appendChild(td);
+        rulesBody.appendChild(tr);
+      });
+    } catch (e) { /* cpq rules are best-effort */ }
+    try {
+      var segData = await api("/api/v1/segments");
+      var segBody = document.getElementById("seg-rows");
+      segBody.innerHTML = "";
+      var segSel = document.getElementById("cad-enroll-seg");
+      segSel.innerHTML = "";
+      var segPlaceholder = document.createElement("option");
+      segPlaceholder.value = "";
+      segPlaceholder.textContent = "Select a segment";
+      segSel.appendChild(segPlaceholder);
+      var segmentRows = segData.segments || [];
+      if (!segmentRows.length) {
+        var segEmpty = document.createElement("tr");
+        var segEmptyTd = el("td", null, "No segments yet.");
+        segEmptyTd.colSpan = 4;
+        segEmpty.appendChild(segEmptyTd);
+        segBody.appendChild(segEmpty);
+      }
+      segmentRows.forEach(function (s) {
+        var segOpt = document.createElement("option");
+        segOpt.value = s.id;
+        segOpt.textContent = s.name;
+        segSel.appendChild(segOpt);
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", s.name));
+        tr.appendChild(el("td", null, s.entityType));
+        tr.appendChild(el("td", "acct-meta", JSON.stringify(s.conditions || [])));
+        var td = document.createElement("td");
+        td.className = "right";
+        var evalBtn = document.createElement("button");
+        evalBtn.type = "button";
+        evalBtn.className = "btn";
+        evalBtn.textContent = "Evaluate";
+        evalBtn.addEventListener("click", async function () {
+          var statusEl = document.getElementById("seg-status");
+          try {
+            var result = await api("/api/v1/segments/" + s.id + "/evaluate", { method: "POST" });
+            statusEl.className = "setting-status ok";
+            statusEl.textContent = s.name + ": " + (result.count || 0) + " matching record(s).";
+          } catch (err) {
+            statusEl.className = "setting-status error";
+            statusEl.textContent = "Could not evaluate segment: " + err.message;
+          }
+        });
+        var delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn danger";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", async function () {
+          if (!window.confirm("Delete segment " + s.name + "?")) return;
+          try {
+            await api("/api/v1/segments/" + s.id, { method: "DELETE" });
+            loadCollabSettings();
+          } catch (err) {
+            window.alert("Could not delete segment: " + err.message);
+          }
+        });
+        td.appendChild(evalBtn);
+        td.appendChild(document.createTextNode(" "));
+        td.appendChild(delBtn);
+        tr.appendChild(td);
+        segBody.appendChild(tr);
+      });
+    } catch (e) { /* segments table is best-effort */ }
+    try {
+      var cadData = await api("/api/v1/cadences");
+      var enrollCadSel = document.getElementById("cad-enroll-cad");
+      enrollCadSel.innerHTML = "";
+      var viewCadSel = document.getElementById("cad-view-sel");
+      viewCadSel.innerHTML = "";
+      (cadData.cadences || []).forEach(function (c) {
+        var enrollOpt = document.createElement("option");
+        enrollOpt.value = c.id;
+        enrollOpt.textContent = c.name;
+        enrollCadSel.appendChild(enrollOpt);
+        var viewOpt = document.createElement("option");
+        viewOpt.value = c.id;
+        viewOpt.textContent = c.name;
+        viewCadSel.appendChild(viewOpt);
+      });
+    } catch (e) { /* cadences are best-effort */ }
+    try { await loadModules(); } catch (e) { /* custom modules are best-effort */ }
   }
+  document.getElementById("cpq-rule-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("cpq-rule-status");
+    var discountRaw = document.getElementById("cpq-rule-discount").value.trim();
+    try {
+      await api("/api/v1/cpq/rules", {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("cpq-rule-name").value.trim(),
+          kind: document.getElementById("cpq-rule-kind").value,
+          triggerSku: document.getElementById("cpq-rule-trigger").value.trim(),
+          targetSku: document.getElementById("cpq-rule-target").value.trim(),
+          discountPct: discountRaw ? Number(discountRaw) : undefined,
+          message: document.getElementById("cpq-rule-message").value.trim() || undefined,
+        }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "CPQ rule added.";
+      loadCollabSettings();
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not add rule: " + err.message;
+    }
+  });
   document.getElementById("cap-save-btn").addEventListener("click", async function () {
     var statusEl = document.getElementById("cap-status");
     try {
@@ -13971,6 +14319,171 @@ ${STYLE}
     } catch (err) {
       statusEl.className = "setting-status error";
       statusEl.textContent = "Could not apply pack: " + err.message;
+    }
+  });
+  document.getElementById("seg-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("seg-status");
+    var conditions = null;
+    try {
+      conditions = JSON.parse(document.getElementById("seg-cond").value.trim() || "[]");
+    } catch (e) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Conditions must be valid JSON.";
+      return;
+    }
+    try {
+      await api("/api/v1/segments", {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("seg-name").value.trim(),
+          entityType: document.getElementById("seg-type").value,
+          conditions: conditions,
+        }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Segment created.";
+      loadCollabSettings();
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not create segment: " + err.message;
+    }
+  });
+  document.getElementById("cad-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("cad-status");
+    var steps = null;
+    try {
+      steps = JSON.parse(document.getElementById("cad-steps").value.trim() || "[]");
+    } catch (e) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Steps must be valid JSON.";
+      return;
+    }
+    try {
+      await api("/api/v1/cadences", {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("cad-name").value.trim(),
+          entityType: document.getElementById("cad-type").value,
+          steps: steps,
+        }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Cadence created.";
+      loadCollabSettings();
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not create cadence: " + err.message;
+    }
+  });
+  document.getElementById("cad-enroll-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("cad-status");
+    var cadenceId = document.getElementById("cad-enroll-cad").value;
+    var segmentId = document.getElementById("cad-enroll-seg").value;
+    if (!cadenceId) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Select a cadence first.";
+      return;
+    }
+    try {
+      var data = await api("/api/v1/cadences/" + cadenceId + "/enroll", {
+        method: "POST",
+        body: JSON.stringify(segmentId ? { segmentId: segmentId } : {}),
+      });
+      var enrolledCount = Array.isArray(data.enrolled) ? data.enrolled.length : (data.enrolled || 0);
+      var duplicateCount = Array.isArray(data.duplicates) ? data.duplicates.length : (data.duplicates || 0);
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Enrolled " + enrolledCount + " record(s)" + (duplicateCount ? "; " + duplicateCount + " already enrolled." : ".");
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not enroll segment: " + err.message;
+    }
+  });
+  document.getElementById("cad-view-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("cad-status");
+    var cadenceId = document.getElementById("cad-view-sel").value;
+    var enrBody = document.getElementById("cad-enr-rows");
+    enrBody.innerHTML = "";
+    if (!cadenceId) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Select a cadence first.";
+      return;
+    }
+    try {
+      var data = await api("/api/v1/cadences/" + cadenceId + "/enrollments");
+      var enrollments = data.enrollments || [];
+      if (!enrollments.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No enrollments yet.");
+        emptyTd.colSpan = 4;
+        emptyTr.appendChild(emptyTd);
+        enrBody.appendChild(emptyTr);
+        return;
+      }
+      enrollments.forEach(function (enr) {
+        var entityLabel = enr.entityName || enr.entityLabel || enr.entityId || enr.id || "—";
+        var stepVal = enr.currentStep !== undefined ? enr.currentStep : (enr.stepIndex !== undefined ? enr.stepIndex : (enr.step !== undefined ? enr.step : "—"));
+        var stepLabel = typeof stepVal === "object" && stepVal !== null ? JSON.stringify(stepVal) : String(stepVal);
+        var dueVal = enr.nextDueAt || enr.nextStepAt || enr.nextDue || enr.nextActionAt;
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", entityLabel));
+        tr.appendChild(el("td", null, stepLabel));
+        tr.appendChild(el("td", null, enr.status || "—"));
+        tr.appendChild(el("td", "acct-meta", dueVal ? fmtDate(dueVal) : "—"));
+        enrBody.appendChild(tr);
+      });
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not load enrollments: " + err.message;
+    }
+  });
+  document.getElementById("mod-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("mod-status");
+    try {
+      await api("/api/v1/modules", {
+        method: "POST",
+        body: JSON.stringify({
+          key: document.getElementById("mod-key").value.trim(),
+          label: document.getElementById("mod-label").value.trim(),
+          pluralLabel: document.getElementById("mod-plural").value.trim() || undefined,
+        }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Module created.";
+      loadModules();
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not create module: " + err.message;
+    }
+  });
+  document.getElementById("mod-rec-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("mod-rec-status");
+    if (!currentModuleKey) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Open a module's Records first.";
+      return;
+    }
+    var fields = null;
+    try {
+      fields = JSON.parse(document.getElementById("mod-rec-fields").value.trim() || "{}");
+    } catch (e) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Fields must be valid JSON.";
+      return;
+    }
+    try {
+      await api("/api/v1/modules/" + encodeURIComponent(currentModuleKey) + "/records", {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("mod-rec-name").value.trim(),
+          fields: fields,
+        }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Record added.";
+      loadModuleRecords();
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not add record: " + err.message;
     }
   });
 
@@ -14602,7 +15115,7 @@ ${STYLE}
     qbProducts.forEach(function (p) {
       var opt = document.createElement("option");
       opt.value = p.id;
-      opt.textContent = (p.name || p.sku) + " — " + fmtMoney(p.unitPriceUsd || 0);
+      opt.textContent = (p.name || p.sku) + " — " + fmtMoney(p.unitPriceUsd || 0) + (typeof p.stockQuantity === "number" ? " · " + p.stockQuantity + " in stock" : "");
       sel.appendChild(opt);
     });
     productBox.appendChild(label);
@@ -14675,6 +15188,52 @@ ${STYLE}
     }
   }
   document.getElementById("qb-add-line-btn").addEventListener("click", qbAddLineRow);
+  document.getElementById("qb-configure-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("qb-status");
+    var lines = [];
+    document.querySelectorAll("#qb-lines .qb-line").forEach(function (row) {
+      var sel = row.querySelector(".qb-product");
+      var qtyEl = row.querySelector(".qb-qty");
+      var qty = Number(qtyEl.value || 0);
+      if (sel.value && qty > 0) lines.push({ productId: sel.value, qty: qty });
+    });
+    if (!lines.length) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Add at least one product line first.";
+      return;
+    }
+    try {
+      var data = await api("/api/v1/cpq/configure", { method: "POST", body: JSON.stringify({ lines: lines }) });
+      var warningsEl = document.getElementById("qb-warnings");
+      warningsEl.innerHTML = "";
+      (data.warnings || []).forEach(function (w) {
+        warningsEl.appendChild(el("p", "status error", w.message));
+      });
+      var applied = (data.appliedRules || []).map(function (r) { return r.detail; }).join(" · ");
+      statusEl.hidden = false;
+      statusEl.className = "status";
+      statusEl.textContent = "Configuration applied" + (applied ? ": " + applied : "") + " — total " + fmtMoney(data.totalUsd || 0);
+      document.getElementById("qb-discount").value = String(data.discountPct || 0);
+      var container = document.getElementById("qb-lines");
+      container.innerHTML = "";
+      (data.lines || []).forEach(function (line) {
+        qbAddLineRow();
+        var rows = container.querySelectorAll(".qb-line");
+        var row = rows[rows.length - 1];
+        var product = qbProducts.find(function (p) { return p.sku === line.sku; });
+        if (product && row) {
+          row.querySelector(".qb-product").value = product.id;
+          row.querySelector(".qb-qty").value = String(line.qty);
+        }
+      });
+      qbRecalcTotal();
+    } catch (err) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Could not configure: " + err.message;
+    }
+  });
   document.getElementById("qb-discount").addEventListener("input", qbRecalcTotal);
   document.getElementById("qb-create-btn").addEventListener("click", async function () {
     var statusEl = document.getElementById("qb-status");
@@ -14942,6 +15501,133 @@ ${STYLE}
   pollCallPop();
   setInterval(pollCallPop, 5000);
   route();
+</script>
+</body>
+</html>`;
+
+export const LIVECHAT_PAGE_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Chat with us · Action CRM</title>
+<style>
+${STYLE}
+  .wrap { max-width: 560px; margin: 8vh auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 32px; }
+  h1 { font-size: 24px; margin: 0 0 8px; }
+  p { color: var(--muted); margin: 0 0 20px; }
+  label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 4px; }
+  input { width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); box-sizing: border-box; }
+  button { padding: 11px 18px; font-size: 15px; font-weight: 600; border: 0; border-radius: 8px; background: var(--primary); color: #fff; cursor: pointer; margin-top: 14px; }
+  button:disabled { opacity: .6; cursor: default; }
+  #lc-log { border: 1px solid var(--line); border-radius: 8px; padding: 12px; min-height: 180px; margin-top: 20px; display: flex; flex-direction: column; gap: 8px; }
+  .lc-msg { max-width: 75%; padding: 8px 12px; border-radius: 12px; background: var(--surface-container); color: var(--ink); overflow-wrap: anywhere; }
+  .lc-in { align-self: flex-end; background: var(--accent); }
+  .lc-out { align-self: flex-start; }
+  .lc-row { display: flex; gap: 10px; margin-top: 12px; }
+  .lc-row input { flex: 1; }
+  .lc-row button { margin-top: 0; }
+  .lc-status { color: var(--muted); min-height: 1.4em; margin-top: 12px; }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <h1>Chat with us</h1>
+  <p>Start a conversation with our team.</p>
+  <label for="lc-tenant">Workspace</label>
+  <input id="lc-tenant" type="text" placeholder="Workspace slug" autocomplete="organization" />
+  <label for="lc-name">Name</label>
+  <input id="lc-name" type="text" placeholder="Your name" autocomplete="name" />
+  <label for="lc-email">Email</label>
+  <input id="lc-email" type="email" placeholder="you@example.com" autocomplete="email" />
+  <button type="button" id="lc-start">Start chat</button>
+  <div id="lc-log" aria-live="polite"></div>
+  <div class="lc-row">
+    <input id="lc-input" type="text" placeholder="Type a message…" />
+    <button type="button" id="lc-send">Send</button>
+  </div>
+  <p class="lc-status" id="lc-status" role="status"></p>
+</main>
+<script>
+  var lcConversationId = null;
+  var lcTimer = null;
+  function lcTenant() { return document.getElementById("lc-tenant").value.trim(); }
+  function lcAppend(text, cls) {
+    var log = document.getElementById("lc-log");
+    var bubble = document.createElement("div");
+    bubble.className = "lc-msg " + cls;
+    bubble.textContent = text;
+    log.appendChild(bubble);
+    log.scrollTop = log.scrollHeight;
+  }
+  async function lcPoll() {
+    if (!lcConversationId) return;
+    try {
+      var res = await fetch("/api/v1/omnichannel/livechat/" + encodeURIComponent(lcConversationId) + "/messages?tenant=" + encodeURIComponent(lcTenant()));
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) return;
+      var log = document.getElementById("lc-log");
+      log.innerHTML = "";
+      (data.messages || []).forEach(function (m) {
+        var text = m.body || m.text || m.content || "";
+        var dir = m.direction || m.sender || m.from || "";
+        var cls = (dir === "in" || dir === "visitor") ? "lc-in" : "lc-out";
+        lcAppend(String(text), cls);
+      });
+    } catch (e) { /* polling is best-effort */ }
+  }
+  document.getElementById("lc-start").addEventListener("click", async function () {
+    var status = document.getElementById("lc-status");
+    var tenant = lcTenant();
+    var name = document.getElementById("lc-name").value.trim();
+    var email = document.getElementById("lc-email").value.trim();
+    if (!tenant || !name || !email) { status.textContent = "Enter your workspace, name, and email to start."; return; }
+    var btn = document.getElementById("lc-start");
+    btn.disabled = true;
+    try {
+      var res = await fetch("/api/v1/omnichannel/livechat/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tenant: tenant, name: name, email: email }),
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error(data.message || "Could not start the chat. Try again.");
+      lcConversationId = data.conversationId || (data.conversation && data.conversation.id) || data.id || null;
+      if (!lcConversationId) throw new Error("Could not start the chat. Try again.");
+      status.textContent = "Connected — send a message below.";
+      lcAppend("Chat started.", "lc-out");
+      lcPoll();
+      if (lcTimer) clearInterval(lcTimer);
+      lcTimer = setInterval(lcPoll, 3000);
+    } catch (err) {
+      btn.disabled = false;
+      status.textContent = err.message;
+    }
+  });
+  document.getElementById("lc-send").addEventListener("click", async function () {
+    var status = document.getElementById("lc-status");
+    var input = document.getElementById("lc-input");
+    var body = input.value.trim();
+    if (!lcConversationId) { status.textContent = "Start the chat first."; return; }
+    if (!body) return;
+    try {
+      var res = await fetch("/api/v1/omnichannel/livechat/" + encodeURIComponent(lcConversationId) + "/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tenant: lcTenant(), body: body }),
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error(data.message || "Could not send. Try again.");
+      input.value = "";
+      status.textContent = "";
+      lcPoll();
+    } catch (err) {
+      status.textContent = err.message;
+    }
+  });
+  document.getElementById("lc-input").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") document.getElementById("lc-send").click();
+  });
 </script>
 </body>
 </html>`;

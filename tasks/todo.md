@@ -261,3 +261,11 @@ Ordered by dependency. Each task is one focused session, ≤5 files, with accept
 - [x] R4: Document folders (CRUD, assign, list filter, Documents view filter + create)
 - [x] R5: Dispatch route sequencing (nearest-neighbour over stop coordinates, scheduled-order fallback) + parts purchasing (stock receipt) and low-stock filter
   - Verify: `tests/integration/v11.test.ts`; full parallel suite green (119 tests; internal KB rating upsert adapted to partial unique indexes)
+
+## Phase S - Zoho-gap closure (migrations 0049, 0050, 0051)
+- [x] S3: CPQ configurator rules (`bundle_discount`/`required_product`/`incompatible`, `evaluateConfiguration`, `/cpq/configure`) + inventory ledger (stock tie-ins on fulfill/PO-receive/adjustments, backorders via 0051)
+- [x] S2: Segments (saved conditions + evaluate) + cadences (multi-step enroll/process, worker tick, Settings UI)
+- [x] S1: Custom modules (registry + generic records API honoring Studio defs, cascade delete, Settings UI)
+- [x] S4: Omnichannel inbound (WhatsApp-style webhook w/ `OMNI_WEBHOOK_KEY` + chatter linking, public `/live-chat` widget, unified inbox timeline); mobile remains the installable PWA
+- [x] S5: ML training - logistic regression (`trainLogistic`/`predictLogistic`), `ai_models` store, train/predict endpoints writing Einstein scores with feature contributions
+  - Verify: `tests/integration/v12.test.ts` (segments/cadences/modules/omnichannel/ML) + `tests/integration/v13.test.ts` (CPQ/inventory/fulfill/backorder); full parallel suite green (129 tests, 30 files)

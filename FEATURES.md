@@ -217,3 +217,16 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | API-wide property tests (unauth, tenant isolation, viewer authz) | Built |
 | Inline-JS syntax gate (served HTML parses) | Built |
 | Design system in DESIGN.md | Built |
+
+## 10. Zoho-gap closure batch (migrations 0049–0051)
+
+| Feature | Status | Notes |
+|---|---|---|
+| CPQ configurator rules | Built | `bundle_discount` (fires when trigger+target present), `required_product` (appends target at catalog price), `incompatible` (warning); admin CRUD in Settings, `POST /api/v1/cpq/configure` from the quote builder; external CPQ HTTP routing still supported |
+| Inventory ledger | Built | `products.stock_quantity` + append-only `inventory_movements`; admin stock adjustments (strict, 409 when result < 0), PO receive increments, order fulfill deducts with backorders allowed negative (migration 0051); low-stock filter on purchase orders |
+| Segments | Built | Saved conditions (`equals/contains/gte/lte`, AND semantics) over any record type; `POST /api/v1/segments/:id/evaluate` returns matching ids (≤500) |
+| Cadences | Built | Multi-step sequences (email/task/call) with per-step delays; enroll by entity list or segment; worker tick + manual `POST /api/v1/cadences/process` creates approval-gated actions (email steps personalize `{{name}}`, skip when no recipient address) |
+| Custom modules | Built | Admin-defined record types (key/label/layout) with generic records API (create/list/get/patch/delete) honoring Studio custom-field defs when present; deleting a module deletes its records; Settings panel |
+| Omnichannel inbound | Built | WhatsApp-style signed-key webhook (`OMNI_WEBHOOK_KEY`, `x-omni-key`) creates conversations and links chatter posts to people by email; public live-chat widget page (`/live-chat`) with session + polling; unified inbox (`GET /api/v1/omnichannel/inbox`) merges chatter + omni messages; replies recorded as outbound messages (provider delivery needs credentials) |
+| Mobile | Built (PWA) | Installable PWA (manifest + service worker) is the mobile experience; no native iOS/Android apps |
+| ML scoring | Built | Logistic-regression training on labeled deals/leads (`POST /api/v1/einstein/models/train`, ≥3 per class, models stored in `ai_models`); `POST /api/v1/einstein/models/predict` writes `win_probability`/`lead_score` with per-feature contributions and supersedes heuristic scores when a model exists |

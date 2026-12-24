@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { TenantId } from "@engine/contracts";
+import { TenantId, type EntityType } from "@engine/contracts";
 import {
   createAppPool,
   createAction,
@@ -160,6 +160,29 @@ import {
   listDocumentFolders,
   getDocumentFolder,
   deleteDocumentFolder,
+  createAiModel,
+  getLatestAiModel,
+  createSegment,
+  listSegments,
+  getSegment,
+  deleteSegment,
+  createCadence,
+  listCadences,
+  getCadence,
+  enrollInCadence,
+  listDueEnrollments,
+  advanceEnrollment,
+  listCadenceEnrollments,
+  createCustomModule,
+  listCustomModules,
+  getCustomModuleByKey,
+  updateCustomModule,
+  deleteCustomModule,
+  findOrCreateConversation,
+  getOmniConversation,
+  listOmniConversations,
+  addOmniMessage,
+  listOmniMessages,
   createChatterGroup,
   listChatterGroupsForUser,
   getChatterGroup,
@@ -230,6 +253,11 @@ import {
   latestAiScoresForEntity,
   upsertCpqConfig,
   getCpqConfig,
+  createCpqRule,
+  listCpqRules,
+  deleteCpqRule,
+  recordStockMovement,
+  listInventoryMovements,
   type VendorInvoiceStatus,
   type PurchaseOrderStatus,
   type PartnerMdfStatus,
@@ -244,6 +272,7 @@ import {
   createShipment,
   createPayment,
   createProduct,
+  getProductById,
   createRefund,
   getInvoice,
   getOrder,
@@ -301,7 +330,7 @@ import { rankActions, scoreDeal, RENEWAL_WATCH_DAYS, type DealContext } from "@e
 import { B2B_SAAS_PACK, evaluatePackRules, getPack, listPacks, seedPackFields, type PackRule } from "@engine/vertical-packs";
 import { ApprovalError, PolicyError, authorize, decideApproval, guardText, recordAudit, DISCOUNT_APPROVAL_THRESHOLD_PCT, QUOTE_APPROVAL_THRESHOLD_USD, type Actor } from "@engine/policy";
 import { explainEntity } from "@engine/record-graph";
-import { APP_PAGE_HTML, LOGIN_PAGE_HTML, UNSUBSCRIBE_PAGE_HTML, PORTAL_PAGE_HTML, PORTAL_SUBMIT_LEAD_HTML, PORTAL_SUBMIT_CONTACT_HTML, PORTAL_QUOTES_HTML, PORTAL_DOCUMENTS_HTML, PORTAL_KNOWLEDGE_HTML, PORTAL_PROFILE_HTML, VENDOR_PORTAL_HTML, PARTNER_PORTAL_HTML, PWA_ICON_SVG, PWA_MANIFEST_JSON, PWA_SW_JS } from "./pages.js";
+import { APP_PAGE_HTML, LOGIN_PAGE_HTML, UNSUBSCRIBE_PAGE_HTML, PORTAL_PAGE_HTML, PORTAL_SUBMIT_LEAD_HTML, PORTAL_SUBMIT_CONTACT_HTML, PORTAL_QUOTES_HTML, PORTAL_DOCUMENTS_HTML, PORTAL_KNOWLEDGE_HTML, PORTAL_PROFILE_HTML, VENDOR_PORTAL_HTML, PARTNER_PORTAL_HTML, PWA_ICON_SVG, PWA_MANIFEST_JSON, PWA_SW_JS, LIVECHAT_PAGE_HTML } from "./pages.js";
 import {
   SLACK_HELP_TEXT,
   STAGE_PROBABILITIES,
@@ -345,6 +374,9 @@ import { signPortalMfaToken, verifyPortalMfaToken } from "./portalAuth.js";
 import { buildSamlClient, samlConfigFromEnv } from "./saml.js";
 import { RoutingCpqProvider } from "./cpqProvider.js";
 import { optimizeRoute } from "./fieldService.js";
+import { DEAL_FEATURE_NAMES, LEAD_FEATURE_NAMES, predictLogistic, trainLogistic, type TrainRow } from "./ml.js";
+import { matchesSegment, nextDueAt, parseCadenceSteps, parseSegmentConditions } from "./cadences.js";
+import { evaluateConfiguration } from "./cpq.js";
 import Fastify from "fastify";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 
@@ -2057,6 +2089,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       routePath === "/api/v1/auth/logout" ||
       routePath.startsWith("/api/v1/auth/saml/") ||
       routePath.startsWith("/api/v1/integrations/sync/") ||
+      routePath === "/live-chat" ||
+      routePath.startsWith("/api/v1/omnichannel/inbound/") ||
+      routePath.startsWith("/api/v1/omnichannel/livechat/") ||
       routePath.startsWith("/portal") ||
       routePath.startsWith("/api/v1/portal/")
     ) {
@@ -2611,6 +2646,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
   app.get("/unsubscribe", async (_req, reply) =>
     reply.type("text/html").send(UNSUBSCRIBE_PAGE_HTML),
+  );
+
+  app.get("/live-chat", async (_req, reply) =>
+    reply.type("text/html").send(LIVECHAT_PAGE_HTML),
   );
 
   app.get("/portal", async (_req, reply) =>
@@ -8012,6 +8051,19 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           { statusCode: 409 },
         );
       }
+      for (const line of found.lines) {
+        if (!line.productId) continue;
+        await recordStockMovement(db, {
+          tenantId,
+          productId: line.productId,
+          delta: -line.qty,
+          reason: "sale",
+          referenceType: "order",
+          referenceId: id,
+          createdBy: req.ctx.userId,
+          allowNegative: true,
+        });
+      }
       return setOrderStatus(db, tenantId, id, "fulfilled");
     });
     if (!order) {
@@ -8586,6 +8638,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
             await processWorkflowEscalations();
           } catch (err) {
             console.error("workflow escalation processing failed:", err);
+          }
+          try {
+            await processCadences();
+          } catch (err) {
+            console.error("cadence processing failed:", err);
           }
         };
         await publishRefresh();
@@ -16751,6 +16808,1037 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       return reply.status(404).send({ error: "not_found", message: "part not found" });
     }
     return { part: "part" in outcome ? outcome.part : null };
+  });
+
+  /* ================= CPQ configurator + inventory ================= */
+
+  app.post("/api/v1/cpq/rules", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { name?: unknown; kind?: unknown; triggerSku?: unknown; targetSku?: unknown; discountPct?: unknown; message?: unknown };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const triggerSku = typeof body.triggerSku === "string" ? body.triggerSku.trim() : "";
+    const targetSku = typeof body.targetSku === "string" ? body.targetSku.trim() : "";
+    const kind = body.kind;
+    if (!name || !triggerSku || !targetSku || (kind !== "bundle_discount" && kind !== "required_product" && kind !== "incompatible")) {
+      return reply.status(400).send({ error: "bad_request", message: "name, kind (bundle_discount|required_product|incompatible), triggerSku, and targetSku are required" });
+    }
+    const discountPct =
+      body.discountPct === undefined || body.discountPct === null ? null : typeof body.discountPct === "number" && Number.isFinite(body.discountPct) && body.discountPct >= 0 && body.discountPct <= 100 ? body.discountPct : undefined;
+    if (discountPct === undefined) {
+      return reply.status(400).send({ error: "bad_request", message: "discountPct must be a number 0..100 when provided" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const rule = await withTenant(pool, tenantId, (db) =>
+      createCpqRule(db, {
+        tenantId,
+        name,
+        kind,
+        triggerSku,
+        targetSku,
+        discountPct,
+        message: typeof body.message === "string" && body.message.trim() ? body.message.trim() : null,
+      }),
+    );
+    return reply.status(201).send({ rule });
+  });
+
+  app.get("/api/v1/cpq/rules", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const rules = await withTenant(pool, tenantId, (db) => listCpqRules(db, tenantId, false));
+    return { rules };
+  });
+
+  app.delete("/api/v1/cpq/rules/:id", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid rule id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const deleted = await withTenant(pool, tenantId, (db) => deleteCpqRule(db, tenantId, id));
+    if (!deleted) {
+      return reply.status(404).send({ error: "not_found", message: "rule not found" });
+    }
+    return { deleted: true };
+  });
+
+  app.post("/api/v1/cpq/configure", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { lines?: unknown };
+    const rawLines = Array.isArray(body.lines) ? body.lines : [];
+    if (rawLines.length === 0 || rawLines.length > 50) {
+      return reply.status(400).send({ error: "bad_request", message: "lines must contain 1 to 50 items" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const products = await listProducts(db, tenantId);
+      const byId = new Map(products.map((p) => [p.id, p]));
+      const bySku = new Map(products.map((p) => [p.sku, p]));
+      const priceBySku = new Map(products.map((p) => [p.sku, p.unitPriceUsd]));
+      const inputLines: Array<{ sku: string; qty: number }> = [];
+      for (const raw of rawLines) {
+        const line = (raw ?? {}) as { productId?: unknown; sku?: unknown; qty?: unknown };
+        const product =
+          (typeof line.productId === "string" ? byId.get(line.productId) : undefined) ??
+          (typeof line.sku === "string" ? bySku.get(line.sku) : undefined);
+        const qty = typeof line.qty === "number" && Number.isInteger(line.qty) && line.qty > 0 ? line.qty : null;
+        if (!product || qty === null) {
+          throw Object.assign(new Error("each line needs a catalog product and a positive integer quantity"), { statusCode: 400 });
+        }
+        inputLines.push({ sku: product.sku, qty });
+      }
+      const rules = await listCpqRules(db, tenantId, true);
+      return evaluateConfiguration(inputLines, rules, priceBySku);
+    });
+    return result;
+  });
+
+  /* ================= Segments & cadences ================= */
+  const SEGMENT_ENTITY_TYPES = ["lead", "deal", "person", "account", "case", "order", "contract", "activity"];
+
+  function fieldStr(fields: Map<string, unknown>, key: string): string {
+    const v = fields.get(key);
+    return typeof v === "string" ? v : v === null || v === undefined ? "" : String(v);
+  }
+
+  async function evaluateSegmentIds(
+    db: Queryable,
+    tenantId: string,
+    segment: { entityType: string; conditions: unknown },
+  ): Promise<string[]> {
+    const conditions = segment.conditions as Array<{ field: string; op: "equals" | "contains" | "gte" | "lte"; value: string }>;
+    const entities = await listEntities(db, tenantId, segment.entityType as EntityType, { limit: 500 });
+    const byEntity = await currentFieldsForType(db, tenantId, segment.entityType);
+    const ids: string[] = [];
+    for (const e of entities) {
+      if (matchesSegment(byEntity.get(e.id) ?? new Map(), conditions)) ids.push(e.id);
+    }
+    return ids;
+  }
+
+  async function processCadences(onlyTenantId?: string): Promise<{ processed: number; completed: number; skipped: number }> {
+    const due = await listDueEnrollments(adminPool, onlyTenantId ?? null, new Date().toISOString(), 200);
+    let processed = 0;
+    let completed = 0;
+    let skipped = 0;
+    const byTenant = new Map<string, typeof due>();
+    for (const d of due) {
+      const arr = byTenant.get(d.tenantId) ?? [];
+      arr.push(d);
+      byTenant.set(d.tenantId, arr);
+    }
+    for (const [tenantId, rows] of byTenant) {
+      await withTenant(pool, tenantId, async (db) => {
+        for (const row of rows) {
+          const entity = await getEntity(db, tenantId, row.entityId);
+          const step = row.steps[row.currentStep];
+          if (!entity || !step) {
+            await advanceEnrollment(db, { tenantId, id: row.id, currentStep: row.currentStep, nextDueAt: new Date().toISOString(), status: "completed" });
+            completed++;
+            continue;
+          }
+          const fields = (await currentFieldsForType(db, tenantId, row.entityType)).get(row.entityId) ?? new Map<string, unknown>();
+          if (step.channel === "email") {
+            const to = fieldStr(fields, "email") || fieldStr(fields, "contactEmail") || fieldStr(fields, "contact_email");
+            if (!to) {
+              skipped++;
+            } else {
+              const bodyText = (typeof step.body === "string" && step.body ? step.body : `Hello ${entity.name ?? ""}, following up.`)
+                .replaceAll("{{name}}", entity.name ?? to);
+              await createAction(db, {
+                tenantId,
+                type: "send_email",
+                targetEntityId: row.entityId,
+                payload: { to, subject: typeof step.subject === "string" && step.subject ? step.subject : row.cadenceName, bodyText, cadenceId: row.cadenceId, step: row.currentStep },
+              });
+            }
+          } else if (step.channel === "task") {
+            await createAction(db, {
+              tenantId,
+              type: "follow_up",
+              targetEntityId: row.entityId,
+              payload: { cadenceId: row.cadenceId, step: row.currentStep, channel: "task", note: typeof step.body === "string" && step.body ? step.body : `Cadence step ${row.currentStep + 1} task` },
+            });
+          } else {
+            const t = typeof step.actionType === "string" && ["follow_up", "book_meeting", "send_email", "send_message"].includes(step.actionType) ? step.actionType : "follow_up";
+            await createAction(db, {
+              tenantId,
+              type: t,
+              targetEntityId: row.entityId,
+              payload: { cadenceId: row.cadenceId, step: row.currentStep, channel: "call", note: typeof step.body === "string" && step.body ? step.body : "Cadence call step" },
+            });
+          }
+          const next = row.currentStep + 1;
+          const done = next >= row.steps.length;
+          await advanceEnrollment(db, {
+            tenantId,
+            id: row.id,
+            currentStep: next,
+            nextDueAt: done ? new Date().toISOString() : nextDueAt(new Date(), row.steps[next]?.delayDays ?? 0).toISOString(),
+            status: done ? "completed" : "active",
+          });
+          processed++;
+          if (done) completed++;
+        }
+      });
+    }
+    return { processed, completed, skipped };
+  }
+
+  app.post("/api/v1/segments", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { name?: unknown; entityType?: unknown; conditions?: unknown };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const entityType = typeof body.entityType === "string" ? body.entityType : "";
+    const conditions = parseSegmentConditions(body.conditions);
+    if (!name || !SEGMENT_ENTITY_TYPES.includes(entityType) || !conditions) {
+      return reply.status(400).send({ error: "bad_request", message: `name, entityType (${SEGMENT_ENTITY_TYPES.join(", ")}) and valid conditions are required` });
+    }
+    const tenantId = req.ctx.tenantId;
+    const segment = await withTenant(pool, tenantId, (db) =>
+      createSegment(db, { tenantId, name, entityType, conditions, createdBy: req.ctx.userId }),
+    );
+    return reply.status(201).send({ segment });
+  });
+
+  app.get("/api/v1/segments", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const segments = await withTenant(pool, tenantId, (db) => listSegments(db, tenantId));
+    return { segments };
+  });
+
+  app.delete("/api/v1/segments/:id", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid segment id" });
+    const tenantId = req.ctx.tenantId;
+    const deleted = await withTenant(pool, tenantId, (db) => deleteSegment(db, tenantId, id));
+    if (!deleted) return reply.status(404).send({ error: "not_found", message: "segment not found" });
+    return { ok: true };
+  });
+
+  app.post("/api/v1/segments/:id/evaluate", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid segment id" });
+    const tenantId = req.ctx.tenantId;
+    const entityIds = await withTenant(pool, tenantId, async (db) => {
+      const segment = await getSegment(db, tenantId, id);
+      if (!segment) return null;
+      return evaluateSegmentIds(db, tenantId, segment);
+    });
+    if (!entityIds) return reply.status(404).send({ error: "not_found", message: "segment not found" });
+    return { count: entityIds.length, entityIds: entityIds.slice(0, 500) };
+  });
+
+  app.post("/api/v1/cadences", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { name?: unknown; entityType?: unknown; steps?: unknown };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const entityType = typeof body.entityType === "string" ? body.entityType : "";
+    const parsed = parseCadenceSteps(body.steps);
+    if (!name || !SEGMENT_ENTITY_TYPES.includes(entityType) || !parsed) {
+      return reply.status(400).send({ error: "bad_request", message: `name, entityType (${SEGMENT_ENTITY_TYPES.join(", ")}) and valid steps [{delayDays,channel:"email"|"task"|"call"}] are required` });
+    }
+    const steps = parsed.map((s) => ({
+      delayDays: s.delayDays,
+      channel: s.channel as "email" | "task" | "call",
+      ...(typeof s.subject === "string" && s.subject ? { subject: s.subject } : {}),
+      ...(typeof s.body === "string" && s.body ? { body: s.body } : {}),
+      ...(typeof s.actionType === "string" && s.actionType ? { actionType: s.actionType } : {}),
+    }));
+    const tenantId = req.ctx.tenantId;
+    const cadence = await withTenant(pool, tenantId, (db) =>
+      createCadence(db, { tenantId, name, entityType, steps, createdBy: req.ctx.userId }),
+    );
+    return reply.status(201).send({ cadence });
+  });
+
+  app.get("/api/v1/cadences", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const cadences = await withTenant(pool, tenantId, (db) => listCadences(db, tenantId));
+    return { cadences };
+  });
+
+  app.get("/api/v1/cadences/:id/enrollments", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid cadence id" });
+    const tenantId = req.ctx.tenantId;
+    const enrollments = await withTenant(pool, tenantId, async (db) => {
+      const cadence = await getCadence(db, tenantId, id);
+      if (!cadence) return null;
+      return listCadenceEnrollments(db, tenantId, id);
+    });
+    if (!enrollments) return reply.status(404).send({ error: "not_found", message: "cadence not found" });
+    return { enrollments };
+  });
+
+  app.post("/api/v1/cadences/:id/enroll", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid cadence id" });
+    const body = (req.body ?? {}) as { entityIds?: unknown; segmentId?: unknown };
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const cadence = await getCadence(db, tenantId, id);
+      if (!cadence) return { notFound: true as const };
+      let ids: string[] = [];
+      if (Array.isArray(body.entityIds)) {
+        ids = body.entityIds.filter((v): v is string => typeof v === "string" && TenantId.safeParse(v).success);
+      } else if (typeof body.segmentId === "string") {
+        const segment = await getSegment(db, tenantId, body.segmentId);
+        if (!segment) return { badSegment: true as const };
+        if (segment.entityType !== cadence.entityType) return { typeMismatch: true as const };
+        ids = await evaluateSegmentIds(db, tenantId, segment);
+      } else {
+        return { badInput: true as const };
+      }
+      if (ids.length > 500) return { tooMany: true as const };
+      let enrolled = 0;
+      let duplicates = 0;
+      let skippedCount = 0;
+      for (const entityId of ids) {
+        const entity = await getEntity(db, tenantId, entityId);
+        if (!entity || entity.entityType !== cadence.entityType) {
+          skippedCount++;
+          continue;
+        }
+        const res = await enrollInCadence(db, {
+          tenantId,
+          cadenceId: id,
+          entityId,
+          enrolledBy: req.ctx.userId,
+          firstStepDelayDays: cadence.steps[0]?.delayDays ?? 0,
+        });
+        if (res.created) enrolled++;
+        else duplicates++;
+      }
+      return { enrolled, duplicates, skipped: skippedCount };
+    });
+    if ("notFound" in outcome) return reply.status(404).send({ error: "not_found", message: "cadence not found" });
+    if ("badSegment" in outcome) return reply.status(404).send({ error: "not_found", message: "segment not found" });
+    if ("typeMismatch" in outcome) return reply.status(400).send({ error: "bad_request", message: "segment entity type does not match cadence entity type" });
+    if ("badInput" in outcome) return reply.status(400).send({ error: "bad_request", message: "entityIds[] or segmentId is required" });
+    if ("tooMany" in outcome) return reply.status(400).send({ error: "bad_request", message: "at most 500 entities per enroll call" });
+    return { enrolled: outcome.enrolled, duplicates: outcome.duplicates, skipped: outcome.skipped };
+  });
+
+  app.post("/api/v1/cadences/process", async (req) => {
+    requireAdmin(req.ctx);
+    return processCadences(req.ctx.tenantId);
+  });
+
+  /* ================= Custom modules ================= */
+  const BUILTIN_MODULE_KEYS = ["person", "account", "deal", "activity", "document", "case", "order", "lead", "contract", "target", "quote", "project", "task"];
+
+  function plainFields(fields: Map<string, unknown>): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of fields) out[k.startsWith("custom.") ? k.slice("custom.".length) : k] = v;
+    return out;
+  }
+
+  function moduleRecordView(
+    entity: { id: string; name: string | null; createdAt: string; updatedAt: string },
+    fields: Map<string, unknown>,
+  ) {
+    const plain = plainFields(fields);
+    return {
+      id: entity.id,
+      name: entity.name ?? (typeof plain.name === "string" ? plain.name : ""),
+      fields: { ...plain, name: entity.name ?? plain.name },
+      createdAt: entity.createdAt,
+      updatedAt: entity.updatedAt,
+    };
+  }
+
+  async function validatedModuleWrites(
+    db: Queryable,
+    tenantId: string,
+    key: string,
+    raw: Record<string, unknown>,
+  ): Promise<Array<{ storedKey: string; value: unknown }> | { unknownField: string }> {
+    const defs = await db.query<{ key: string }>(
+      `SELECT key FROM custom_field_defs WHERE tenant_id = $1 AND entity_type = $2`,
+      [tenantId, key],
+    );
+    const defKeys = new Set(defs.rows.map((d) => d.key));
+    const writes: Array<{ storedKey: string; value: unknown }> = [];
+    for (const [k, v] of Object.entries(raw)) {
+      const bare = k.startsWith("custom.") ? k.slice("custom.".length) : k;
+      if (defKeys.size > 0 && !defKeys.has(bare)) return { unknownField: bare };
+      writes.push({ storedKey: defKeys.size > 0 ? `custom.${bare}` : k, value: v });
+    }
+    return writes;
+  }
+
+  async function resolveModuleKey(db: Queryable, tenantId: string, key: string) {
+    const custom = await getCustomModuleByKey(db, tenantId, key);
+    if (custom) return { kind: "custom" as const, module: custom };
+    if (BUILTIN_MODULE_KEYS.includes(key)) return { kind: "builtin" as const, module: null };
+    return null;
+  }
+
+  app.get("/api/v1/modules", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const custom = await withTenant(pool, tenantId, (db) => listCustomModules(db, tenantId));
+    return { builtin: BUILTIN_MODULE_KEYS, custom };
+  });
+
+  app.post("/api/v1/modules", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { key?: unknown; label?: unknown; pluralLabel?: unknown; layout?: unknown };
+    const key = typeof body.key === "string" ? body.key.trim() : "";
+    const label = typeof body.label === "string" ? body.label.trim() : "";
+    if (!/^[a-z][a-z0-9_]*$/.test(key) || !label) {
+      return reply.status(400).send({ error: "bad_request", message: "key must match ^[a-z][a-z0-9_]*$ and label is required" });
+    }
+    if (BUILTIN_MODULE_KEYS.includes(key)) {
+      return reply.status(409).send({ error: "conflict", message: `key ${key} is a built-in module` });
+    }
+    const tenantId = req.ctx.tenantId;
+    const mod = await withTenant(pool, tenantId, (db) =>
+      createCustomModule(db, {
+        tenantId,
+        key,
+        label,
+        pluralLabel: typeof body.pluralLabel === "string" && body.pluralLabel.trim() ? body.pluralLabel.trim() : null,
+        layout: body.layout ?? {},
+      }),
+    );
+    if (!mod) return reply.status(409).send({ error: "conflict", message: `module key already exists: ${key}` });
+    return reply.status(201).send({ module: mod });
+  });
+
+  app.patch("/api/v1/modules/:key", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { key } = req.params as { key: string };
+    const body = (req.body ?? {}) as { label?: unknown; pluralLabel?: unknown; layout?: unknown };
+    const tenantId = req.ctx.tenantId;
+    const updated = await withTenant(pool, tenantId, async (db) => {
+      const mod = await getCustomModuleByKey(db, tenantId, key);
+      if (!mod) return null;
+      return updateCustomModule(db, tenantId, mod.id, {
+        label: typeof body.label === "string" && body.label.trim() ? body.label.trim() : undefined,
+        pluralLabel: typeof body.pluralLabel === "string" ? body.pluralLabel : undefined,
+        layout: body.layout !== undefined ? body.layout : undefined,
+      });
+    });
+    if (!updated) return reply.status(404).send({ error: "not_found", message: "custom module not found" });
+    return { module: updated };
+  });
+
+  app.delete("/api/v1/modules/:key", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { key } = req.params as { key: string };
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const mod = await getCustomModuleByKey(db, tenantId, key);
+      if (!mod) return null;
+      const countRes = await db.query<{ n: string }>(
+        `SELECT count(*)::text AS n FROM entities WHERE tenant_id = $1 AND entity_type = $2`,
+        [tenantId, key],
+      );
+      const deletedRecords = Number(countRes.rows[0]?.n ?? 0);
+      await db.query(
+        `UPDATE actions SET target_entity_id = NULL WHERE tenant_id = $1 AND target_entity_id IN (SELECT id FROM entities WHERE tenant_id = $1 AND entity_type = $2)`,
+        [tenantId, key],
+      );
+      await db.query(`DELETE FROM entities WHERE tenant_id = $1 AND entity_type = $2`, [tenantId, key]);
+      await deleteCustomModule(db, tenantId, mod.id);
+      return { deletedRecords };
+    });
+    if (!outcome) return reply.status(404).send({ error: "not_found", message: "custom module not found" });
+    return { ok: true, deletedRecords: outcome.deletedRecords };
+  });
+
+  function parseModuleFieldsArg(body: { fields?: unknown }): Record<string, unknown> | null {
+    if (body.fields === undefined || body.fields === null) return {};
+    if (typeof body.fields !== "object" || Array.isArray(body.fields)) return null;
+    return body.fields as Record<string, unknown>;
+  }
+
+  app.get("/api/v1/modules/:key/records", async (req, reply) => {
+    const { key } = req.params as { key: string };
+    const q = req.query as { q?: string; limit?: string };
+    const limit = Math.min(200, Math.max(1, Number(q.limit ?? 100) || 100));
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const resolved = await resolveModuleKey(db, tenantId, key);
+      if (!resolved) return null;
+      const entities = await listEntities(db, tenantId, key as EntityType, { limit, search: q.q });
+      const byEntity = await currentFieldsForType(db, tenantId, key);
+      return entities.map((e) => moduleRecordView(e, byEntity.get(e.id) ?? new Map()));
+    });
+    if (!outcome) return reply.status(404).send({ error: "not_found", message: `unknown module: ${key}` });
+    return { records: outcome };
+  });
+
+  app.post("/api/v1/modules/:key/records", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { key } = req.params as { key: string };
+    const body = (req.body ?? {}) as { name?: unknown; fields?: unknown };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const rawFields = parseModuleFieldsArg(body);
+    if (!name || !rawFields) {
+      return reply.status(400).send({ error: "bad_request", message: "name and a fields object are required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const resolved = await resolveModuleKey(db, tenantId, key);
+      if (!resolved) return { notFound: true as const };
+      const writes = await validatedModuleWrites(db, tenantId, key, rawFields);
+      if ("unknownField" in writes) return { unknownField: writes.unknownField };
+      const entity = await createEntity(db, { tenantId, entityType: key as EntityType, name });
+      await setField(db, { tenantId, entityId: entity.id, field: "name", value: name, sourceId: `modules:${key}`, confidence: 1, model: "modules/api", promptVersion: "v1" });
+      for (const w of writes) {
+        await setField(db, { tenantId, entityId: entity.id, field: w.storedKey, value: w.value, sourceId: `modules:${key}`, confidence: 1, model: "modules/api", promptVersion: "v1" });
+      }
+      const fields = (await currentFieldsForType(db, tenantId, key)).get(entity.id) ?? new Map<string, unknown>();
+      return { record: moduleRecordView(entity, fields) };
+    });
+    if ("notFound" in outcome) return reply.status(404).send({ error: "not_found", message: `unknown module: ${key}` });
+    if ("unknownField" in outcome) return reply.status(400).send({ error: "bad_request", message: `unknown field for module ${key}: ${outcome.unknownField}` });
+    return reply.status(201).send({ record: outcome.record });
+  });
+
+  app.get("/api/v1/modules/:key/records/:id", async (req, reply) => {
+    const { key, id } = req.params as { key: string; id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid record id" });
+    const tenantId = req.ctx.tenantId;
+    const record = await withTenant(pool, tenantId, async (db) => {
+      const resolved = await resolveModuleKey(db, tenantId, key);
+      if (!resolved) return null;
+      const entity = await getEntity(db, tenantId, id);
+      if (!entity || entity.entityType !== key) return null;
+      const fields = (await currentFieldsForType(db, tenantId, key)).get(id) ?? new Map<string, unknown>();
+      return moduleRecordView(entity, fields);
+    });
+    if (!record) return reply.status(404).send({ error: "not_found", message: "record not found" });
+    return { record };
+  });
+
+  app.patch("/api/v1/modules/:key/records/:id", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { key, id } = req.params as { key: string; id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid record id" });
+    const body = (req.body ?? {}) as { name?: unknown; fields?: unknown };
+    const rawFields = parseModuleFieldsArg(body);
+    if (!rawFields) return reply.status(400).send({ error: "bad_request", message: "fields must be an object" });
+    const newName = typeof body.name === "string" && body.name.trim() ? body.name.trim() : null;
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const resolved = await resolveModuleKey(db, tenantId, key);
+      if (!resolved) return { notFound: true as const };
+      const entity = await getEntity(db, tenantId, id);
+      if (!entity || entity.entityType !== key) return { notFound: true as const };
+      const writes = await validatedModuleWrites(db, tenantId, key, rawFields);
+      if ("unknownField" in writes) return { unknownField: writes.unknownField };
+      if (newName) {
+        await db.query(`UPDATE entities SET name = $3 WHERE tenant_id = $1 AND id = $2`, [tenantId, id, newName]);
+        await setField(db, { tenantId, entityId: id, field: "name", value: newName, sourceId: `modules:${key}`, confidence: 1, model: "modules/api", promptVersion: "v1" });
+      }
+      for (const w of writes) {
+        await setField(db, { tenantId, entityId: id, field: w.storedKey, value: w.value, sourceId: `modules:${key}`, confidence: 1, model: "modules/api", promptVersion: "v1" });
+      }
+      const updated = await getEntity(db, tenantId, id);
+      const fields = (await currentFieldsForType(db, tenantId, key)).get(id) ?? new Map<string, unknown>();
+      return { record: moduleRecordView(updated ?? entity, fields) };
+    });
+    if ("notFound" in outcome) return reply.status(404).send({ error: "not_found", message: "record not found" });
+    if ("unknownField" in outcome) return reply.status(400).send({ error: "bad_request", message: `unknown field for module ${key}: ${outcome.unknownField}` });
+    return { record: outcome.record };
+  });
+
+  app.delete("/api/v1/modules/:key/records/:id", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { key, id } = req.params as { key: string; id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid record id" });
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const resolved = await resolveModuleKey(db, tenantId, key);
+      if (!resolved) return { notFound: true as const };
+      const entity = await getEntity(db, tenantId, id);
+      if (!entity || entity.entityType !== key) return { notFound: true as const };
+      await db.query(`UPDATE actions SET target_entity_id = NULL WHERE tenant_id = $1 AND target_entity_id = $2`, [tenantId, id]);
+      await db.query(`DELETE FROM entities WHERE tenant_id = $1 AND id = $2`, [tenantId, id]);
+      return { ok: true as const };
+    });
+    if ("notFound" in outcome) return reply.status(404).send({ error: "not_found", message: "record not found" });
+    return { ok: true };
+  });
+
+  /* ================= Omnichannel inbound ================= */
+  async function resolveOmniTenant(req: FastifyRequest, bodyTenant?: unknown): Promise<string | null> {
+    const fromReq = await resolvePortalTenant(req);
+    if (fromReq) return fromReq;
+    const needle = typeof bodyTenant === "string" ? bodyTenant.trim() : "";
+    if (!needle) return null;
+    const tenant = await findTenantByName(adminPool, needle);
+    return tenant?.id ?? null;
+  }
+
+  app.post("/api/v1/omnichannel/inbound/whatsapp", async (req, reply) => {
+    const expectedKey = process.env.OMNI_WEBHOOK_KEY ?? "";
+    if (!expectedKey) {
+      return reply.status(503).send({ error: "not_configured", message: "omnichannel inbound is not configured (set OMNI_WEBHOOK_KEY)" });
+    }
+    if (req.headers["x-omni-key"] !== expectedKey) {
+      return reply.status(401).send({ error: "unauthorized", message: "invalid omnichannel webhook key" });
+    }
+    const body = (req.body ?? {}) as { from?: unknown; name?: unknown; email?: unknown; text?: unknown; tenantId?: unknown; tenant?: unknown };
+    const tenantId = await resolveOmniTenant(req, body.tenantId ?? body.tenant);
+    if (!tenantId) return reply.status(400).send({ error: "bad_request", message: "?tenant= query parameter, x-portal-tenant header, or body tenantId is required" });
+    const from = typeof body.from === "string" ? body.from.trim() : "";
+    const text = typeof body.text === "string" ? body.text.trim() : "";
+    if (!from || !text) return reply.status(400).send({ error: "bad_request", message: "from and text are required" });
+    const contactName = typeof body.name === "string" && body.name.trim() ? body.name.trim() : null;
+    const contactEmail = typeof body.email === "string" && body.email.trim() ? body.email.trim().toLowerCase() : null;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const { conversation } = await findOrCreateConversation(db, {
+        tenantId,
+        channel: "whatsapp",
+        externalId: from,
+        contactEmail,
+        contactName,
+      });
+      const message = await addOmniMessage(db, {
+        tenantId,
+        conversationId: conversation.id,
+        direction: "in",
+        body: text,
+        senderLabel: contactName ?? from,
+      });
+      let linkedEntityId: string | null = null;
+      if (contactEmail) {
+        linkedEntityId =
+          (await findEntityIdByFieldValue(db, tenantId, "person", "email", contactEmail)) ??
+          (await findEntityIdByFieldValue(db, tenantId, "person", "contactEmail", contactEmail));
+      }
+      if (linkedEntityId) {
+        try {
+          const authorRes = await db.query<{ id: string }>(
+            `SELECT id FROM users WHERE tenant_id = $1 ORDER BY (CASE WHEN 'admin' = ANY(roles) THEN 0 ELSE 1 END), created_at ASC LIMIT 1`,
+            [tenantId],
+          );
+          const authorId = authorRes.rows[0]?.id;
+          if (authorId) {
+            await createChatterPost(db, {
+              tenantId,
+              authorId,
+              recordType: "person",
+              recordId: linkedEntityId,
+              content: `[WhatsApp] ${text}`,
+            });
+          }
+        } catch {
+          // Chatter linking is best-effort; the conversation/message are already stored.
+        }
+      }
+      return { conversationId: conversation.id, messageId: message.id, linkedEntityId };
+    });
+    return reply.status(201).send(outcome);
+  });
+
+  app.post("/api/v1/omnichannel/livechat/session", async (req, reply) => {
+    const body = (req.body ?? {}) as { tenant?: unknown; tenantId?: unknown; name?: unknown; email?: unknown };
+    const tenantId = await resolveOmniTenant(req, body.tenant ?? body.tenantId);
+    if (!tenantId) return reply.status(400).send({ error: "bad_request", message: "tenant is required" });
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const { conversation } = await findOrCreateConversation(db, {
+        tenantId,
+        channel: "livechat",
+        externalId: crypto.randomUUID(),
+        contactName: typeof body.name === "string" && body.name.trim() ? body.name.trim() : null,
+        contactEmail: typeof body.email === "string" && body.email.trim() ? body.email.trim().toLowerCase() : null,
+      });
+      return { conversationId: conversation.id };
+    });
+    return reply.status(201).send(outcome);
+  });
+
+  app.post("/api/v1/omnichannel/livechat/:id/messages", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid conversation id" });
+    const body = (req.body ?? {}) as { tenant?: unknown; tenantId?: unknown; body?: unknown; text?: unknown; name?: unknown };
+    const text = typeof body.body === "string" ? body.body.trim() : typeof body.text === "string" ? body.text.trim() : "";
+    if (!text) return reply.status(400).send({ error: "bad_request", message: "body is required" });
+    const tenantId = await resolveOmniTenant(req, body.tenant ?? body.tenantId);
+    if (!tenantId) return reply.status(400).send({ error: "bad_request", message: "tenant is required" });
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const conversation = await getOmniConversation(db, tenantId, id);
+      if (!conversation || conversation.channel !== "livechat") return null;
+      return addOmniMessage(db, {
+        tenantId,
+        conversationId: id,
+        direction: "in",
+        body: text,
+        senderLabel: typeof body.name === "string" && body.name.trim() ? body.name.trim() : "visitor",
+      });
+    });
+    if (!outcome) return reply.status(404).send({ error: "not_found", message: "conversation not found" });
+    return reply.status(201).send({ message: outcome });
+  });
+
+  app.get("/api/v1/omnichannel/livechat/:id/messages", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid conversation id" });
+    const tenantId = await resolveOmniTenant(req);
+    if (!tenantId) return reply.status(400).send({ error: "bad_request", message: "tenant is required (?tenant=)" });
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const conversation = await getOmniConversation(db, tenantId, id);
+      if (!conversation || conversation.channel !== "livechat") return null;
+      return listOmniMessages(db, tenantId, id, 100);
+    });
+    if (!outcome) return reply.status(404).send({ error: "not_found", message: "conversation not found" });
+    return { messages: outcome };
+  });
+
+  app.get("/api/v1/omnichannel/conversations", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const conversations = await withTenant(pool, tenantId, (db) => listOmniConversations(db, tenantId, 100));
+    return { conversations };
+  });
+
+  app.get("/api/v1/omnichannel/conversations/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid conversation id" });
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const conversation = await getOmniConversation(db, tenantId, id);
+      if (!conversation) return null;
+      const messages = await listOmniMessages(db, tenantId, id, 100);
+      return { conversation, messages };
+    });
+    if (!outcome) return reply.status(404).send({ error: "not_found", message: "conversation not found" });
+    return outcome;
+  });
+
+  app.post("/api/v1/omnichannel/conversations/:id/reply", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) return reply.status(400).send({ error: "bad_request", message: "invalid conversation id" });
+    const body = (req.body ?? {}) as { body?: unknown; text?: unknown };
+    const text = typeof body.body === "string" ? body.body.trim() : typeof body.text === "string" ? body.text.trim() : "";
+    if (!text) return reply.status(400).send({ error: "bad_request", message: "body is required" });
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const conversation = await getOmniConversation(db, tenantId, id);
+      if (!conversation) return null;
+      return addOmniMessage(db, { tenantId, conversationId: id, direction: "out", body: text, senderLabel: req.ctx.userId });
+    });
+    if (!outcome) return reply.status(404).send({ error: "not_found", message: "conversation not found" });
+    return reply.status(201).send({ message: outcome });
+  });
+
+  app.get("/api/v1/omnichannel/inbox", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const items = await withTenant(pool, tenantId, async (db) => {
+      const res = await db.query<{ at: string; channel: string; text: string; entityType: string; entityId: string; label: string }>(
+        `(SELECT created_at::text AS at, 'chatter' AS channel, content AS text, record_type AS "entityType", record_id::text AS "entityId", 'Chatter' AS label
+          FROM chatter_posts WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 15)
+         UNION ALL
+         (SELECT m.created_at::text AS at, c.channel AS channel, m.body AS text, 'conversation' AS "entityType", c.id::text AS "entityId",
+                 COALESCE(c.contact_name, c.contact_email, c.external_id) AS label
+          FROM omnichannel_messages m
+          JOIN omnichannel_conversations c ON c.id = m.conversation_id
+          WHERE m.tenant_id = $1 ORDER BY m.created_at DESC LIMIT 15)
+         ORDER BY at DESC LIMIT 30`,
+        [tenantId],
+      );
+      return res.rows;
+    });
+    return { items };
+  });
+
+  /* ================= ML scoring (logistic regression) ================= */
+  function clamp01(n: number): number {
+    return Math.min(1, Math.max(0, Number.isFinite(n) ? n : 0));
+  }
+
+  function truthyField(fields: Map<string, unknown>, key: string): boolean {
+    const v = fields.get(key);
+    if (v === true) return true;
+    if (typeof v === "string") return ["yes", "true", "1", "y"].includes(v.trim().toLowerCase());
+    return false;
+  }
+
+  const DEAL_STAGE_ORDINAL: Record<string, number> = {
+    discovery: 0, qualification: 0.2, evaluation: 0.4, proposal: 0.6, negotiation: 0.8,
+    closed: 1, won: 1, closed_won: 1, lost: 0, closed_lost: 0,
+  };
+
+  function dealLabel(stage: string): 0 | 1 | null {
+    const s = stage.trim().toLowerCase();
+    if (["closed", "won", "closed_won"].includes(s)) return 1;
+    if (["lost", "closed_lost"].includes(s)) return 0;
+    return null;
+  }
+
+  function dealFeatureVector(
+    stage: string,
+    amountUsd: number | null,
+    daysSinceReply: number,
+    activitiesLast14d: number,
+    hasChampion: boolean,
+    competitorMentioned: boolean,
+  ): number[] {
+    return [
+      clamp01(Math.log10(Math.max(0, amountUsd ?? 0) + 1) / 5),
+      hasChampion ? 1 : 0,
+      competitorMentioned ? 1 : 0,
+      clamp01(daysSinceReply / 60),
+      clamp01(activitiesLast14d / 10),
+      DEAL_STAGE_ORDINAL[stage.trim().toLowerCase()] ?? 0.3,
+    ];
+  }
+
+  async function dealModelVector(
+    db: Queryable,
+    tenantId: string,
+    dealId: string,
+  ): Promise<{ x: number[]; label: 0 | 1 | null } | null> {
+    const loaded = await dealEinsteinContext(db, tenantId, dealId);
+    if (!loaded) return null;
+    const { ctx } = dealContextFromFields(loaded.deal, loaded.fields);
+    return {
+      x: dealFeatureVector(ctx.stage, ctx.amountUsd ?? null, ctx.daysSinceReply, loaded.activitiesLast14d, ctx.hasChampion, ctx.competitorMentioned),
+      label: dealLabel(ctx.stage),
+    };
+  }
+
+  function leadLabel(fields: Map<string, unknown>): 0 | 1 | null {
+    const s = (fieldStr(fields, "status") || fieldStr(fields, "stage") || fieldStr(fields, "leadStatus")).trim().toLowerCase();
+    if (["converted", "won", "closed"].includes(s)) return 1;
+    if (["dead", "recycled", "disqualified", "lost"].includes(s)) return 0;
+    return null;
+  }
+
+  function leadFeatureVector(fields: Map<string, unknown>): number[] {
+    const email = (fieldStr(fields, "email") || fieldStr(fields, "contactEmail")).toLowerCase();
+    const domain = email.includes("@") ? email.split("@")[1] ?? "" : "";
+    const freeDomains = ["gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "icloud.com"];
+    const source = (fieldStr(fields, "source") || fieldStr(fields, "leadSource")).trim().toLowerCase();
+    return [
+      clamp01(Math.log1p(Math.max(0, fieldNum(fields, "companySize") ?? 0)) / 10),
+      domain && !freeDomains.includes(domain) ? 1 : 0,
+      ["website", "referral", "inbound", "demo", "webinar"].includes(source) ? 1 : 0,
+      clamp01((fieldNum(fields, "daysSinceReply") ?? 0) / 60),
+      clamp01((fieldNum(fields, "activitiesLast14d") ?? 0) / 10),
+      truthyField(fields, "hasChampion") || truthyField(fields, "champion") ? 1 : 0,
+    ];
+  }
+
+  app.post("/api/v1/einstein/models/train", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { entityType?: unknown };
+    const entityType = body.entityType === "lead" ? "lead" : body.entityType === "deal" ? "deal" : null;
+    if (!entityType) return reply.status(400).send({ error: "bad_request", message: 'entityType must be "deal" or "lead"' });
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const rows: TrainRow[] = [];
+      let positives = 0;
+      let negatives = 0;
+      if (entityType === "deal") {
+        const deals = await listEntities(db, tenantId, "deal", { limit: 1000 });
+        for (const deal of deals) {
+          if (rows.length >= 800) break;
+          const v = await dealModelVector(db, tenantId, deal.id);
+          if (!v || v.label === null) continue;
+          rows.push({ x: v.x, y: v.label });
+          if (v.label === 1) positives++; else negatives++;
+        }
+      } else {
+        const leads = await listEntities(db, tenantId, "lead", { limit: 1000 });
+        const byEntity = await currentFieldsForType(db, tenantId, "lead");
+        for (const lead of leads) {
+          if (rows.length >= 800) break;
+          const fields = byEntity.get(lead.id) ?? new Map<string, unknown>();
+          const label = leadLabel(fields);
+          if (label === null) continue;
+          rows.push({ x: leadFeatureVector(fields), y: label });
+          if (label === 1) positives++; else negatives++;
+        }
+      }
+      if (positives < 3 || negatives < 3) return { insufficient: true as const, positives, negatives };
+      let trained: ReturnType<typeof trainLogistic>;
+      try {
+        trained = trainLogistic(rows);
+      } catch {
+        return { insufficient: true as const, positives, negatives };
+      }
+      const model = await createAiModel(db, {
+        tenantId,
+        entityType,
+        featureNames: entityType === "deal" ? DEAL_FEATURE_NAMES : LEAD_FEATURE_NAMES,
+        weights: { bias: trained.bias, coefficients: trained.coefficients },
+        metrics: { accuracy: trained.accuracy, n: rows.length, positives, negatives },
+        trainedBy: req.ctx.userId,
+      });
+      return { model };
+    });
+    if ("insufficient" in outcome) {
+      return reply.status(400).send({
+        error: "insufficient_training_data",
+        message: "need at least 3 positive and 3 negative labeled records",
+        positives: outcome.positives,
+        negatives: outcome.negatives,
+      });
+    }
+    return reply.status(201).send({ model: outcome.model });
+  });
+
+  app.post("/api/v1/einstein/models/predict", async (req, reply) => {
+    const body = (req.body ?? {}) as { entityType?: unknown; entityId?: unknown };
+    const entityType = body.entityType === "lead" ? "lead" : body.entityType === "deal" ? "deal" : null;
+    const entityId = typeof body.entityId === "string" ? body.entityId : "";
+    if (!entityType || !TenantId.safeParse(entityId).success) {
+      return reply.status(400).send({ error: "bad_request", message: 'entityType "deal"|"lead" and a valid entityId are required' });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const model = await getLatestAiModel(db, tenantId, entityType);
+      if (!model) return { noModel: true as const };
+      let x: number[] | null = null;
+      if (entityType === "deal") {
+        const v = await dealModelVector(db, tenantId, entityId);
+        x = v?.x ?? null;
+      } else {
+        const lead = await getEntity(db, tenantId, entityId);
+        if (lead && lead.entityType === "lead") {
+          const fields = (await currentFieldsForType(db, tenantId, "lead")).get(entityId) ?? new Map<string, unknown>();
+          x = leadFeatureVector(fields);
+        }
+      }
+      if (!x) return { notFound: true as const };
+      const weights = model.weights as { bias?: unknown; coefficients?: unknown } | null;
+      const bias = typeof weights?.bias === "number" ? weights.bias : 0;
+      const coefficients = Array.isArray(weights?.coefficients)
+        ? weights.coefficients.map((c) => (typeof c === "number" ? c : 0))
+        : [];
+      const probability = predictLogistic({ bias, coefficients }, x);
+      const names = entityType === "deal" ? DEAL_FEATURE_NAMES : LEAD_FEATURE_NAMES;
+      const factors = names
+        .map((feature, i) => ({
+          feature,
+          value: x?.[i] ?? 0,
+          weight: coefficients[i] ?? 0,
+          contribution: (coefficients[i] ?? 0) * (x?.[i] ?? 0),
+        }))
+        .sort((a, b) => Math.abs(b.contribution) - Math.abs(a.contribution));
+      const score = await createAiScore(db, {
+        tenantId,
+        entityType,
+        entityId,
+        scoreType: entityType === "deal" ? "win_probability" : "lead_score",
+        score: Math.round(probability * 100),
+        factors: { modelId: model.id, probability, factors },
+      });
+      return { probability, score };
+    });
+    if ("noModel" in outcome) return reply.status(404).send({ error: "no_model", message: "no trained model for this entity type; POST /einstein/models/train first" });
+    if ("notFound" in outcome) return reply.status(404).send({ error: "not_found", message: "record not found" });
+    return { probability: outcome.probability, score: outcome.score };
+  });
+
+  app.get("/api/v1/products/:id/stock", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid product id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const data = await withTenant(pool, tenantId, async (db) => {
+      const product = await getProductById(db, tenantId, id);
+      if (!product) return null;
+      const movements = await listInventoryMovements(db, tenantId, id, 50);
+      return { product, quantity: product.stockQuantity, movements };
+    });
+    if (!data) {
+      return reply.status(404).send({ error: "not_found", message: "product not found" });
+    }
+    return data;
+  });
+
+  app.post("/api/v1/products/:id/stock-adjustments", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid product id" });
+    }
+    const body = (req.body ?? {}) as { quantity?: unknown; note?: unknown };
+    const quantity = typeof body.quantity === "number" && Number.isInteger(body.quantity) && body.quantity !== 0 ? body.quantity : null;
+    if (quantity === null) {
+      return reply.status(400).send({ error: "bad_request", message: "quantity (non-zero integer delta) is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const newQuantity = await withTenant(pool, tenantId, async (db) => {
+      const product = await getProductById(db, tenantId, id);
+      if (!product) return { notFound: true as const };
+      const updated = await recordStockMovement(db, {
+        tenantId,
+        productId: id,
+        delta: quantity,
+        reason: "adjustment",
+        note: typeof body.note === "string" ? body.note : null,
+        createdBy: req.ctx.userId,
+      });
+      return { quantity: updated };
+    });
+    if ("notFound" in newQuantity && newQuantity.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "product not found" });
+    }
+    return { quantity: "quantity" in newQuantity ? newQuantity.quantity : null };
+  });
+
+  app.post("/api/v1/admin/purchase-orders/:id/receive", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid purchase order id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const po = await getPurchaseOrder(db, tenantId, id);
+      if (!po) return { notFound: true as const };
+      const products = await listProducts(db, tenantId);
+      const bySku = new Map(products.map((p) => [p.sku, p]));
+      const byId = new Map(products.map((p) => [p.id, p]));
+      const rawLines = Array.isArray(po.lines) ? (po.lines as Array<Record<string, unknown>>) : [];
+      const received: Array<{ sku: string; qty: number }> = [];
+      const skipped: string[] = [];
+      for (const line of rawLines) {
+        const sku = typeof line.sku === "string" ? line.sku : "";
+        const productId = typeof line.productId === "string" ? line.productId : "";
+        const product = (productId ? byId.get(productId) : undefined) ?? (sku ? bySku.get(sku) : undefined);
+        const qty = typeof line.qty === "number" && Number.isInteger(line.qty) && line.qty > 0 ? line.qty : null;
+        if (!product || qty === null) {
+          skipped.push(sku || productId || "unknown");
+          continue;
+        }
+        await recordStockMovement(db, {
+          tenantId,
+          productId: product.id,
+          delta: qty,
+          reason: "purchase",
+          referenceType: "purchase_order",
+          referenceId: po.id,
+          createdBy: req.ctx.userId,
+        });
+        received.push({ sku: product.sku, qty });
+      }
+      await recordAudit(db, {
+        tenantId,
+        actorId: req.ctx.userId,
+        action: "purchase_order.received",
+        entityType: "purchase_order",
+        entityId: id,
+        details: { received, skipped },
+        ip: req.ip ?? null,
+      });
+      return { received, skipped };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "purchase order not found" });
+    }
+    return outcome;
   });
 
   return app;

@@ -63,10 +63,15 @@ No cycles. Interfaces live at the boundary of the *provider* module.
 14. `forecasting` (V2)
 15. `revenue-intelligence` (V2, after forecasting/intelligence/action-runtime)
 16. `conversational-actions` (V2, after integration-hub)
+17. `cpq-configurator` + `inventory` (native rules layer over connectors CPQ; stock ledger ties fulfill/PO-receive)
+18. `segments` + `cadences` (saved audiences + multi-step sequences over record-graph)
+19. `custom-modules` (tenant-defined record types over record-graph, Studio-governed fields)
+20. `omnichannel-inbound` (connectors: WhatsApp-style webhook + live chat into one inbox; mobile = PWA)
+21. `ml-scoring` (intelligence: logistic regression over labeled records, stored models, Einstein-compatible scores)
 
 ## Scoping decisions
 
-- **CPQ is an integration, not native.** `connectors` integrates the customer's CPQ system of record; `action-runtime` exposes `generate_quote`, `apply_discount`, `route_for_approval` as gated actions. Native CPQ is deferred.
+- **CPQ is an integration, not native.** `connectors` integrates the customer's CPQ system of record; `action-runtime` exposes `generate_quote`, `apply_discount`, `route_for_approval` as gated actions. Update: a native configurator rules layer (`cpq-configurator`, build order 17) now sits in front of the external CPQ — bundle/required/incompatible rules evaluated locally, external pricing still routed when configured.
 - **B2B-first**, with vertical packs layered on. One reference vertical pack (B2B SaaS) proves the loop in V1.
 - **Human-in-loop by default.** Autonomy is earned per action type via `learning` + `policy`.
 - **Event-sourced record.** Append-only log is the source of truth; the living record is a projection.

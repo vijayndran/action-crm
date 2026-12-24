@@ -14,6 +14,7 @@ export interface ProductRecord {
   sku: string;
   name: string;
   unitPriceUsd: number;
+  stockQuantity: number;
   active: boolean;
   createdAt: string;
 }
@@ -24,6 +25,7 @@ interface ProductRow {
   sku: string;
   name: string;
   unit_price_usd: string;
+  stock_quantity: number;
   active: boolean;
   created_at: Date;
 }
@@ -35,13 +37,14 @@ function mapProduct(row: ProductRow): ProductRecord {
     sku: row.sku,
     name: row.name,
     unitPriceUsd: num(row.unit_price_usd),
+    stockQuantity: row.stock_quantity ?? 0,
     active: row.active,
     createdAt: row.created_at.toISOString(),
   };
 }
 
 const PRODUCT_COLUMNS =
-  "id, tenant_id, sku, name, unit_price_usd, active, created_at";
+  "id, tenant_id, sku, name, unit_price_usd, stock_quantity, active, created_at";
 
 export async function createProduct(
   db: Queryable,
