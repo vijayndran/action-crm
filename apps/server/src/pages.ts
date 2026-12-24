@@ -1280,8 +1280,10 @@ ${STYLE}
       <button type="button" class="nav-btn" data-view="people">People</button>
       <button type="button" class="nav-btn" data-view="activity">Activity</button>
       <button type="button" class="nav-btn" data-view="audit">Audit log</button>
-      <button type="button" class="nav-btn" data-view="reports">Reports</button>
-      <button type="button" class="nav-btn" data-view="help">Help</button>
+<button type="button" class="nav-btn" data-view="reports">Reports</button>
+<button type="button" class="nav-btn" data-view="capture">Capture review <span class="nav-badge" id="badge-capture" hidden>0</span></button>
+<button type="button" class="nav-btn" data-view="forecast">Forecast &amp; risk</button>
+<button type="button" class="nav-btn" data-view="help">Help</button>
       <button type="button" class="nav-btn" data-view="settings" id="nav-settings" hidden>Settings</button>
     </nav>
     <div class="side-foot"></div>
@@ -1896,6 +1898,77 @@ ${STYLE}
     <ul class="rows" id="reports-actions"></ul>
   </section>
 
+  <section class="view" id="view-capture" hidden>
+    <h1 tabindex="-1">Capture review</h1>
+    <p class="page-sub">Field updates proposed from captured email, calls, and meetings. Nothing is written to the record until you apply it here — applied values carry their source and confidence as provenance.</p>
+    <p class="status" id="capture-status" role="status"></p>
+    <table class="fields accounts-table">
+      <caption>Pending captured updates</caption>
+      <thead><tr><th scope="col">Field</th><th scope="col">Proposed value</th><th scope="col">Source</th><th scope="col">Confidence</th><th scope="col">Evidence</th><th scope="col" class="right">Review</th></tr></thead>
+      <tbody id="capture-rows"></tbody>
+    </table>
+  </section>
+  <section class="view" id="view-forecast" hidden>
+    <h1 tabindex="-1">Forecast &amp; risk</h1>
+    <p class="page-sub">Weighted pipeline uses stage probabilities (discovery 10%, evaluation 25%, proposal 50%, negotiation 75%). Deal health is explainable — every score lists the factors behind it.</p>
+    <div class="filter-row">
+      <div class="filter-left">
+        <label class="home-caption" for="forecast-period">Period:
+          <select id="forecast-period" class="sort-select" aria-label="Forecast period">
+            <option value="month" selected>This month</option>
+            <option value="quarter">This quarter</option>
+          </select>
+        </label>
+        <button type="button" class="btn" id="forecast-refresh-btn">Refresh</button>
+      </div>
+    </div>
+    <p class="status" id="forecast-status" role="status"></p>
+    <div class="stats-row kpi-row">
+      <div class="stat-card">
+        <div class="kpi-top"><span class="stat-label">Weighted pipeline</span></div>
+        <p class="stat-num" id="fk-weighted">–</p>
+        <div class="kpi-foot"><span id="fk-weighted-foot">Amount × stage probability</span></div>
+      </div>
+      <div class="stat-card">
+        <div class="kpi-top"><span class="stat-label">Open pipeline</span></div>
+        <p class="stat-num" id="fk-pipeline">–</p>
+        <div class="kpi-foot"><span id="fk-pipeline-foot">Closing in period</span></div>
+      </div>
+      <div class="stat-card">
+        <div class="kpi-top"><span class="stat-label">Won in period</span></div>
+        <p class="stat-num" id="fk-won">–</p>
+        <div class="kpi-foot"><span id="fk-won-foot">Closed-won deals</span></div>
+      </div>
+      <div class="stat-card">
+        <div class="kpi-top"><span class="stat-label">At-risk pipeline</span></div>
+        <p class="stat-num" id="fk-atrisk">–</p>
+        <div class="kpi-foot"><span id="fk-atrisk-foot">High/critical health</span></div>
+      </div>
+    </div>
+    <section class="record-card" aria-labelledby="forecast-stages-title">
+      <div class="record-head"><h2 id="forecast-stages-title">Weighted pipeline by stage</h2></div>
+      <div class="brief-body" id="forecast-stages"></div>
+    </section>
+    <section class="record-card" aria-labelledby="attainment-title">
+      <div class="record-head"><h2 id="attainment-title">Quota attainment</h2></div>
+      <table class="fields accounts-table">
+        <caption>Won vs quota per rep</caption>
+        <thead><tr><th scope="col">Rep</th><th scope="col">Won</th><th scope="col">Quota</th><th scope="col">Remaining</th><th scope="col">Attainment</th></tr></thead>
+        <tbody id="attainment-rows"></tbody>
+      </table>
+    </section>
+    <section class="record-card" aria-labelledby="atrisk-title">
+      <div class="record-head">
+        <h2 id="atrisk-title">At-risk deals</h2>
+        <button type="button" class="btn primary" id="revenue-recommend-btn">Recommend follow-ups</button>
+      </div>
+      <table class="fields accounts-table">
+        <caption>Deals needing attention, worst health first</caption>
+        <thead><tr><th scope="col">Deal</th><th scope="col">Stage</th><th scope="col">Amount</th><th scope="col">Health</th><th scope="col">Risk</th><th scope="col">Top factors</th></tr></thead>
+        <tbody id="atrisk-rows"></tbody>
+      </table>
+    </section>
+  </section>
   <section class="view" id="view-orders" hidden>
     <header class="page-head">
       <div class="approvals-head-row">
@@ -3490,6 +3563,46 @@ ${STYLE}
         </aside>
       </div>
     </section>
+    <section id="integration-settings">
+      <h2>Integrations &amp; webhooks</h2>
+      <p class="hint" style="margin-bottom:8px">Signed outbound webhooks for deal stage changes, approvals, quotes, and invoices. Payloads are HMAC-signed; failures retry then dead-letter. Slack or Teams incoming-webhook URLs can be subscribed as type “Slack incoming webhook”.</p>
+      <div class="form-grid">
+        <div><label for="wh-name">Name</label><input id="wh-name" type="text" placeholder="Sales ops hook" /></div>
+        <div><label for="wh-url">URL</label><input id="wh-url" type="url" placeholder="https://example.com/hooks/crm" /></div>
+        <div><label for="wh-type">Type</label><select id="wh-type" class="stage-move"><option value="webhook">Webhook</option><option value="slack_webhook">Slack incoming webhook</option></select></div>
+        <div><label for="wh-events">Events (comma separated, blank = all)</label><input id="wh-events" type="text" placeholder="deal.stage_changed, quote.accepted" /></div>
+        <div><label for="wh-secret">Signing secret (blank = auto-generate)</label><input id="wh-secret" type="text" placeholder="At least 8 characters" /></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="wh-create-btn">Add subscription</button></div>
+      <p class="setting-status" id="wh-status" role="status"></p>
+      <table class="fields accounts-table">
+        <caption>Webhook subscriptions</caption>
+        <thead><tr><th scope="col">Name</th><th scope="col">URL</th><th scope="col">Type</th><th scope="col">Events</th><th scope="col">Active</th><th scope="col" class="right">Action</th></tr></thead>
+        <tbody id="wh-rows"></tbody>
+      </table>
+      <p class="setting-title">Recent deliveries</p>
+      <div class="actions"><button type="button" class="btn" id="deliveries-retry-btn">Retry pending deliveries</button></div>
+      <table class="fields accounts-table">
+        <caption>Outbound deliveries</caption>
+        <thead><tr><th scope="col">Event</th><th scope="col">Status</th><th scope="col">Attempts</th><th scope="col">Last error</th><th scope="col">When</th></tr></thead>
+        <tbody id="deliveries-rows"></tbody>
+      </table>
+      <h2>Slack identities</h2>
+      <p class="hint" style="margin-bottom:8px">Link Slack users to CRM users so slash commands (<code>summary</code>, <code>followup</code>, <code>log</code>, <code>approve</code>) act with that user's permissions and approval rights.</p>
+      <div class="form-grid">
+        <div><label for="slack-external-id">Slack user ID</label><input id="slack-external-id" type="text" placeholder="U0123456789" /></div>
+        <div><label for="slack-team-id">Slack team ID</label><input id="slack-team-id" type="text" placeholder="T0123456789" /></div>
+        <div><label for="slack-email">Slack email (optional)</label><input id="slack-email" type="email" placeholder="rep@example.com" /></div>
+        <div><label for="slack-crm-user">CRM user</label><select id="slack-crm-user" class="stage-move"></select></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="slack-link-btn">Link identity</button></div>
+      <p class="setting-status" id="slack-status" role="status"></p>
+      <table class="fields accounts-table">
+        <caption>Linked identities</caption>
+        <thead><tr><th scope="col">Slack user</th><th scope="col">Team</th><th scope="col">CRM user</th><th scope="col" class="right">Action</th></tr></thead>
+        <tbody id="slack-rows"></tbody>
+      </table>
+    </section>
   </section>
     </main>
   </div>
@@ -3619,8 +3732,8 @@ ${STYLE}
     return wrap;
   }
 
-  var VIEWS = ["home", "dashboard", "accounts", "account", "deal", "simulator", "warroom", "inbox", "cases", "leads", "contracts", "documents", "targets", "quotes", "approvals", "pipeline", "orders", "calls", "campaigns", "campaign", "people", "activity", "audit", "reports", "help", "settings", "notfound"];
-  var VIEW_TITLES = { home: "Home", dashboard: "Dashboard", accounts: "Accounts", account: "Account record", deal: "Deal detail", simulator: "Deal Desk Simulator", warroom: "Renewal War Room", cases: "Cases", leads: "Leads", contracts: "Contracts", documents: "Documents", targets: "Targets", quotes: "Quotes", inbox: "Action inbox", approvals: "Approvals", pipeline: "Pipeline", people: "People", activity: "Activity", help: "Help", settings: "Settings", orders: "Orders", calls: "Calls", campaigns: "Campaigns", campaign: "Campaign detail", audit: "Audit log", reports: "Reports", notfound: "Not found" };
+  var VIEWS = ["home", "dashboard", "accounts", "account", "deal", "simulator", "warroom", "inbox", "cases", "leads", "contracts", "documents", "targets", "quotes", "approvals", "pipeline", "orders", "calls", "campaigns", "campaign", "people", "activity", "audit", "reports", "capture", "forecast", "help", "settings", "notfound"];
+  var VIEW_TITLES = { home: "Home", dashboard: "Dashboard", accounts: "Accounts", account: "Account record", deal: "Deal detail", simulator: "Deal Desk Simulator", warroom: "Renewal War Room", cases: "Cases", leads: "Leads", contracts: "Contracts", documents: "Documents", targets: "Targets", quotes: "Quotes", inbox: "Action inbox", approvals: "Approvals", pipeline: "Pipeline", people: "People", activity: "Activity", help: "Help", settings: "Settings", orders: "Orders", calls: "Calls", campaigns: "Campaigns", campaign: "Campaign detail", audit: "Audit log", reports: "Reports", capture: "Capture review", forecast: "Forecast & risk", notfound: "Not found" };
   function showView(name) {
     VIEWS.forEach(function (v) {
       document.getElementById("view-" + v).hidden = v !== name;
@@ -3655,6 +3768,10 @@ ${STYLE}
     try {
       var appr = await api("/api/v1/approvals?status=proposed&limit=1&offset=0");
       setBadge("badge-approvals", appr.total || 0);
+      try {
+        var captureData = await api("/api/v1/capture/suggestions?status=pending&limit=100");
+        setBadge("badge-capture", (captureData.suggestions || []).length);
+      } catch (e) { /* capture badge is best-effort */ }
       var pendingTab = document.getElementById("approvals-tab-pending");
       if (pendingTab) pendingTab.textContent = "(" + (appr.total || 0) + ")";
       var approvalsSub = document.getElementById("approvals-sub");
@@ -10274,6 +10391,389 @@ ${STYLE}
     }, 250);
   });
 
+  // ---- Capture review (V2 auto-capture) ---------------------------------------
+  async function loadCapture() {
+    var status = document.getElementById("capture-status");
+    var tbody = document.getElementById("capture-rows");
+    tbody.innerHTML = "";
+    status.className = "status";
+    status.hidden = false;
+    status.textContent = "Loading captured updates…";
+    try {
+      var data = await api("/api/v1/capture/suggestions?status=pending&limit=100");
+      var rows = data.suggestions || [];
+      status.hidden = rows.length > 0;
+      status.textContent = rows.length ? "" : "Nothing waiting — captured calls, emails, and meetings will queue field updates here for your review.";
+      rows.forEach(function (s) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", s.field));
+        tr.appendChild(el("td", null, fmtValue(s.proposedValue)));
+        tr.appendChild(el("td", "acct-meta", s.sourceType + " · " + s.sourceId));
+        tr.appendChild(el("td", null, s.confidence === null || s.confidence === undefined ? "—" : Math.round(Number(s.confidence) * 100) + "%"));
+        tr.appendChild(el("td", "acct-meta", String(s.evidence || "—").slice(0, 140)));
+        var td = document.createElement("td");
+        td.className = "right";
+        var applyBtn = document.createElement("button");
+        applyBtn.type = "button";
+        applyBtn.className = "btn primary";
+        applyBtn.textContent = "Apply";
+        applyBtn.addEventListener("click", async function () {
+          applyBtn.disabled = true;
+          try {
+            await api("/api/v1/capture/suggestions/" + s.id + "/apply", { method: "POST" });
+            loadCapture();
+            updateBadges();
+          } catch (err) {
+            applyBtn.disabled = false;
+            window.alert("Could not apply update: " + err.message);
+          }
+        });
+        var rejectBtn = document.createElement("button");
+        rejectBtn.type = "button";
+        rejectBtn.className = "btn danger";
+        rejectBtn.textContent = "Reject";
+        rejectBtn.addEventListener("click", async function () {
+          rejectBtn.disabled = true;
+          try {
+            await api("/api/v1/capture/suggestions/" + s.id + "/reject", { method: "POST" });
+            loadCapture();
+            updateBadges();
+          } catch (err) {
+            rejectBtn.disabled = false;
+            window.alert("Could not reject update: " + err.message);
+          }
+        });
+        td.appendChild(applyBtn);
+        td.appendChild(document.createTextNode(" "));
+        td.appendChild(rejectBtn);
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      status.textContent = "Could not load captured updates. " + err.message;
+      status.className = "status error";
+    }
+  }
+
+  // ---- Forecast & risk (V2 forecasting + revenue intelligence) ----------------
+  async function loadForecastRisk() {
+    var period = document.getElementById("forecast-period").value;
+    var status = document.getElementById("forecast-status");
+    status.className = "status";
+    status.hidden = false;
+    status.textContent = "Loading forecast…";
+    try {
+      var settled = await Promise.all([
+        api("/api/v1/forecast/pipeline?period=" + period),
+        api("/api/v1/forecast/attainment?period=" + period),
+        api("/api/v1/revenue/at-risk?limit=20"),
+        api("/api/v1/revenue/forecast-risk"),
+      ]);
+      var pipe = settled[0];
+      var att = settled[1];
+      var risk = settled[2];
+      var frisk = settled[3];
+      document.getElementById("fk-weighted").textContent = fmtMoney(pipe.weightedUsd || 0);
+      document.getElementById("fk-weighted-foot").textContent = pipe.label ? "Period " + pipe.label + " · amount × stage probability" : "Amount × stage probability";
+      document.getElementById("fk-pipeline").textContent = fmtMoney(pipe.pipelineUsd || 0);
+      document.getElementById("fk-pipeline-foot").textContent = (pipe.dealCount || 0) + " open deal(s) closing in period";
+      document.getElementById("fk-won").textContent = fmtMoney(pipe.wonUsd || 0);
+      document.getElementById("fk-won-foot").textContent = (pipe.wonCount || 0) + " closed-won deal(s) in period";
+      document.getElementById("fk-atrisk").textContent = fmtMoney(frisk.atRiskUsd || 0);
+      document.getElementById("fk-atrisk-foot").textContent = (frisk.atRiskDeals || 0) + " deal(s) · quota " + (frisk.quotaUsd === null || frisk.quotaUsd === undefined ? "not set" : fmtMoney(frisk.quotaUsd));
+      status.hidden = true;
+
+      var barsEl = document.getElementById("forecast-stages");
+      barsEl.innerHTML = "";
+      var stageRows = (pipe.byStage || []).map(function (s) {
+        return { label: capitalize(s.stage) + " (" + Math.round(Number(s.probability || 0) * 100) + "%)", value: Number(s.weightedUsd || 0), text: fmtMoney(s.weightedUsd || 0) };
+      });
+      if (stageRows.length) barsEl.appendChild(barRows(stageRows));
+      else barsEl.appendChild(el("p", "hint", "No open pipeline closes in this period."));
+
+      var attBody = document.getElementById("attainment-rows");
+      attBody.innerHTML = "";
+      var reps = att.reps || [];
+      if (!reps.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No won deals or quotas recorded for this period yet.");
+        emptyTd.colSpan = 5;
+        emptyTr.appendChild(emptyTd);
+        attBody.appendChild(emptyTr);
+      }
+      reps.forEach(function (r) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", r.email || r.ownerId));
+        tr.appendChild(el("td", null, fmtMoney(r.wonUsd || 0) + " (" + (r.wonCount || 0) + ")"));
+        tr.appendChild(el("td", null, r.quotaUsd === null || r.quotaUsd === undefined ? "—" : fmtMoney(r.quotaUsd)));
+        tr.appendChild(el("td", null, r.remainingUsd === null || r.remainingUsd === undefined ? "—" : fmtMoney(r.remainingUsd)));
+        tr.appendChild(el("td", null, r.attainmentPct === null || r.attainmentPct === undefined ? "—" : r.attainmentPct + "%"));
+        attBody.appendChild(tr);
+      });
+
+      var riskBody = document.getElementById("atrisk-rows");
+      riskBody.innerHTML = "";
+      var riskDeals = risk.deals || [];
+      if (!riskDeals.length) {
+        var noneTr = document.createElement("tr");
+        var noneTd = el("td", null, "No high-risk deals right now.");
+        noneTd.colSpan = 6;
+        noneTr.appendChild(noneTd);
+        riskBody.appendChild(noneTr);
+      }
+      riskDeals.forEach(function (d) {
+        var tr = document.createElement("tr");
+        var dealTd = document.createElement("td");
+        var dealBtn = el("button", "deal-link", d.name || d.dealId);
+        dealBtn.type = "button";
+        dealBtn.addEventListener("click", function () { window.location.hash = "deal/" + encodeURIComponent(d.dealId); });
+        dealTd.appendChild(dealBtn);
+        tr.appendChild(dealTd);
+        tr.appendChild(el("td", null, capitalize(d.stage || "")));
+        tr.appendChild(el("td", null, fmtMoney(d.amountUsd || 0)));
+        tr.appendChild(el("td", null, String(d.score)));
+        tr.appendChild(el("td", null, capitalize(d.riskLevel || "")));
+        var factorLabels = (d.factors || []).slice(0, 3).map(function (f) { return f.label; }).join("; ");
+        tr.appendChild(el("td", "acct-meta", factorLabels || "—"));
+        riskBody.appendChild(tr);
+      });
+    } catch (err) {
+      status.textContent = "Could not load forecast. " + err.message;
+      status.className = "status error";
+    }
+  }
+  document.getElementById("forecast-period").addEventListener("change", loadForecastRisk);
+  document.getElementById("forecast-refresh-btn").addEventListener("click", loadForecastRisk);
+  document.getElementById("revenue-recommend-btn").addEventListener("click", async function () {
+    var status = document.getElementById("forecast-status");
+    try {
+      var data = await api("/api/v1/revenue/actions/recommend", {
+        method: "POST",
+        body: JSON.stringify({ limit: 10 }),
+      });
+      status.hidden = false;
+      status.className = "status";
+      status.textContent = "Created " + (data.created || []).length + " proposed follow-up(s); " + (data.skipped || []).length + " already proposed today. Review them in Approvals.";
+      updateBadges();
+    } catch (err) {
+      status.hidden = false;
+      status.className = "status error";
+      status.textContent = "Could not create recommendations: " + err.message;
+    }
+  });
+
+  // ---- Integrations settings (V2 webhooks, deliveries, Slack identities) -------
+  var v2UserEmails = {};
+  async function loadWebhooks() {
+    var tbody = document.getElementById("wh-rows");
+    tbody.innerHTML = "";
+    try {
+      var data = await api("/api/v1/integrations/webhooks");
+      var subs = data.subscriptions || [];
+      if (!subs.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No webhook subscriptions yet.");
+        emptyTd.colSpan = 6;
+        emptyTr.appendChild(emptyTd);
+        tbody.appendChild(emptyTr);
+        return;
+      }
+      subs.forEach(function (s) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", s.name || "Webhook"));
+        tr.appendChild(el("td", "acct-meta", s.url));
+        tr.appendChild(el("td", null, s.type === "slack_webhook" ? "Slack" : "Webhook"));
+        tr.appendChild(el("td", "acct-meta", (s.events || []).length ? s.events.join(", ") : "all events"));
+        tr.appendChild(el("td", null, s.active ? "Active" : "Inactive"));
+        var td = document.createElement("td");
+        td.className = "right";
+        if (s.active) {
+          var del = document.createElement("button");
+          del.type = "button";
+          del.className = "btn danger";
+          del.textContent = "Deactivate";
+          del.addEventListener("click", async function () {
+            if (!window.confirm("Deactivate this webhook subscription?")) return;
+            try {
+              await api("/api/v1/integrations/webhooks/" + s.id, { method: "DELETE" });
+              loadWebhooks();
+            } catch (err) {
+              window.alert("Could not deactivate: " + err.message);
+            }
+          });
+          td.appendChild(del);
+        }
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      var errTr = document.createElement("tr");
+      var errTd = el("td", "error-text", "Could not load subscriptions: " + err.message);
+      errTd.colSpan = 6;
+      errTr.appendChild(errTd);
+      tbody.appendChild(errTr);
+    }
+  }
+  async function loadDeliveries() {
+    var tbody = document.getElementById("deliveries-rows");
+    tbody.innerHTML = "";
+    try {
+      var data = await api("/api/v1/integrations/deliveries?limit=20");
+      var rows = data.deliveries || [];
+      if (!rows.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No deliveries yet. Events fire on deal stage changes, approvals, accepted quotes, and overdue invoices.");
+        emptyTd.colSpan = 5;
+        emptyTr.appendChild(emptyTd);
+        tbody.appendChild(emptyTr);
+        return;
+      }
+      rows.forEach(function (d) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", d.eventType));
+        tr.appendChild(el("td", null, d.status));
+        tr.appendChild(el("td", null, String(d.attempts) + "/" + String(d.maxAttempts)));
+        tr.appendChild(el("td", "acct-meta", d.lastError || "—"));
+        tr.appendChild(el("td", "acct-meta", fmtDate(d.createdAt)));
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      var errTr = document.createElement("tr");
+      var errTd = el("td", "error-text", "Could not load deliveries: " + err.message);
+      errTd.colSpan = 5;
+      errTr.appendChild(errTd);
+      tbody.appendChild(errTr);
+    }
+  }
+  async function loadIdentities() {
+    var tbody = document.getElementById("slack-rows");
+    tbody.innerHTML = "";
+    try {
+      var data = await api("/api/v1/integrations/identities");
+      var rows = data.identities || [];
+      if (!rows.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No Slack identities linked yet.");
+        emptyTd.colSpan = 4;
+        emptyTr.appendChild(emptyTd);
+        tbody.appendChild(emptyTr);
+        return;
+      }
+      rows.forEach(function (i) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", i.externalUserId));
+        tr.appendChild(el("td", "acct-meta", i.teamId || "—"));
+        tr.appendChild(el("td", null, v2UserEmails[i.userId] || i.userId));
+        var td = document.createElement("td");
+        td.className = "right";
+        var del = document.createElement("button");
+        del.type = "button";
+        del.className = "btn danger";
+        del.textContent = "Delete";
+        del.addEventListener("click", async function () {
+          if (!window.confirm("Delete this identity link?")) return;
+          try {
+            await api("/api/v1/integrations/identities/" + i.id, { method: "DELETE" });
+            loadIdentities();
+          } catch (err) {
+            window.alert("Could not delete identity: " + err.message);
+          }
+        });
+        td.appendChild(del);
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      var errTr = document.createElement("tr");
+      var errTd = el("td", "error-text", "Could not load identities: " + err.message);
+      errTd.colSpan = 4;
+      errTr.appendChild(errTd);
+      tbody.appendChild(errTr);
+    }
+  }
+  async function loadIntegrations() {
+    if (!isAdmin) return;
+    try {
+      var usersData = await api("/api/v1/users");
+      var sel = document.getElementById("slack-crm-user");
+      sel.innerHTML = "";
+      v2UserEmails = {};
+      (usersData.users || []).forEach(function (u) {
+        v2UserEmails[u.id] = u.email;
+        var opt = document.createElement("option");
+        opt.value = u.id;
+        opt.textContent = u.email + (u.roles && u.roles.length ? " (" + u.roles.join(", ") + ")" : "");
+        sel.appendChild(opt);
+      });
+    } catch (e) { /* user select stays empty; linking surfaces the server error */ }
+    loadWebhooks();
+    loadDeliveries();
+    loadIdentities();
+  }
+  document.getElementById("wh-create-btn").addEventListener("click", async function () {
+    var status = document.getElementById("wh-status");
+    var eventsRaw = document.getElementById("wh-events").value.trim();
+    var events = eventsRaw ? eventsRaw.split(",").map(function (e) { return e.trim(); }).filter(Boolean) : [];
+    var secret = document.getElementById("wh-secret").value.trim();
+    try {
+      var data = await api("/api/v1/integrations/webhooks", {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("wh-name").value.trim() || undefined,
+          url: document.getElementById("wh-url").value.trim(),
+          type: document.getElementById("wh-type").value,
+          events: events,
+          secret: secret || undefined,
+        }),
+      });
+      status.className = "setting-status ok";
+      status.textContent = "Subscription created." + (data.subscription && data.subscription.secret ? " Signing secret (shown once, store it now): " + data.subscription.secret : "");
+      document.getElementById("wh-name").value = "";
+      document.getElementById("wh-url").value = "";
+      document.getElementById("wh-events").value = "";
+      document.getElementById("wh-secret").value = "";
+      loadWebhooks();
+    } catch (err) {
+      status.className = "setting-status error";
+      status.textContent = "Could not add subscription: " + err.message;
+    }
+  });
+  document.getElementById("deliveries-retry-btn").addEventListener("click", async function () {
+    var status = document.getElementById("wh-status");
+    try {
+      var data = await api("/api/v1/integrations/deliveries/retry", { method: "POST" });
+      status.className = "setting-status ok";
+      status.textContent = "Retried " + data.processed + " delivery(ies): " + data.delivered + " delivered, " + data.failed + " failed, " + data.deadLetter + " dead-lettered.";
+      loadDeliveries();
+    } catch (err) {
+      status.className = "setting-status error";
+      status.textContent = "Retry failed: " + err.message;
+    }
+  });
+  document.getElementById("slack-link-btn").addEventListener("click", async function () {
+    var status = document.getElementById("slack-status");
+    try {
+      await api("/api/v1/integrations/identities", {
+        method: "POST",
+        body: JSON.stringify({
+          externalUserId: document.getElementById("slack-external-id").value.trim(),
+          teamId: document.getElementById("slack-team-id").value.trim() || undefined,
+          externalEmail: document.getElementById("slack-email").value.trim() || undefined,
+          userId: document.getElementById("slack-crm-user").value || undefined,
+        }),
+      });
+      status.className = "setting-status ok";
+      status.textContent = "Slack identity linked.";
+      document.getElementById("slack-external-id").value = "";
+      document.getElementById("slack-team-id").value = "";
+      document.getElementById("slack-email").value = "";
+      loadIdentities();
+    } catch (err) {
+      status.className = "setting-status error";
+      status.textContent = "Could not link identity: " + err.message;
+    }
+  });
+
   function route() {
     var hash = (window.location.hash || "").replace(/^#/, "");
     if (hash.charAt(0) === "/") hash = hash.slice(1);
@@ -10334,7 +10834,9 @@ ${STYLE}
     else if (view === "activity") loadActivity(true);
     else if (view === "help") loadHelp();
     else if (view === "reports") { loadReportsOverview(); loadReports(); loadForecast(); loadSavedReports(); }
-    else if (view === "settings") { document.getElementById("admin-settings").hidden = !isAdmin; document.getElementById("migration-settings").hidden = !isAdmin; }
+    else if (view === "capture") loadCapture();
+    else if (view === "forecast") loadForecastRisk();
+    else if (view === "settings") { document.getElementById("admin-settings").hidden = !isAdmin; document.getElementById("migration-settings").hidden = !isAdmin; document.getElementById("integration-settings").hidden = !isAdmin; loadIntegrations(); }
   }
   document.querySelectorAll(".nav-btn").forEach(function (btn) {
     btn.addEventListener("click", function () {

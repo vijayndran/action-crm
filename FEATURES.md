@@ -75,6 +75,9 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Activity | Built | Merged stream (touchpoints + ledger events), filters, log note |
 | Audit Log | Built | Category/severity filters, inspector, verify integrity, export |
 | Reports (Detail / Executive brief / Deal desk) | Built | Team filter, quotas, digest, forecast series, bottlenecks |
+| Capture review | Built | Pending auto-captured field updates with evidence/confidence, Apply/Reject, nav badge |
+| Forecast & risk | Built | Period-weighted pipeline by stage, won/quota attainment, at-risk deals with health factors, recommend follow-ups |
+| Settings: Integrations & webhooks + Slack identities | Built | Subscription CRUD (secret shown once), deliveries + retry, identity linking (admin) |
 | Help & Documentation | Built | 11 guides, topics, search, shortcuts, workspace support panel |
 | Notifications, command palette, keyboard shortcuts | Built | `/`, Ctrl/Cmd+K, G-then-P/I, C, Esc |
 | Sign-in lockout UI | Built | Persistent, admin toggle |
