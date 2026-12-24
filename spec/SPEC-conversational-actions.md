@@ -16,7 +16,7 @@ Test:     pnpm turbo run test
 
 ## Project Structure
 ```
-packages/db/migrations/0056_conversational_actions.sql  # linked_identities, command_audit
+packages/db/migrations/0031_conversational_actions.sql  # linked_identities, command_audit
 packages/db/src/repos/conversationalActions.ts
 apps/server/src/conversationalActions.ts                # command parser + handlers
 apps/server/src/index.ts                                # wire routes

@@ -18,7 +18,7 @@ Dev:      pnpm --filter @engine/server dev
 
 ## Project Structure
 ```
-packages/db/migrations/0052_auto_capture.sql          # capture_suggestions, capture_applications
+packages/db/migrations/0027_auto_capture.sql          # capture_suggestions, capture_applications
 packages/db/src/repos/autoCapture.ts                  # suggestion CRUD, dedupe, apply
 apps/server/src/autoCapture.ts                        # routes + orchestration
 apps/server/src/index.ts                              # wire routes

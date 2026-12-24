@@ -44,6 +44,11 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | PostgreSQL field projection on hot endpoints | Built | Cold reads 2-8x faster after projection |
 | pg-boss event bus + optional background worker | Partial | Worker refreshes inbox off the request path when ENABLE_WORKER=true; digest delivery still request-driven |
 | Saved reports + report builder + forecast projection | Built | |
+| Forecasting v2: weighted pipeline by stage/owner, period rollups, quotas, attainment, snapshots | Built | `GET /api/v1/forecast/pipeline|attainment|quotas|snapshots`; stage probabilities 10/25/50/75/100 |
+| Revenue intelligence: explainable deal health + risk signals, at-risk ranking, recommended actions, forecast-risk | Built | `GET /api/v1/revenue/deal-health|at-risk|forecast-risk`, `POST /api/v1/revenue/actions/recommend` (proposed, idempotent) |
+| Auto-capture: ingest email/call/meeting, linked activity, proposed field updates with provenance, review/apply/reject | Built | `POST /api/v1/capture/ingest`, `GET /api/v1/capture/suggestions`, apply/reject; never auto-applies |
+| Integration hub: webhook subscriptions, HMAC-signed deliveries with retry/dead-letter, Slack/Teams incoming webhooks | Built | `POST/GET/DELETE /api/v1/integrations/webhooks`, deliveries + retry; emits on stage change, approval requested, quote accepted, invoice overdue |
+| Conversational actions: signed Slack commands (summary/followup/log/approve/reject), identity linking, command audit | Built | `POST /api/v1/integrations/slack/commands`, `POST/GET/DELETE /api/v1/integrations/identities` |
 | CSV import: contacts, accounts, deals | Built | Header auto-mapping for Salesforce, HubSpot, Dynamics, Pipedrive, Zoho, Freshsales exports; dry-run; dedupe; import provenance |
 | Per-tenant policy settings (renewal watch days, churn-save) | Built | Persisted and read by the inbox engine |
 | Per-tenant localization (LIoN) | Built | 10 ASEAN country profiles; locale-aware number/date/time formatting; USD remains the stored unit |
@@ -104,7 +109,7 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 
 | Feature | Status | Notes |
 |---|---|---|
-| Migrations harness | Built | 19 migrations |
+| Migrations harness | Built | 31 migrations |
 | Deterministic demo seeding | Built | scripts/seed-uav-tenant.mjs |
 | Structured logging (LOG_LEVEL) | Built | Silent in tests |
 | Process metrics endpoint (/metrics) | Built | Request/error/latency counters per route |
@@ -141,6 +146,8 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Twilio telephony adapter | Built (needs credentials) |
 | Outbound email provider | Stub | Dev console sender |
 | Salesforce/ERP sync | Gap |
+| Outbound webhooks + Slack/Teams incoming webhooks (integration hub) | Built | Signed, retried, dead-lettered; secret returned once on create |
+| Slack slash commands (conversational actions) | Built | Deterministic grammar + approval policy; full Slack/Teams OAuth app deferred |
 | LLM providers | Built via gateway |
 
 ## 9. Developer and quality

@@ -16,7 +16,7 @@ Test:     pnpm turbo run test
 
 ## Project Structure
 ```
-packages/db/migrations/0054_revenue_intelligence.sql  # risk_signals, deal_health_snapshots
+packages/db/migrations/0029_revenue_intelligence.sql  # risk_signals, deal_health_snapshots
 packages/db/src/repos/revenueIntelligence.ts         # risk/health computation
 apps/server/src/revenueIntelligence.ts                # handlers
 apps/server/src/index.ts                              # wire routes

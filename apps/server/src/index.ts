@@ -40,6 +40,35 @@ import {
   listEntities,
   saveDashboard,
   setField,
+  appendEvent,
+  createCaptureSuggestion,
+  listCaptureSuggestions,
+  getCaptureSuggestion,
+  decideCaptureSuggestion,
+  createCaptureApplication,
+  upsertQuotaTarget,
+  listQuotaTargets,
+  createForecastSnapshot,
+  listForecastSnapshots,
+  upsertDealHealthSnapshot,
+  createWebhookSubscription,
+  listWebhookSubscriptions,
+  listActiveSubscriptionsForEvent,
+  deactivateWebhookSubscription,
+  getWebhookSubscriptionInternal,
+  createOutboundDelivery,
+  listOutboundDeliveries,
+  listRetryableDeliveries,
+  updateOutboundDeliveryAttempt,
+  linkIdentity,
+  listLinkedIdentities,
+  deleteLinkedIdentity,
+  findIdentityByExternal,
+  recordCommandAudit,
+  type CaptureSourceType,
+  type ForecastPeriodType,
+  type OutboundDeliveryRecord,
+  type WebhookSubscriptionInternal,
   canTransition,
   createInvoice,
   createOrder,
@@ -102,9 +131,28 @@ import {
 } from "@engine/action-runtime";
 import { rankActions, scoreDeal, RENEWAL_WATCH_DAYS, type DealContext } from "@engine/intelligence";
 import { B2B_SAAS_PACK, evaluatePackRules, getPack, seedPackFields, type PackRule } from "@engine/vertical-packs";
-import { authorize, decideApproval, guardText, DISCOUNT_APPROVAL_THRESHOLD_PCT, QUOTE_APPROVAL_THRESHOLD_USD, type Actor } from "@engine/policy";
+import { ApprovalError, PolicyError, authorize, decideApproval, guardText, recordAudit, DISCOUNT_APPROVAL_THRESHOLD_PCT, QUOTE_APPROVAL_THRESHOLD_USD, type Actor } from "@engine/policy";
 import { explainEntity } from "@engine/record-graph";
 import { APP_PAGE_HTML, LOGIN_PAGE_HTML, UNSUBSCRIBE_PAGE_HTML, PORTAL_PAGE_HTML, PORTAL_SUBMIT_LEAD_HTML, PORTAL_SUBMIT_CONTACT_HTML } from "./pages.js";
+import {
+  SLACK_HELP_TEXT,
+  STAGE_PROBABILITIES,
+  captureIdempotencyKey,
+  computeDealHealth,
+  extractCaptureProposals,
+  isDeadLetter,
+  isoDate,
+  normalizeWhen,
+  parsePeriod,
+  parseSlackCommand,
+  periodWindow,
+  retryDelayMs,
+  signWebhookPayload,
+  slackMessageForEvent,
+  summarizePipeline,
+  verifySlackSignature,
+  type DealHealth,
+} from "./v2.js";
 import Fastify from "fastify";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 
@@ -444,6 +492,20 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     },
   );
 
+  // Form-encoded bodies (Slack slash commands) also keep their raw form for
+  // signature verification.
+  app.addContentTypeParser(
+    "application/x-www-form-urlencoded",
+    { parseAs: "string" },
+    (req, body, done) => {
+      const raw = Buffer.isBuffer(body) ? body.toString("utf8") : body;
+      (req as FastifyRequest & { rawBody?: string }).rawBody = raw;
+      const parsed: Record<string, string> = {};
+      for (const [k, v] of new URLSearchParams(raw)) parsed[k] = v;
+      done(null, parsed);
+    },
+  );
+
   const gateways: Record<string, PaymentGateway> = {
     mock: new MockPaymentGateway(),
     stripe: new StripePaymentGateway(),
@@ -492,6 +554,267 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     roles: req.ctx.roles,
     ip: req.ip,
   });
+
+  /* ---------------- V2 helpers: integration hub dispatcher ---------------- */
+
+  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+  async function attemptDelivery(
+    db: Queryable,
+    tenantId: string,
+    delivery: OutboundDeliveryRecord,
+    sub: WebhookSubscriptionInternal,
+  ): Promise<string> {
+    const payload = (delivery.payload ?? {}) as Record<string, unknown>;
+    const rawBody =
+      sub.type === "slack_webhook"
+        ? JSON.stringify({ text: slackMessageForEvent(delivery.eventType, payload) })
+        : JSON.stringify({
+            event: delivery.eventType,
+            deliveryId: delivery.id,
+            occurredAt: new Date().toISOString(),
+            data: payload,
+          });
+    const signature = signWebhookPayload(sub.secret, rawBody);
+    const timeoutMs = Number(process.env.WEBHOOK_TIMEOUT_MS ?? 5000) || 5000;
+    const baseDelayMs = Number(process.env.WEBHOOK_RETRY_BASE_MS ?? 250) || 250;
+    let attempts = delivery.attempts;
+    let lastError: string | null = null;
+    let lastStatusCode: number | null = null;
+    let delivered = false;
+
+    while (attempts < delivery.maxAttempts) {
+      attempts += 1;
+      try {
+        const res = await fetch(sub.url, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-actioncrm-signature": signature,
+            "x-actioncrm-event": delivery.eventType,
+            "x-actioncrm-delivery-id": delivery.id,
+          },
+          body: rawBody,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        lastStatusCode = res.status;
+        if (res.ok) {
+          delivered = true;
+          lastError = null;
+          break;
+        }
+        lastError = `webhook responded ${res.status}`;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : "delivery failed";
+      }
+      if (attempts < delivery.maxAttempts) {
+        await sleep(retryDelayMs(attempts, baseDelayMs));
+      }
+    }
+
+    const status = delivered
+      ? "delivered"
+      : isDeadLetter(attempts, delivery.maxAttempts)
+        ? "dead_letter"
+        : "failed";
+    await updateOutboundDeliveryAttempt(db, tenantId, delivery.id, {
+      status,
+      attempts,
+      lastError,
+      lastStatusCode,
+      delivered,
+    });
+    return status;
+  }
+
+  /**
+   * Fan an event out to matching active subscriptions. Each (event,
+   * subscription) delivery is idempotent via its delivery key; new rows are
+   * attempted immediately (signed POST with bounded retries).
+   */
+  async function emitIntegrationEvent(
+    tenantId: string,
+    eventType: string,
+    payload: Record<string, unknown>,
+    idempotencyBase?: string,
+  ): Promise<{ created: number; delivered: number; deadLetter: number }> {
+    return withTenant(pool, tenantId, async (db) => {
+      const subs = await listActiveSubscriptionsForEvent(db, tenantId, eventType);
+      let created = 0;
+      let delivered = 0;
+      let deadLetter = 0;
+      for (const sub of subs) {
+        const key = `${idempotencyBase ?? `${eventType}:${isoDate(new Date())}`}:${sub.id}`;
+        const delivery = await createOutboundDelivery(db, {
+          tenantId,
+          subscriptionId: sub.id,
+          eventType,
+          payload,
+          idempotencyKey: key,
+        });
+        if (!delivery) continue;
+        created += 1;
+        const status = await attemptDelivery(db, tenantId, delivery, sub);
+        if (status === "delivered") delivered += 1;
+        if (status === "dead_letter") deadLetter += 1;
+      }
+      return { created, delivered, deadLetter };
+    });
+  }
+
+  /* ---------------- V2 helpers: deals, owners, health ---------------- */
+
+  interface EnrichedDeal {
+    deal: EntityRecord;
+    fields: Map<string, unknown>;
+    stage: string;
+    amountUsd: number;
+    ownerId: string | null;
+    accountId: string | null;
+    closeDate: Date;
+    rawCloseISO: string | null;
+  }
+
+  async function loadEnrichedDeals(
+    db: Queryable,
+    tenantId: string,
+  ): Promise<{ deals: EnrichedDeal[]; userEmails: Map<string, string> }> {
+    const now = new Date();
+    const entities = await listEntities(db, tenantId, "deal");
+    const fieldsByDeal = await currentFieldsForType(db, tenantId, "deal", [
+      "stage",
+      "amountUsd",
+      "ownerId",
+      "accountId",
+      "hasChampion",
+      "competitorMentioned",
+      "daysSinceReply",
+      "activitiesLast14d",
+      "expectedCloseDate",
+    ]);
+    const accountFields = await currentFieldsForType(db, tenantId, "account", ["ownerId"]);
+    const usersRes = await db.query<{ id: string; email: string }>(
+      "SELECT id, email FROM users WHERE tenant_id = $1",
+      [tenantId],
+    );
+    const userEmails = new Map(usersRes.rows.map((r) => [r.id, r.email]));
+    const ownerOf = (fields: Map<string, unknown>): string | null => {
+      const direct = fields.get("ownerId");
+      if (typeof direct === "string" && direct) return direct;
+      const accountId = fields.get("accountId");
+      if (typeof accountId === "string") {
+        const fromAccount = accountFields.get(accountId)?.get("ownerId");
+        if (typeof fromAccount === "string" && fromAccount) return fromAccount;
+      }
+      return null;
+    };
+    const deals: EnrichedDeal[] = entities.map((deal) => {
+      const fields = fieldsByDeal.get(deal.id) ?? new Map<string, unknown>();
+      const rawClose = fields.get("expectedCloseDate");
+      const rawCloseISO = typeof rawClose === "string" ? rawClose : null;
+      const parsedClose = rawCloseISO ? new Date(rawCloseISO) : null;
+      return {
+        deal,
+        fields,
+        stage: typeof fields.get("stage") === "string" ? (fields.get("stage") as string) : "discovery",
+        amountUsd: typeof fields.get("amountUsd") === "number" ? (fields.get("amountUsd") as number) : 0,
+        ownerId: ownerOf(fields),
+        accountId: typeof fields.get("accountId") === "string" ? (fields.get("accountId") as string) : null,
+        closeDate:
+          parsedClose && !Number.isNaN(parsedClose.getTime())
+            ? parsedClose
+            : expectedCloseDate(deal, fields, now),
+        rawCloseISO,
+      };
+    });
+    return { deals, userEmails };
+  }
+
+  interface DealHealthRow extends EnrichedDeal {
+    health: DealHealth;
+  }
+
+  async function buildDealHealthRows(
+    db: Queryable,
+    tenantId: string,
+  ): Promise<DealHealthRow[]> {
+    const { deals } = await loadEnrichedDeals(db, tenantId);
+    const accountStats = await activityStatsByAccount(db, tenantId);
+    const stageSinceRes = await db.query<{ entity_id: string; observed_at: Date }>(
+      `SELECT ef.entity_id, ef.observed_at
+       FROM entity_fields ef
+       JOIN entities e ON e.id = ef.entity_id AND e.entity_type = 'deal'
+       WHERE ef.tenant_id = $1 AND ef.field = 'stage'
+         AND NOT EXISTS (
+           SELECT 1 FROM entity_fields newer
+           WHERE newer.tenant_id = ef.tenant_id
+             AND newer.entity_id = ef.entity_id
+             AND newer.field = ef.field
+             AND newer.supersedes = ef.id
+         )`,
+      [tenantId],
+    );
+    const stageSince = new Map(stageSinceRes.rows.map((r) => [r.entity_id, r.observed_at]));
+    const now = new Date();
+    const rows: DealHealthRow[] = [];
+    for (const enriched of deals) {
+      if (enriched.stage === "closed" || enriched.stage === "lost") continue;
+      const ageDays = Math.max(
+        0,
+        Math.floor((now.getTime() - new Date(enriched.deal.createdAt).getTime()) / 86_400_000),
+      );
+      const since = stageSince.get(enriched.deal.id);
+      const stageAgeDays = since
+        ? Math.max(0, Math.floor((now.getTime() - since.getTime()) / 86_400_000))
+        : ageDays;
+      const stats = enriched.accountId ? accountStats.get(enriched.accountId) : undefined;
+      const fieldDays = enriched.fields.get("daysSinceReply");
+      const daysSinceActivity =
+        typeof fieldDays === "number"
+          ? fieldDays
+          : stats
+            ? Math.max(0, Math.floor((now.getTime() - stats.lastAt) / 86_400_000))
+            : ageDays;
+      const fieldActs = enriched.fields.get("activitiesLast14d");
+      const activitiesLast14d =
+        typeof fieldActs === "number" ? fieldActs : (stats?.last14d ?? 0);
+      const health = computeDealHealth({
+        stage: enriched.stage,
+        amountUsd: enriched.amountUsd,
+        daysSinceActivity,
+        activitiesLast14d,
+        hasChampion: enriched.fields.get("hasChampion") === true,
+        competitorMentioned: enriched.fields.get("competitorMentioned") === true,
+        ageDays,
+        stageAgeDays,
+        stageCycleDays: STAGE_CYCLE_DAYS[enriched.stage] ?? 45,
+        closeDateISO: enriched.rawCloseISO,
+        now,
+      });
+      rows.push({ ...enriched, health });
+    }
+    return rows.sort((a, b) => a.health.score - b.health.score);
+  }
+
+  async function resolveDealByRef(
+    db: Queryable,
+    tenantId: string,
+    dealRef: string,
+  ): Promise<EntityRecord | null> {
+    const ref = dealRef.trim();
+    if (!ref) return null;
+    if (TenantId.safeParse(ref).success) {
+      const entity = await getEntity(db, tenantId, ref);
+      return entity && entity.entityType === "deal" ? entity : null;
+    }
+    const deals = await listEntities(db, tenantId, "deal");
+    const needle = ref.toLowerCase();
+    return (
+      deals.find((d) => (d.name ?? "").toLowerCase() === needle) ??
+      deals.find((d) => (d.name ?? "").toLowerCase().includes(needle)) ??
+      null
+    );
+  }
 
   async function currentFieldsForType(
     db: Queryable,
@@ -782,6 +1105,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       routePath === "/unsubscribe" ||
       routePath === "/api/v1/unsubscribe" ||
       routePath.startsWith("/api/v1/webhooks/") ||
+      routePath === "/api/v1/integrations/slack/commands" ||
       routePath.startsWith("/portal") ||
       routePath.startsWith("/api/v1/portal/")
     ) {
@@ -2375,6 +2699,20 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         payload: body.payload ?? {},
       }),
     );
+    try {
+      await emitIntegrationEvent(
+        tenantId,
+        "action.approval_requested",
+        {
+          actionId: action.id,
+          actionType: action.type,
+          targetEntityId: action.targetEntityId,
+        },
+        `action.proposed:${action.id}`,
+      );
+    } catch (err) {
+      req.log.error(err);
+    }
     return reply.status(201).send({ action });
   });
 
@@ -2659,6 +2997,20 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       });
       return executeAction(db, actorOf(req), tenantId, action.id, executorDeps);
     });
+    try {
+      const dealName = await withTenant(pool, tenantId, async (db) => {
+        const e = await getEntity(db, tenantId, id);
+        return e?.name ?? null;
+      });
+      await emitIntegrationEvent(
+        tenantId,
+        "deal.stage_changed",
+        { dealId: id, dealName, stage },
+        `deal.stage:${id}:${stage}:${isoDate(new Date())}`,
+      );
+    } catch (err) {
+      req.log.error(err);
+    }
     return result;
   });
 
@@ -4168,7 +4520,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     return { deleted: true };
   });
 
-  app.post("/api/v1/workflows/process-scheduled", async (req, reply) => {
+  app.post("/api/v1/workflows/process-scheduled", async (req, _reply) => {
     requireAdmin(req.ctx);
     const tenantId = req.ctx.tenantId;
     const now = Date.now();
@@ -4501,6 +4853,18 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     });
     if ("error" in updated && updated.error) {
       return reply.status(updated.error.statusCode).send({ error: updated.error.statusCode === 403 ? "forbidden" : "bad_request", message: updated.error.message });
+    }
+    if (body.status === "accepted") {
+      try {
+        await emitIntegrationEvent(
+          tenantId,
+          "quote.accepted",
+          { quoteId: id },
+          `quote.accepted:${id}`,
+        );
+      } catch (err) {
+        req.log.error(err);
+      }
     }
     return updated;
   });
@@ -6449,6 +6813,18 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           dueDate: typeof body.dueDate === "string" ? body.dueDate : null,
         }),
       );
+      if (invoice.dueDate && invoice.dueDate < isoDate(new Date())) {
+        try {
+          await emitIntegrationEvent(
+            tenantId,
+            "invoice.overdue",
+            { invoiceId: invoice.id, orderId: id, dueDate: invoice.dueDate },
+            `invoice.overdue:${invoice.id}`,
+          );
+        } catch (err) {
+          req.log.error(err);
+        }
+      }
       return reply.status(201).send({ invoice });
     } catch (err) {
       if (err instanceof Error && err.message === "order not found") {
@@ -7997,6 +8373,1092 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       return { deleted: true };
     },
   );
+
+  /* ================= V2: auto-capture ================= */
+
+  app.post("/api/v1/capture/ingest", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as {
+      sourceType?: unknown;
+      sourceId?: unknown;
+      text?: unknown;
+      entityId?: unknown;
+      subject?: unknown;
+      occurredAt?: unknown;
+    };
+    const sourceType = body.sourceType;
+    const sourceId = typeof body.sourceId === "string" ? body.sourceId.trim() : "";
+    const text = typeof body.text === "string" ? body.text.trim() : "";
+    const entityId = typeof body.entityId === "string" ? body.entityId : "";
+    if (
+      sourceType !== "email" &&
+      sourceType !== "call" &&
+      sourceType !== "meeting"
+    ) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "sourceType must be email, call, or meeting",
+      });
+    }
+    if (!sourceId || !text) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "sourceId and text are required",
+      });
+    }
+    if (!TenantId.safeParse(entityId).success) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "entityId (uuid) is required",
+      });
+    }
+    const occurredAt =
+      typeof body.occurredAt === "string" && !Number.isNaN(new Date(body.occurredAt).getTime())
+        ? new Date(body.occurredAt)
+        : new Date();
+    const tenantId = req.ctx.tenantId;
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, entityId);
+      if (!entity) {
+        throw Object.assign(new Error("entity not found"), { statusCode: 400 });
+      }
+      const sourceKey = `${sourceType}:${sourceId}`;
+      const existingActivityId = await findEntityIdByFieldValue(
+        db,
+        tenantId,
+        "activity",
+        "sourceId",
+        sourceKey,
+      );
+      let activityId = existingActivityId;
+      if (!activityId) {
+        const activity = await createEntity(db, {
+          tenantId,
+          entityType: "activity",
+          name: ((typeof body.subject === "string" && body.subject.trim()) || `${sourceType} capture`).slice(0, 120),
+        });
+        activityId = activity.id;
+        const base = { tenantId, entityId: activity.id, sourceId: sourceKey, confidence: 1, model: "capture/ingest", promptVersion: "v2" };
+        await setField(db, { ...base, field: "subject", value: activity.name });
+        await setField(db, { ...base, field: "sourceId", value: sourceKey });
+        await setField(db, { ...base, field: "sourceType", value: sourceType });
+        await setField(db, { ...base, field: "receivedAt", value: occurredAt.toISOString() });
+        if (entity.entityType === "deal") {
+          await setField(db, { ...base, field: "dealId", value: entityId });
+          const dealFields = await listCurrentFields(db, tenantId, entityId);
+          const accountId = dealFields.find((f) => f.field === "accountId")?.value;
+          if (typeof accountId === "string") {
+            await setField(db, { ...base, field: "accountId", value: accountId });
+          }
+        } else if (entity.entityType === "account") {
+          await setField(db, { ...base, field: "accountId", value: entityId });
+        } else if (entity.entityType === "person") {
+          await setField(db, { ...base, field: "contactId", value: entityId });
+        }
+        await appendEvent(db, {
+          tenantId,
+          type: `capture.${sourceType}`,
+          payload: { sourceId, entityId, activityId },
+          occurredAt,
+          source: sourceType,
+          idempotencyKey: `capture:event:${tenantId}:${sourceType}:${sourceId}`,
+        });
+      }
+
+      const proposals = extractCaptureProposals(text, sourceType, occurredAt);
+      const createdSuggestions = [];
+      let duplicates = 0;
+      let skipped = 0;
+      for (const proposal of proposals) {
+        const guarded = guardText(`${proposal.field}: ${JSON.stringify(proposal.value)} ${proposal.evidence}`);
+        if (!guarded.allowed) {
+          skipped += 1;
+          continue;
+        }
+        const { suggestion, created } = await createCaptureSuggestion(db, {
+          tenantId,
+          entityId,
+          activityEntityId: activityId,
+          sourceType: sourceType as CaptureSourceType,
+          sourceId,
+          field: proposal.field,
+          proposedValue: proposal.value,
+          confidence: proposal.confidence,
+          evidence: proposal.evidence,
+          model: "capture/heuristic",
+          promptVersion: "v2",
+          idempotencyKey: captureIdempotencyKey(tenantId, sourceType, sourceId, proposal.field),
+        });
+        if (created) createdSuggestions.push(suggestion);
+        else duplicates += 1;
+      }
+      return {
+        activityId,
+        dedupedActivity: existingActivityId !== null,
+        suggestions: createdSuggestions,
+        created: createdSuggestions.length,
+        duplicates,
+        skipped,
+      };
+    });
+    return reply.status(201).send(result);
+  });
+
+  app.get("/api/v1/capture/suggestions", async (req, reply) => {
+    const q = req.query as { status?: string; entityId?: string; limit?: string; offset?: string };
+    const status = q.status ?? "pending";
+    if (status !== "pending" && status !== "applied" && status !== "rejected" && status !== "all") {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "status must be pending, applied, rejected, or all",
+      });
+    }
+    if (q.entityId && !TenantId.safeParse(q.entityId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid entityId" });
+    }
+    const limit = Math.min(200, Math.max(1, Number(q.limit ?? 50) || 50));
+    const offset = Math.max(0, Number(q.offset ?? 0) || 0);
+    const tenantId = req.ctx.tenantId;
+    const suggestions = await withTenant(pool, tenantId, (db) =>
+      listCaptureSuggestions(db, tenantId, {
+        status: status === "all" ? undefined : (status as "pending"),
+        entityId: q.entityId,
+        limit,
+        offset,
+      }),
+    );
+    return { suggestions };
+  });
+
+  const decideCapture = async (
+    req: FastifyRequest,
+    reply: { status: (code: number) => { send: (body: unknown) => unknown } },
+    decision: "applied" | "rejected",
+  ) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid suggestion id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const userId = req.ctx.userId;
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const suggestion = await getCaptureSuggestion(db, tenantId, id);
+      if (!suggestion) return { notFound: true as const };
+      if (suggestion.status !== "pending") {
+        return { conflict: suggestion.status };
+      }
+      let fieldRecordId: string | null = null;
+      if (decision === "applied") {
+        const fieldRecord = await setField(db, {
+          tenantId,
+          entityId: suggestion.entityId,
+          field: suggestion.field,
+          value: suggestion.proposedValue,
+          sourceId: `capture:${suggestion.sourceType}:${suggestion.sourceId}`,
+          confidence: suggestion.confidence ?? undefined,
+          model: suggestion.model ?? "capture/heuristic",
+          promptVersion: suggestion.promptVersion ?? "v2",
+        });
+        fieldRecordId = fieldRecord.id;
+        await createCaptureApplication(db, {
+          tenantId,
+          suggestionId: suggestion.id,
+          entityId: suggestion.entityId,
+          field: suggestion.field,
+          fieldRecordId,
+          appliedBy: userId,
+        });
+      }
+      const decided = await decideCaptureSuggestion(db, tenantId, id, {
+        status: decision,
+        decidedBy: userId,
+        appliedFieldId: fieldRecordId,
+      });
+      await recordAudit(db, {
+        tenantId,
+        actorId: userId,
+        action: decision === "applied" ? "capture.applied" : "capture.rejected",
+        entityType: "capture_suggestion",
+        entityId: id,
+        details: {
+          field: suggestion.field,
+          entityId: suggestion.entityId,
+          proposedValue: suggestion.proposedValue,
+        },
+        ip: req.ip ?? null,
+      });
+      return { suggestion: decided, appliedFieldId: fieldRecordId };
+    });
+    if ("notFound" in result && result.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "suggestion not found" });
+    }
+    if ("conflict" in result && result.conflict) {
+      return reply
+        .status(409)
+        .send({ error: "conflict", message: `suggestion already ${result.conflict}` });
+    }
+    return { suggestion: result.suggestion, appliedFieldId: result.appliedFieldId };
+  };
+
+  app.post("/api/v1/capture/suggestions/:id/apply", async (req, reply) =>
+    decideCapture(req, reply, "applied"),
+  );
+  app.post("/api/v1/capture/suggestions/:id/reject", async (req, reply) =>
+    decideCapture(req, reply, "rejected"),
+  );
+
+  /* ================= V2: forecasting ================= */
+
+  const forecastWindowFromQuery = (q: { period?: string; periodStart?: string }) => {
+    const period = parsePeriod(q.period);
+    const anchor =
+      q.periodStart && /^\d{4}-\d{2}-\d{2}$/.test(q.periodStart)
+        ? new Date(`${q.periodStart}T00:00:00Z`)
+        : new Date();
+    return periodWindow(period, anchor);
+  };
+
+  app.get("/api/v1/forecast/pipeline", async (req, reply) => {
+    const q = req.query as { period?: string; periodStart?: string; ownerId?: string };
+    if (q.periodStart && !/^\d{4}-\d{2}-\d{2}$/.test(q.periodStart)) {
+      return reply.status(400).send({ error: "bad_request", message: "periodStart must be YYYY-MM-DD" });
+    }
+    const window = forecastWindowFromQuery(q);
+    const tenantId = req.ctx.tenantId;
+    const data = await withTenant(pool, tenantId, async (db) => {
+      const { deals, userEmails } = await loadEnrichedDeals(db, tenantId);
+      const filtered = q.ownerId ? deals.filter((d) => d.ownerId === q.ownerId) : deals;
+      const summary = summarizePipeline(
+        filtered.map((d) => ({
+          stage: d.stage,
+          amountUsd: d.amountUsd,
+          ownerId: d.ownerId,
+          closeDate: d.closeDate,
+        })),
+        window,
+      );
+      return {
+        ...summary,
+        byOwner: summary.byOwner.map((o) => ({
+          ...o,
+          email: o.ownerId ? (userEmails.get(o.ownerId) ?? null) : null,
+        })),
+      };
+    });
+    return {
+      period: window.period,
+      periodStart: window.periodStart,
+      periodEnd: isoDate(window.endExclusive),
+      label: window.label,
+      probabilities: STAGE_PROBABILITIES,
+      ...data,
+    };
+  });
+
+  app.get("/api/v1/forecast/attainment", async (req, reply) => {
+    const q = req.query as { period?: string; periodStart?: string };
+    if (q.periodStart && !/^\d{4}-\d{2}-\d{2}$/.test(q.periodStart)) {
+      return reply.status(400).send({ error: "bad_request", message: "periodStart must be YYYY-MM-DD" });
+    }
+    const window = forecastWindowFromQuery(q);
+    const tenantId = req.ctx.tenantId;
+    const data = await withTenant(pool, tenantId, async (db) => {
+      const { deals, userEmails } = await loadEnrichedDeals(db, tenantId);
+      const targets = await listQuotaTargets(db, tenantId, window.period, window.periodStart);
+      const quotaByUser = new Map(targets.map((t) => [t.userId, t.quotaUsd]));
+      const usersRes = await db.query<{ id: string; quota_usd: string | null }>(
+        "SELECT id, quota_usd FROM users WHERE tenant_id = $1",
+        [tenantId],
+      );
+      const fallbackQuota = new Map(
+        usersRes.rows
+          .filter((r) => r.quota_usd !== null)
+          .map((r) => [r.id, Number(r.quota_usd)]),
+      );
+      const startMs = window.start.getTime();
+      const endMs = window.endExclusive.getTime();
+      const wonByOwner = new Map<string, { wonUsd: number; wonCount: number }>();
+      for (const d of deals) {
+        if (d.stage !== "closed") continue;
+        const ms = d.closeDate.getTime();
+        if (ms < startMs || ms >= endMs) continue;
+        const key = d.ownerId ?? "";
+        const agg = wonByOwner.get(key) ?? { wonUsd: 0, wonCount: 0 };
+        agg.wonUsd += d.amountUsd;
+        agg.wonCount += 1;
+        wonByOwner.set(key, agg);
+      }
+      const ownerIds = new Set<string>([
+        ...wonByOwner.keys(),
+        ...quotaByUser.keys(),
+      ]);
+      const reps = [...ownerIds]
+        .filter((id) => id !== "")
+        .sort()
+        .map((ownerId) => {
+          const won = wonByOwner.get(ownerId) ?? { wonUsd: 0, wonCount: 0 };
+          const quotaUsd = quotaByUser.get(ownerId) ?? fallbackQuota.get(ownerId) ?? null;
+          return {
+            ownerId,
+            email: userEmails.get(ownerId) ?? null,
+            wonUsd: Math.round(won.wonUsd * 100) / 100,
+            wonCount: won.wonCount,
+            quotaUsd,
+            remainingUsd: quotaUsd !== null ? Math.round((quotaUsd - won.wonUsd) * 100) / 100 : null,
+            attainmentPct:
+              quotaUsd !== null && quotaUsd > 0
+                ? Math.round((won.wonUsd / quotaUsd) * 10000) / 100
+                : null,
+          };
+        });
+      const teamWon = reps.reduce((s, r) => s + r.wonUsd, 0);
+      const teamWonCount = reps.reduce((s, r) => s + r.wonCount, 0);
+      const teamQuota = reps.reduce((s, r) => s + (r.quotaUsd ?? 0), 0);
+      const anyQuota = reps.some((r) => r.quotaUsd !== null);
+      return {
+        reps,
+        team: {
+          wonUsd: Math.round(teamWon * 100) / 100,
+          wonCount: teamWonCount,
+          quotaUsd: anyQuota ? Math.round(teamQuota * 100) / 100 : null,
+          remainingUsd: anyQuota ? Math.round((teamQuota - teamWon) * 100) / 100 : null,
+          attainmentPct:
+            anyQuota && teamQuota > 0 ? Math.round((teamWon / teamQuota) * 10000) / 100 : null,
+        },
+      };
+    });
+    return { period: window.period, periodStart: window.periodStart, label: window.label, ...data };
+  });
+
+  app.put("/api/v1/forecast/quotas", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as {
+      userId?: unknown;
+      period?: unknown;
+      periodStart?: unknown;
+      quotaUsd?: unknown;
+    };
+    if (typeof body.userId !== "string" || !TenantId.safeParse(body.userId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "valid userId is required" });
+    }
+    if (typeof body.quotaUsd !== "number" || !Number.isFinite(body.quotaUsd) || body.quotaUsd < 0) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "quotaUsd must be a non-negative number",
+      });
+    }
+    if (body.periodStart !== undefined && (typeof body.periodStart !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(body.periodStart))) {
+      return reply.status(400).send({ error: "bad_request", message: "periodStart must be YYYY-MM-DD" });
+    }
+    const period = parsePeriod(body.period) as ForecastPeriodType;
+    const window = periodWindow(
+      period,
+      typeof body.periodStart === "string" ? new Date(`${body.periodStart}T00:00:00Z`) : new Date(),
+    );
+    const tenantId = req.ctx.tenantId;
+    const quota = await withTenant(pool, tenantId, async (db) => {
+      const user = await db.query<{ id: string }>(
+        "SELECT id FROM users WHERE tenant_id = $1 AND id = $2",
+        [tenantId, body.userId as string],
+      );
+      if (!user.rows[0]) return null;
+      return upsertQuotaTarget(db, {
+        tenantId,
+        userId: body.userId as string,
+        periodType: period,
+        periodStart: window.periodStart,
+        quotaUsd: body.quotaUsd as number,
+      });
+    });
+    if (!quota) {
+      return reply.status(404).send({ error: "not_found", message: "user not found in tenant" });
+    }
+    return { quota };
+  });
+
+  app.get("/api/v1/forecast/quotas", async (req, reply) => {
+    const q = req.query as { period?: string; periodStart?: string };
+    if (q.periodStart && !/^\d{4}-\d{2}-\d{2}$/.test(q.periodStart)) {
+      return reply.status(400).send({ error: "bad_request", message: "periodStart must be YYYY-MM-DD" });
+    }
+    const window = forecastWindowFromQuery(q);
+    const tenantId = req.ctx.tenantId;
+    const quotas = await withTenant(pool, tenantId, (db) =>
+      listQuotaTargets(db, tenantId, window.period, window.periodStart),
+    );
+    return { period: window.period, periodStart: window.periodStart, quotas };
+  });
+
+  app.post("/api/v1/forecast/snapshots", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { period?: unknown; periodStart?: unknown };
+    if (body.periodStart !== undefined && (typeof body.periodStart !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(body.periodStart))) {
+      return reply.status(400).send({ error: "bad_request", message: "periodStart must be YYYY-MM-DD" });
+    }
+    const window = forecastWindowFromQuery({
+      period: typeof body.period === "string" ? body.period : undefined,
+      periodStart: typeof body.periodStart === "string" ? body.periodStart : undefined,
+    });
+    const tenantId = req.ctx.tenantId;
+    const snapshot = await withTenant(pool, tenantId, async (db) => {
+      const { deals } = await loadEnrichedDeals(db, tenantId);
+      const summary = summarizePipeline(
+        deals.map((d) => ({
+          stage: d.stage,
+          amountUsd: d.amountUsd,
+          ownerId: d.ownerId,
+          closeDate: d.closeDate,
+        })),
+        window,
+      );
+      return createForecastSnapshot(db, {
+        tenantId,
+        periodType: window.period,
+        periodStart: window.periodStart,
+        totalWeightedUsd: summary.weightedUsd,
+        totalPipelineUsd: summary.pipelineUsd,
+        breakdown: {
+          dealCount: summary.dealCount,
+          wonUsd: summary.wonUsd,
+          wonCount: summary.wonCount,
+          byStage: summary.byStage,
+          byOwner: summary.byOwner,
+        },
+        createdBy: req.ctx.userId,
+      });
+    });
+    return reply.status(201).send({ snapshot });
+  });
+
+  app.get("/api/v1/forecast/snapshots", async (req, reply) => {
+    const q = req.query as { period?: string; periodStart?: string; limit?: string };
+    if (q.periodStart && !/^\d{4}-\d{2}-\d{2}$/.test(q.periodStart)) {
+      return reply.status(400).send({ error: "bad_request", message: "periodStart must be YYYY-MM-DD" });
+    }
+    const limit = Math.min(200, Math.max(1, Number(q.limit ?? 50) || 50));
+    const tenantId = req.ctx.tenantId;
+    const snapshots = await withTenant(pool, tenantId, (db) =>
+      listForecastSnapshots(db, tenantId, {
+        periodType: q.period === "month" || q.period === "quarter" ? q.period : undefined,
+        periodStart: q.periodStart,
+        limit,
+      }),
+    );
+    return { snapshots };
+  });
+
+  /* ================= V2: revenue intelligence ================= */
+
+  app.get("/api/v1/revenue/deal-health", async (req, reply) => {
+    const q = req.query as { dealId?: string };
+    if (!q.dealId || !TenantId.safeParse(q.dealId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "dealId (uuid) is required" });
+    }
+    const dealId = q.dealId;
+    const tenantId = req.ctx.tenantId;
+    const data = await withTenant(pool, tenantId, async (db) => {
+      const rows = await buildDealHealthRows(db, tenantId);
+      const row = rows.find((r) => r.deal.id === dealId);
+      if (!row) {
+        const entity = await getEntity(db, tenantId, dealId);
+        return entity && entity.entityType === "deal" ? { closed: true as const } : null;
+      }
+      return {
+        dealId: row.deal.id,
+        name: row.deal.name,
+        stage: row.stage,
+        amountUsd: row.amountUsd,
+        ownerId: row.ownerId,
+        score: row.health.score,
+        riskLevel: row.health.riskLevel,
+        factors: row.health.factors,
+        winProbability: row.health.winProbability,
+      };
+    });
+    if (!data) {
+      return reply.status(404).send({ error: "not_found", message: "deal not found" });
+    }
+    if ("closed" in data) {
+      return reply.status(404).send({ error: "not_found", message: "deal is closed" });
+    }
+    return data;
+  });
+
+  app.get("/api/v1/revenue/at-risk", async (req) => {
+    const q = req.query as { ownerId?: string; limit?: string };
+    const limit = Math.min(200, Math.max(1, Number(q.limit ?? 20) || 20));
+    const tenantId = req.ctx.tenantId;
+    const rows = await withTenant(pool, tenantId, async (db) => {
+      const all = await buildDealHealthRows(db, tenantId);
+      return all
+        .filter((r) => (r.health.riskLevel === "high" || r.health.riskLevel === "critical"))
+        .filter((r) => !q.ownerId || r.ownerId === q.ownerId)
+        .slice(0, limit)
+        .map((r) => ({
+          dealId: r.deal.id,
+          name: r.deal.name,
+          stage: r.stage,
+          amountUsd: r.amountUsd,
+          ownerId: r.ownerId,
+          score: r.health.score,
+          riskLevel: r.health.riskLevel,
+          factors: r.health.factors,
+          winProbability: r.health.winProbability,
+        }));
+    });
+    return { deals: rows, limit };
+  });
+
+  app.post("/api/v1/revenue/actions/recommend", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { dealIds?: unknown; ownerId?: unknown; limit?: unknown };
+    const limit = Math.min(50, Math.max(1, Number(body.limit ?? 10) || 10));
+    const tenantId = req.ctx.tenantId;
+    const today = isoDate(new Date());
+    const result = await withTenant(pool, tenantId, async (db) => {
+      let candidates: DealHealthRow[];
+      if (Array.isArray(body.dealIds) && body.dealIds.length > 0) {
+        const wanted = new Set(body.dealIds.filter((v) => typeof v === "string"));
+        const all = await buildDealHealthRows(db, tenantId);
+        candidates = all.filter((r) => wanted.has(r.deal.id));
+      } else {
+        const all = await buildDealHealthRows(db, tenantId);
+        candidates = all
+          .filter((r) => r.health.riskLevel === "high" || r.health.riskLevel === "critical")
+          .filter((r) => typeof body.ownerId !== "string" || r.ownerId === body.ownerId)
+          .slice(0, limit);
+      }
+      const created: string[] = [];
+      const skipped: string[] = [];
+      for (const row of candidates) {
+        await upsertDealHealthSnapshot(db, {
+          tenantId,
+          dealId: row.deal.id,
+          day: today,
+          score: row.health.score,
+          riskLevel: row.health.riskLevel,
+          factors: row.health.factors,
+          winProbability: row.health.winProbability,
+        });
+        const idemKey = `revintel.followup:${row.deal.id}:${today}`;
+        const existing = await getActionByIdempotencyKey(db, tenantId, idemKey);
+        if (existing) {
+          skipped.push(row.deal.id);
+          continue;
+        }
+        const topFactors = row.health.factors
+          .slice(0, 3)
+          .map((f) => f.label)
+          .join("; ");
+        const action = await createAction(db, {
+          tenantId,
+          type: "follow_up",
+          targetEntityId: row.deal.id,
+          payload: {
+            dealId: row.deal.id,
+            source: "revenue_intelligence",
+            healthScore: row.health.score,
+            riskLevel: row.health.riskLevel,
+            reason: `Deal health ${row.health.score} (${row.health.riskLevel})${topFactors ? `: ${topFactors}` : ""}`,
+            factors: row.health.factors,
+          },
+          idempotencyKey: idemKey,
+          reversible: true,
+        });
+        created.push(action.id);
+      }
+      await recordAudit(db, {
+        tenantId,
+        actorId: req.ctx.userId,
+        action: "revenue.recommend",
+        entityType: "deal",
+        details: { created: created.length, skipped: skipped.length, day: today },
+        ip: req.ip ?? null,
+      });
+      return { created, skipped, day: today, candidates: candidates.length };
+    });
+    return reply.status(201).send(result);
+  });
+
+  app.get("/api/v1/revenue/forecast-risk", async (req) => {
+    const window = periodWindow("month", new Date());
+    const tenantId = req.ctx.tenantId;
+    const data = await withTenant(pool, tenantId, async (db) => {
+      const { deals } = await loadEnrichedDeals(db, tenantId);
+      const summary = summarizePipeline(
+        deals.map((d) => ({
+          stage: d.stage,
+          amountUsd: d.amountUsd,
+          ownerId: d.ownerId,
+          closeDate: d.closeDate,
+        })),
+        window,
+      );
+      const healthRows = await buildDealHealthRows(db, tenantId);
+      const startMs = window.start.getTime();
+      const endMs = window.endExclusive.getTime();
+      const atRisk = healthRows.filter(
+        (r) =>
+          (r.health.riskLevel === "high" || r.health.riskLevel === "critical") &&
+          r.closeDate.getTime() >= startMs &&
+          r.closeDate.getTime() < endMs,
+      );
+      const atRiskUsd = Math.round(atRisk.reduce((s, r) => s + r.amountUsd, 0) * 100) / 100;
+      const targets = await listQuotaTargets(db, tenantId, "month", window.periodStart);
+      const quotaUsd =
+        targets.length > 0
+          ? Math.round(targets.reduce((s, t) => s + t.quotaUsd, 0) * 100) / 100
+          : null;
+      return {
+        atRiskUsd,
+        atRiskDeals: atRisk.length,
+        weightedPipelineUsd: summary.weightedUsd,
+        wonUsd: summary.wonUsd,
+        quotaUsd,
+        forecastGapUsd:
+          quotaUsd !== null
+            ? Math.round((quotaUsd - (summary.wonUsd + summary.weightedUsd)) * 100) / 100
+            : null,
+      };
+    });
+    return { period: "month", periodStart: window.periodStart, label: window.label, ...data };
+  });
+
+  /* ================= V2: integration hub ================= */
+
+  app.post("/api/v1/integrations/webhooks", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as {
+      name?: unknown;
+      url?: unknown;
+      type?: unknown;
+      events?: unknown;
+      secret?: unknown;
+    };
+    const url = typeof body.url === "string" ? body.url.trim() : "";
+    let parsedUrl: URL | null = null;
+    try {
+      parsedUrl = new URL(url);
+    } catch {
+      parsedUrl = null;
+    }
+    if (!parsedUrl || (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:")) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "url must be a valid http(s) URL",
+      });
+    }
+    const type =
+      body.type === "slack_webhook" ? "slack_webhook" : body.type === undefined || body.type === "webhook" ? "webhook" : null;
+    if (!type) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "type must be webhook or slack_webhook",
+      });
+    }
+    let events: string[] = [];
+    if (body.events !== undefined) {
+      if (!Array.isArray(body.events) || body.events.some((e) => typeof e !== "string")) {
+        return reply.status(400).send({
+          error: "bad_request",
+          message: "events must be an array of strings (empty = all events)",
+        });
+      }
+      events = body.events.map((e) => (e as string).trim()).filter(Boolean);
+    }
+    const secret =
+      typeof body.secret === "string" && body.secret.length >= 8
+        ? body.secret
+        : randomBytes(24).toString("hex");
+    const tenantId = req.ctx.tenantId;
+    const subscription = await withTenant(pool, tenantId, (db) =>
+      createWebhookSubscription(db, {
+        tenantId,
+        name: typeof body.name === "string" && body.name.trim() ? body.name.trim() : null,
+        url,
+        type,
+        events,
+        secret,
+      }),
+    );
+    // The secret is returned exactly once, on creation.
+    return reply.status(201).send({ subscription: { ...subscription, secret } });
+  });
+
+  app.get("/api/v1/integrations/webhooks", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const subscriptions = await withTenant(pool, tenantId, (db) =>
+      listWebhookSubscriptions(db, tenantId),
+    );
+    return { subscriptions };
+  });
+
+  app.delete("/api/v1/integrations/webhooks/:id", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid subscription id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const deactivated = await withTenant(pool, tenantId, async (db) => {
+      const existing = await getWebhookSubscriptionInternal(db, tenantId, id);
+      if (!existing) return false;
+      await deactivateWebhookSubscription(db, tenantId, id);
+      return true;
+    });
+    if (!deactivated) {
+      return reply.status(404).send({ error: "not_found", message: "subscription not found" });
+    }
+    return { id, active: false };
+  });
+
+  app.get("/api/v1/integrations/deliveries", async (req, reply) => {
+    const q = req.query as { status?: string; limit?: string; offset?: string };
+    const valid: Record<string, boolean> = {
+      pending: true,
+      delivered: true,
+      failed: true,
+      dead_letter: true,
+    };
+    if (q.status !== undefined && !valid[q.status]) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: "status must be pending, delivered, failed, or dead_letter",
+      });
+    }
+    const limit = Math.min(200, Math.max(1, Number(q.limit ?? 50) || 50));
+    const offset = Math.max(0, Number(q.offset ?? 0) || 0);
+    const tenantId = req.ctx.tenantId;
+    const deliveries = await withTenant(pool, tenantId, (db) =>
+      listOutboundDeliveries(db, tenantId, {
+        status: q.status as "pending" | "delivered" | "failed" | "dead_letter" | undefined,
+        limit,
+        offset,
+      }),
+    );
+    return { deliveries };
+  });
+
+  app.post("/api/v1/integrations/deliveries/retry", async (req) => {
+    requireAdmin(req.ctx);
+    const tenantId = req.ctx.tenantId;
+    const result = await withTenant(pool, tenantId, async (db) => {
+      const retryable = await listRetryableDeliveries(db, tenantId, 50);
+      let delivered = 0;
+      let deadLetter = 0;
+      let failed = 0;
+      for (const delivery of retryable) {
+        const sub = await getWebhookSubscriptionInternal(db, tenantId, delivery.subscriptionId);
+        if (!sub || !sub.active) {
+          await updateOutboundDeliveryAttempt(db, tenantId, delivery.id, {
+            status: "dead_letter",
+            attempts: delivery.maxAttempts,
+            lastError: "subscription inactive or missing",
+          });
+          deadLetter += 1;
+          continue;
+        }
+        const status = await attemptDelivery(db, tenantId, delivery, sub);
+        if (status === "delivered") delivered += 1;
+        else if (status === "dead_letter") deadLetter += 1;
+        else failed += 1;
+      }
+      return { processed: retryable.length, delivered, failed, deadLetter };
+    });
+    return result;
+  });
+
+  /* ================= V2: conversational actions (Slack) ================= */
+
+  app.post("/api/v1/integrations/identities", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as {
+      provider?: unknown;
+      externalUserId?: unknown;
+      externalEmail?: unknown;
+      teamId?: unknown;
+      userId?: unknown;
+    };
+    const externalUserId = typeof body.externalUserId === "string" ? body.externalUserId.trim() : "";
+    if (!externalUserId) {
+      return reply.status(400).send({ error: "bad_request", message: "externalUserId is required" });
+    }
+    if (typeof body.userId !== "string" || !TenantId.safeParse(body.userId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "valid userId is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const identity = await withTenant(pool, tenantId, async (db) => {
+      const user = await db.query<{ id: string }>(
+        "SELECT id FROM users WHERE tenant_id = $1 AND id = $2",
+        [tenantId, body.userId as string],
+      );
+      if (!user.rows[0]) return null;
+      return linkIdentity(db, {
+        tenantId,
+        provider: typeof body.provider === "string" && body.provider.trim() ? body.provider.trim() : "slack",
+        externalUserId,
+        externalEmail: typeof body.externalEmail === "string" ? body.externalEmail.trim().toLowerCase() : null,
+        teamId: typeof body.teamId === "string" && body.teamId.trim() ? body.teamId.trim() : null,
+        userId: body.userId as string,
+      });
+    });
+    if (!identity) {
+      return reply.status(404).send({ error: "not_found", message: "user not found in tenant" });
+    }
+    return reply.status(201).send({ identity });
+  });
+
+  app.get("/api/v1/integrations/identities", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const identities = await withTenant(pool, tenantId, (db) =>
+      listLinkedIdentities(db, tenantId),
+    );
+    return { identities };
+  });
+
+  app.delete<{ Params: { id: string } }>("/api/v1/integrations/identities/:id", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params;
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid identity id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const deleted = await withTenant(pool, tenantId, (db) =>
+      deleteLinkedIdentity(db, tenantId, id),
+    );
+    if (!deleted) {
+      return reply.status(404).send({ error: "not_found", message: "identity not found" });
+    }
+    return { deleted: true };
+  });
+
+  app.post("/api/v1/integrations/slack/commands", async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      text?: unknown;
+      user_id?: unknown;
+      team_id?: unknown;
+      trigger_id?: unknown;
+      command?: unknown;
+    };
+    const rawBody =
+      (req as FastifyRequest & { rawBody?: string }).rawBody ??
+      JSON.stringify(body);
+    const secret = process.env.SLACK_SIGNING_SECRET ?? "";
+    if (secret) {
+      const timestamp = String(req.headers["x-slack-request-timestamp"] ?? "");
+      const signature = String(req.headers["x-slack-signature"] ?? "");
+      if (!timestamp || !verifySlackSignature({ secret, timestamp, rawBody, signature })) {
+        return reply.status(401).send({
+          error: "unauthorized",
+          text: "Invalid Slack signature.",
+        });
+      }
+    } else if (process.env.NODE_ENV === "production") {
+      return reply.status(401).send({
+        error: "unauthorized",
+        text: "Slack signing secret is not configured.",
+      });
+    }
+
+    const externalUserId =
+      typeof body.user_id === "string" && body.user_id.trim() ? body.user_id.trim() : null;
+    const teamId = typeof body.team_id === "string" && body.team_id.trim() ? body.team_id.trim() : null;
+    const text =
+      typeof body.text === "string"
+        ? body.text
+        : typeof body.command === "string"
+          ? `${body.command} `
+          : "";
+    if (!externalUserId) {
+      return reply.status(401).send({ error: "unauthorized", text: "Missing Slack user id." });
+    }
+    const identity = await findIdentityByExternal(adminPool, "slack", externalUserId, teamId);
+    if (!identity) {
+      return reply.status(401).send({
+        error: "unauthorized",
+        text: "This Slack user is not linked to Action CRM. Ask an admin to link your identity.",
+      });
+    }
+    const userRes = await adminPool.query<{ id: string; email: string; roles: string[]; tenant_id: string }>(
+      "SELECT id, email, roles, tenant_id FROM users WHERE id = $1",
+      [identity.userId],
+    );
+    const mappedUser = userRes.rows[0];
+    if (!mappedUser || mappedUser.tenant_id !== identity.tenantId) {
+      return reply.status(401).send({ error: "unauthorized", text: "Linked CRM user no longer exists." });
+    }
+    const tenantId = identity.tenantId;
+    const actor: Actor = { userId: mappedUser.id, roles: mappedUser.roles, ip: req.ip };
+    const command = parseSlackCommand(text);
+    const today = isoDate(new Date());
+
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      let statusCode = 200;
+      let resultText = "";
+      try {
+        switch (command.command) {
+          case "help": {
+            resultText = SLACK_HELP_TEXT;
+            break;
+          }
+          case "unknown": {
+            resultText = `Unknown command.\n${SLACK_HELP_TEXT}`;
+            break;
+          }
+          case "summary": {
+            const deal = await resolveDealByRef(db, tenantId, command.dealRef);
+            if (!deal) {
+              resultText = `Deal "${command.dealRef}" not found.`;
+              break;
+            }
+            const fields = new Map(
+              (await listCurrentFields(db, tenantId, deal.id)).map((f) => [f.field, f.value]),
+            );
+            const stage = String(fields.get("stage") ?? "discovery");
+            const amount = fields.get("amountUsd");
+            const accountId = fields.get("accountId");
+            const account = typeof accountId === "string" ? await getEntity(db, tenantId, accountId) : null;
+            const daysSinceReply = fields.get("daysSinceReply");
+            const score = scoreDeal({
+              stage,
+              amountUsd: typeof amount === "number" ? amount : null,
+              daysSinceActivity: typeof daysSinceReply === "number" ? daysSinceReply : 0,
+              activitiesLast14d: typeof fields.get("activitiesLast14d") === "number" ? (fields.get("activitiesLast14d") as number) : 2,
+              hasChampion: fields.get("hasChampion") === true,
+              competitorMentioned: fields.get("competitorMentioned") === true,
+            });
+            const closeRaw = fields.get("expectedCloseDate");
+            resultText = [
+              `*${deal.name ?? deal.id}*`,
+              `Stage: ${stage} · Amount: ${typeof amount === "number" ? "$" + amount.toLocaleString("en-US") : "—"}`,
+              `Account: ${account?.name ?? "—"}`,
+              `Expected close: ${typeof closeRaw === "string" ? closeRaw : "—"} · Days since reply: ${typeof daysSinceReply === "number" ? daysSinceReply : "—"}`,
+              `Win probability: ${Math.round(score.winProbability * 100)}% (risk ${Math.round(score.risk * 100)}%)`,
+            ].join("\n");
+            break;
+          }
+          case "followup": {
+            const deal = await resolveDealByRef(db, tenantId, command.dealRef);
+            if (!deal) {
+              resultText = `Deal "${command.dealRef}" not found.`;
+              break;
+            }
+            const when = normalizeWhen(command.when);
+            if (!when) {
+              resultText = `Could not understand when "${command.when}". Try tomorrow, next week, or YYYY-MM-DD.`;
+              break;
+            }
+            const idemKey = `slack.followup:${deal.id}:${when.dateISO}:${today}`;
+            const existing = await getActionByIdempotencyKey(db, tenantId, idemKey);
+            if (existing) {
+              resultText = `Follow-up already proposed for ${deal.name ?? deal.id} on ${when.label} (${when.dateISO}). Action ${existing.id}.`;
+              break;
+            }
+            const action = await createAction(db, {
+              tenantId,
+              type: "follow_up",
+              targetEntityId: deal.id,
+              payload: {
+                dealId: deal.id,
+                dueDate: when.dateISO,
+                source: "slack",
+                requestedBy: mappedUser.id,
+                reason: `Follow-up requested via Slack for ${when.label}`,
+              },
+              idempotencyKey: idemKey,
+              reversible: true,
+            });
+            resultText = `Follow-up proposed for ${deal.name ?? deal.id} (${when.label}, ${when.dateISO}). Action ${action.id} is ${action.status}.`;
+            break;
+          }
+          case "log": {
+            const deal = await resolveDealByRef(db, tenantId, command.dealRef);
+            if (!deal) {
+              resultText = `Deal "${command.dealRef}" not found.`;
+              break;
+            }
+            if (!command.note.trim()) {
+              resultText = "log needs a note: log <deal> <note>.";
+              break;
+            }
+            const triggerId = typeof body.trigger_id === "string" ? body.trigger_id : "";
+            const sourceKey = triggerId
+              ? `slack:${triggerId}`
+              : `slack:log:${mappedUser.id}:${deal.id}:${new Date().toISOString().slice(0, 16)}`;
+            const existingActivityId = await findEntityIdByFieldValue(
+              db,
+              tenantId,
+              "activity",
+              "sourceId",
+              sourceKey,
+            );
+            if (existingActivityId) {
+              resultText = `Note already logged on ${deal.name ?? deal.id}.`;
+              break;
+            }
+            const activity = await createEntity(db, {
+              tenantId,
+              entityType: "activity",
+              name: command.note.slice(0, 80),
+            });
+            const base = { tenantId, entityId: activity.id, sourceId: sourceKey, confidence: 1, model: "slack/command", promptVersion: "v2" };
+            await setField(db, { ...base, field: "subject", value: command.note });
+            await setField(db, { ...base, field: "sourceId", value: sourceKey });
+            await setField(db, { ...base, field: "receivedAt", value: new Date().toISOString() });
+            await setField(db, { ...base, field: "dealId", value: deal.id });
+            const dealFields = await listCurrentFields(db, tenantId, deal.id);
+            const accountId = dealFields.find((f) => f.field === "accountId")?.value;
+            if (typeof accountId === "string") {
+              await setField(db, { ...base, field: "accountId", value: accountId });
+            }
+            resultText = `Logged note on ${deal.name ?? deal.id}.`;
+            break;
+          }
+          case "approve":
+          case "reject": {
+            if (!TenantId.safeParse(command.id).success) {
+              resultText = `${command.command} needs a valid action id.`;
+              break;
+            }
+            const decided = await decideApproval(
+              db,
+              actor,
+              tenantId,
+              command.id,
+              command.command === "approve" ? "approved" : "rejected",
+            );
+            resultText = `Action ${decided.id} (${decided.type}) ${decided.status}.`;
+            break;
+          }
+        }
+      } catch (err) {
+        if (err instanceof PolicyError) {
+          statusCode = 403;
+          resultText = err.message;
+        } else if (err instanceof ApprovalError) {
+          statusCode = 409;
+          resultText = err.message;
+        } else {
+          throw err;
+        }
+      }
+      await recordCommandAudit(db, {
+        tenantId,
+        provider: "slack",
+        externalUserId,
+        userId: mappedUser.id,
+        command: command.command,
+        rawText: text.slice(0, 500),
+        result: resultText.slice(0, 500),
+      });
+      return { statusCode, text: resultText };
+    });
+    return reply.status(outcome.statusCode).send({
+      response_type: "ephemeral",
+      text: outcome.text,
+    });
+  });
 
   return app;
 }

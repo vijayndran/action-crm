@@ -145,3 +145,20 @@ Ordered by dependency. Each task is one focused session, ≤5 files, with accept
   - Acceptance: email → record → NBA → approved send → outcome → ranker update; all spec §11 criteria green.
   - Verify: `pnpm turbo run test:e2e`
   - Files: `tests/e2e/**`
+
+## Phase I — V2 market-driven modules (migrations 0027–0031)
+- [x] I1: Auto-capture (ingest email/call/meeting → linked activity + pending field suggestions; review/apply/reject with provenance; idempotent re-ingest)
+  - Verify: `tests/integration/v2.test.ts` auto-capture case; unit tests in `apps/server/src/v2.test.ts`
+  - Files: `packages/db/migrations/0027_auto_capture.sql`, `packages/db/src/repos/autoCapture.ts`, `apps/server/src/index.ts`, `apps/server/src/v2.ts`
+- [x] I2: Forecasting (weighted pipeline by stage/owner, month/quarter rollups, per-rep quotas, attainment, forecast snapshots)
+  - Verify: integration forecasting case (weighted = 5400, attainment 35%)
+  - Files: `0028_forecasting.sql`, `repos/forecasting.ts`, routes in `index.ts`
+- [x] I3: Revenue intelligence (explainable deal health + risk signals, at-risk ranking, idempotent recommended follow-ups, forecast-risk vs quota)
+  - Verify: integration revenue case (factors, deduped recommend, atRiskUsd)
+  - Files: `0029_revenue_intelligence.sql`, `repos/revenueIntelligence.ts`, routes in `index.ts`
+- [x] I4: Integration hub (webhook subscriptions, HMAC-signed deliveries, bounded retry → dead-letter, Slack incoming webhooks; events on stage change / approval requested / quote accepted / invoice overdue)
+  - Verify: integration hub case against a local receiver (signature checked, slack text, dead-letter attempts=3, inactive sub skipped)
+  - Files: `0030_integration_hub.sql`, `repos/integrationHub.ts`, dispatcher + hooks in `index.ts`
+- [x] I5: Conversational actions (signed Slack commands summary/followup/log/approve/reject, identity linking, command audit; unmapped/bad signature rejected)
+  - Verify: integration conversational case (signed commands, 401 bad sig/unmapped, 403 seller approve)
+  - Files: `0031_conversational_actions.sql`, `repos/conversationalActions.ts`, routes in `index.ts`, parser in `v2.ts`

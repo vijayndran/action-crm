@@ -16,7 +16,7 @@ Test:     pnpm turbo run test
 
 ## Project Structure
 ```
-packages/db/migrations/0053_forecasting.sql           # forecast_snapshots, quota_targets
+packages/db/migrations/0028_forecasting.sql           # forecast_snapshots, quota_targets
 packages/db/src/repos/forecasting.ts                  # forecast calculations
 apps/server/src/forecasting.ts                        # handlers
 apps/server/src/index.ts                              # wire routes

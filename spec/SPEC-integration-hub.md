@@ -17,7 +17,7 @@ Test:     pnpm turbo run test
 
 ## Project Structure
 ```
-packages/db/migrations/0055_integration_hub.sql        # webhook_subscriptions, outbound_deliveries
+packages/db/migrations/0030_integration_hub.sql        # webhook_subscriptions, outbound_deliveries
 packages/db/src/repos/integrationHub.ts                # subscription + delivery CRUD
 apps/server/src/integrationHub.ts                      # handlers + dispatcher
 apps/server/src/index.ts                               # wire routes + event hooks
