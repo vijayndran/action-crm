@@ -144,6 +144,22 @@ import {
   listPortalSignatures,
   logDocumentAccess,
   listDocumentAccessLog,
+  createQuoteCounter,
+  listQuoteCounters,
+  decideQuoteCounter,
+  createPart,
+  listParts,
+  getPart,
+  adjustPartQuantity,
+  attachPartToWorkOrder,
+  listWorkOrderParts,
+  deductWorkOrderParts,
+  createChatterGroup,
+  listChatterGroupsForUser,
+  getChatterGroup,
+  addChatterGroupMember,
+  isChatterGroupMember,
+  listPostsByTag,
   createPortalUser,
   findPortalSecurityByEmail,
   findPortalByTokenHash,
@@ -314,7 +330,7 @@ import {
   type SubscriptionStatusValue,
 } from "./subscriptions.js";
 import { matchesCriteria, parseTerritoryCriteria, type TerritoryCriterion } from "./territory.js";
-import { parseMentionTokens, resolveMentionToken } from "./chatter.js";
+import { parseHashtags, parseMentionTokens, resolveMentionToken } from "./chatter.js";
 import { caseConditionMatches, slaBreach, slaDueTimes } from "./omnichannel.js";
 import { hashPortalToken, signPortalToken, verifyPortalToken } from "./portalAuth.js";
 import { rankNextBestAction, scoreLead } from "./einstein.js";
@@ -1339,6 +1355,23 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           (best, uid) => ((counts.get(uid) ?? 0) < (counts.get(best) ?? 0) ? uid : best),
           rule.roundRobinUserIds[0]!,
         );
+      } else if (rule.assigneeType === "skill") {
+        // Skill routing: candidates are users tagged with the queue's type
+        // as a skill (e.g. billing queue -> users with the "billing" skill).
+        const skillQueue = await getCaseQueue(db, tenantId, rule.queueId);
+        const skillName = skillQueue?.type ?? rule.conditionValue;
+        const skillUsers = await db.query<{ id: string }>(
+          "SELECT id FROM users WHERE tenant_id = $1 AND $2 = ANY(skills) ORDER BY created_at ASC",
+          [tenantId, skillName],
+        );
+        const candidates = skillUsers.rows.map((r) => r.id);
+        if (candidates.length > 0) {
+          const counts = await countOpenCasesByOwner(db, tenantId, candidates);
+          ownerId = candidates.reduce(
+            (best, uid) => ((counts.get(uid) ?? 0) < (counts.get(best) ?? 0) ? uid : best),
+            candidates[0]!,
+          );
+        }
       }
       break;
     }
@@ -9586,9 +9619,22 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       }
 
       const proposals = extractCaptureProposals(text, sourceType, occurredAt);
+      const policyRes = await db.query<{
+        capture_auto_apply_fields: string[] | null;
+        capture_auto_apply_min_confidence: string | number | null;
+      }>(
+        "SELECT capture_auto_apply_fields, capture_auto_apply_min_confidence FROM tenants WHERE id = $1",
+        [tenantId],
+      );
+      const autoApplyFields = new Set(policyRes.rows[0]?.capture_auto_apply_fields ?? []);
+      const autoApplyMin =
+        policyRes.rows[0]?.capture_auto_apply_min_confidence === null || policyRes.rows[0]?.capture_auto_apply_min_confidence === undefined
+          ? 0.9
+          : Number(policyRes.rows[0].capture_auto_apply_min_confidence);
       const createdSuggestions = [];
       let duplicates = 0;
       let skipped = 0;
+      let autoApplied = 0;
       for (const proposal of proposals) {
         const guarded = guardText(`${proposal.field}: ${JSON.stringify(proposal.value)} ${proposal.evidence}`);
         if (!guarded.allowed) {
@@ -9609,8 +9655,49 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           promptVersion: "v2",
           idempotencyKey: captureIdempotencyKey(tenantId, sourceType, sourceId, proposal.field),
         });
-        if (created) createdSuggestions.push(suggestion);
-        else duplicates += 1;
+        if (created) {
+          let finalSuggestion = suggestion;
+          if (
+            autoApplyFields.has(proposal.field) &&
+            proposal.confidence >= autoApplyMin
+          ) {
+            const fieldRecord = await setField(db, {
+              tenantId,
+              entityId,
+              field: proposal.field,
+              value: proposal.value,
+              sourceId: `capture:${sourceType}:${sourceId}`,
+              confidence: proposal.confidence,
+              model: "capture/heuristic",
+              promptVersion: "v2",
+            });
+            await createCaptureApplication(db, {
+              tenantId,
+              suggestionId: suggestion.id,
+              entityId,
+              field: proposal.field,
+              fieldRecordId: fieldRecord.id,
+              appliedBy: `auto:${req.ctx.userId ?? "system"}`,
+            });
+            const decided = await decideCaptureSuggestion(db, tenantId, suggestion.id, {
+              status: "applied",
+              decidedBy: `auto:${req.ctx.userId ?? "system"}`,
+              appliedFieldId: fieldRecord.id,
+            });
+            if (decided) finalSuggestion = decided;
+            await recordAudit(db, {
+              tenantId,
+              actorId: req.ctx.userId,
+              action: "capture.auto_applied",
+              entityType: "capture_suggestion",
+              entityId: suggestion.id,
+              details: { field: proposal.field, entityId, confidence: proposal.confidence },
+              ip: req.ip ?? null,
+            });
+            autoApplied += 1;
+          }
+          createdSuggestions.push(finalSuggestion);
+        } else duplicates += 1;
       }
       return {
         activityId,
@@ -9619,6 +9706,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         created: createdSuggestions.length,
         duplicates,
         skipped,
+        autoApplied,
       };
     });
     return reply.status(201).send(result);
@@ -11299,7 +11387,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   /* ================= Knowledge base ================= */
 
   const KB_TRANSITIONS: Record<KnowledgeStatus, KnowledgeStatus[]> = {
-    draft: ["published", "archived"],
+    draft: ["pending_review", "published", "archived"],
+    pending_review: ["published", "archived"],
     published: ["archived"],
     archived: [],
   };
@@ -11418,7 +11507,44 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     return { article: "article" in outcome ? outcome.article : null };
   };
 
-  app.post("/api/v1/knowledge/articles/:id/publish", async (req, reply) => transitionArticle(req, reply, "published"));
+  app.post("/api/v1/knowledge/articles/:id/submit-review", async (req, reply) =>
+    transitionArticle(req, reply, "pending_review"),
+  );
+
+  app.post("/api/v1/knowledge/articles/:id/publish", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid article id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const existing = await getArticle(db, tenantId, id);
+      if (!existing) return { notFound: true as const };
+      if (existing.status === "pending_review") {
+        if (!req.ctx.roles.some((r) => r === "approver" || r === "admin")) {
+          return { needsApprover: true as const };
+        }
+      } else if (!KB_TRANSITIONS[existing.status].includes("published")) {
+        return { invalid: { from: existing.status, allowed: KB_TRANSITIONS[existing.status] } };
+      }
+      return { article: await setArticleStatus(db, tenantId, id, "published") };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "article not found" });
+    }
+    if ("needsApprover" in outcome && outcome.needsApprover) {
+      return reply.status(403).send({ error: "forbidden", message: "only approvers or admins can publish articles in review" });
+    }
+    if ("invalid" in outcome && outcome.invalid) {
+      return reply.status(409).send({
+        error: "conflict",
+        message: `cannot publish article from ${outcome.invalid.from}`,
+        allowed: outcome.invalid.allowed,
+      });
+    }
+    return { article: "article" in outcome ? outcome.article : null };
+  });
   app.post("/api/v1/knowledge/articles/:id/archive", async (req, reply) => transitionArticle(req, reply, "archived"));
 
   /* ================= Chatter ================= */
@@ -11441,9 +11567,19 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       return reply.status(400).send({ error: "bad_request", message: "user context required" });
     }
     const post = await withTenant(pool, tenantId, async (db) => {
-      const entity = await getEntity(db, tenantId, recordId);
-      if (!entity || entity.entityType !== recordType) {
-        throw Object.assign(new Error("record not found"), { statusCode: 400 });
+      if (recordType === "group") {
+        const group = await getChatterGroup(db, tenantId, recordId);
+        if (!group) {
+          throw Object.assign(new Error("group not found"), { statusCode: 400 });
+        }
+        if (!(await isChatterGroupMember(db, tenantId, recordId, authorId))) {
+          throw Object.assign(new Error("you are not a member of this group"), { statusCode: 403 });
+        }
+      } else {
+        const entity = await getEntity(db, tenantId, recordId);
+        if (!entity || entity.entityType !== recordType) {
+          throw Object.assign(new Error("record not found"), { statusCode: 400 });
+        }
       }
       const mentionUserIds = await resolveMentionsInText(db, tenantId, content, authorId);
       const created = await createChatterPost(db, {
@@ -11453,6 +11589,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         recordId,
         content,
         attachments,
+        tags: parseHashtags(content),
         mentionUserIds,
       });
       await followRecord(db, { tenantId, userId: authorId, recordType, recordId });
@@ -11570,7 +11707,17 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
     const q = req.query as { limit?: string };
     const limit = Math.min(100, Math.max(1, Number(q.limit ?? 50) || 50));
-    const posts = await withTenant(pool, tenantId, (db) => listFeedPosts(db, tenantId, userId, limit));
+    const posts = await withTenant(pool, tenantId, async (db) => {
+      const followed = await listFeedPosts(db, tenantId, userId, limit);
+      const groups = await listChatterGroupsForUser(db, tenantId, userId);
+      const groupPosts = [];
+      for (const g of groups) {
+        groupPosts.push(...(await listRecordPosts(db, tenantId, "group", g.id, 20)));
+      }
+      return [...followed, ...groupPosts]
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, limit);
+    });
     return { posts };
   });
 
@@ -11837,8 +11984,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       return reply.status(400).send({ error: "bad_request", message: "conditionField, conditionOp (equals|contains|gte|lte), and conditionValue are required" });
     }
     const assigneeType = body.assigneeType;
-    if (assigneeType !== "user" && assigneeType !== "queue" && assigneeType !== "round_robin" && assigneeType !== "least_busy") {
-      return reply.status(400).send({ error: "bad_request", message: "assigneeType must be user, queue, round_robin, or least_busy" });
+    if (assigneeType !== "user" && assigneeType !== "queue" && assigneeType !== "round_robin" && assigneeType !== "least_busy" && assigneeType !== "skill") {
+      return reply.status(400).send({ error: "bad_request", message: "assigneeType must be user, queue, round_robin, least_busy, or skill" });
     }
     const roundRobinUserIds = Array.isArray(body.roundRobinUserIds)
       ? body.roundRobinUserIds.filter((v) => typeof v === "string" && TenantId.safeParse(v).success)
@@ -15461,8 +15608,21 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       if (typeof body.description === "string") updates.push(["description", body.description]);
       if (typeof body.title === "string" && body.title.trim()) updates.push(["title", body.title.trim()]);
       if (!updates.length) return { empty: true as const };
+      const statusUpdate = updates.find(([k]) => k === "status");
+      if (statusUpdate && statusUpdate[1] === "completed") {
+        const needed = await listWorkOrderParts(db, tenantId, id);
+        for (const need of needed) {
+          const part = await getPart(db, tenantId, need.partId);
+          if (!part || part.quantity < need.quantity) {
+            return { insufficient: need.sku };
+          }
+        }
+      }
       for (const [key, value] of updates) {
         await setField(db, { tenantId, entityId: id, field: key, value, sourceId: `ui:${id}`, confidence: 1, model: "ui/update", promptVersion: "v1" });
+      }
+      if (statusUpdate && statusUpdate[1] === "completed") {
+        await deductWorkOrderParts(db, tenantId, id);
       }
       return { workOrder: await workOrderOut(db, tenantId, entity) };
     });
@@ -15477,6 +15637,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
     if ("empty" in outcome && outcome.empty) {
       return reply.status(400).send({ error: "bad_request", message: "nothing to update" });
+    }
+    if ("insufficient" in outcome && outcome.insufficient) {
+      return reply.status(409).send({ error: "conflict", message: `insufficient stock for part ${outcome.insufficient}` });
     }
     if ("invalid" in outcome && outcome.invalid) {
       return reply.status(409).send({
@@ -15556,6 +15719,471 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       return reply.status(409).send({ error: "conflict", message: "technician already has a work order overlapping this slot", conflictingId: outcome.overlap });
     }
     return { workOrder: "workOrder" in outcome ? outcome.workOrder : null };
+  });
+
+  /* ================= Capture auto-apply policy (earned autonomy) ================= */
+
+  const CAPTURE_AUTOFIELDS = ["amountUsd", "expectedCloseDate", "stage", "nextStep", "competitorMentioned", "hasChampion", "churnRisk", "daysSinceReply"];
+
+  app.get("/api/v1/admin/capture-policy", async (req) => {
+    requireAdmin(req.ctx);
+    const tenantId = req.ctx.tenantId;
+    const res = await adminPool.query<{
+      capture_auto_apply_fields: string[] | null;
+      capture_auto_apply_min_confidence: string | number | null;
+    }>(
+      "SELECT capture_auto_apply_fields, capture_auto_apply_min_confidence FROM tenants WHERE id = $1",
+      [tenantId],
+    );
+    return {
+      autoApplyFields: res.rows[0]?.capture_auto_apply_fields ?? [],
+      minConfidence:
+        res.rows[0]?.capture_auto_apply_min_confidence === null || res.rows[0]?.capture_auto_apply_min_confidence === undefined
+          ? 0.9
+          : Number(res.rows[0].capture_auto_apply_min_confidence),
+      allowedFields: CAPTURE_AUTOFIELDS,
+    };
+  });
+
+  app.put("/api/v1/admin/capture-policy", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { autoApplyFields?: unknown; minConfidence?: unknown };
+    const fields = Array.isArray(body.autoApplyFields) ? body.autoApplyFields.filter((f) => typeof f === "string") : null;
+    if (!fields || fields.some((f) => !CAPTURE_AUTOFIELDS.includes(f))) {
+      return reply.status(400).send({
+        error: "bad_request",
+        message: `autoApplyFields must be a subset of: ${CAPTURE_AUTOFIELDS.join(", ")}`,
+      });
+    }
+    const minConfidence =
+      body.minConfidence === undefined ? 0.9 : typeof body.minConfidence === "number" && Number.isFinite(body.minConfidence) && body.minConfidence >= 0 && body.minConfidence <= 1 ? body.minConfidence : null;
+    if (minConfidence === null) {
+      return reply.status(400).send({ error: "bad_request", message: "minConfidence must be a number 0..1" });
+    }
+    const tenantId = req.ctx.tenantId;
+    await adminPool.query(
+      "UPDATE tenants SET capture_auto_apply_fields = $1, capture_auto_apply_min_confidence = $2 WHERE id = $3",
+      [fields, minConfidence, tenantId],
+    );
+    return { autoApplyFields: fields, minConfidence, allowedFields: CAPTURE_AUTOFIELDS };
+  });
+
+  /* ================= Parts inventory ================= */
+
+  app.post("/api/v1/parts", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { sku?: unknown; name?: unknown; quantity?: unknown; unitPriceUsd?: unknown };
+    const sku = typeof body.sku === "string" ? body.sku.trim() : "";
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!sku || !name) {
+      return reply.status(400).send({ error: "bad_request", message: "sku and name are required" });
+    }
+    const quantity =
+      body.quantity === undefined ? 0 : typeof body.quantity === "number" && Number.isInteger(body.quantity) && body.quantity >= 0 ? body.quantity : null;
+    const unitPriceUsd =
+      body.unitPriceUsd === undefined ? 0 : typeof body.unitPriceUsd === "number" && Number.isFinite(body.unitPriceUsd) && body.unitPriceUsd >= 0 ? body.unitPriceUsd : null;
+    if (quantity === null || unitPriceUsd === null) {
+      return reply.status(400).send({ error: "bad_request", message: "quantity must be an integer >= 0 and unitPriceUsd >= 0" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const part = await withTenant(pool, tenantId, (db) =>
+      createPart(db, { tenantId, sku, name, quantity, unitPriceUsd }),
+    );
+    if (!part) {
+      return reply.status(409).send({ error: "conflict", message: `sku already exists: ${sku}` });
+    }
+    return reply.status(201).send({ part });
+  });
+
+  app.get("/api/v1/parts", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const parts = await withTenant(pool, tenantId, (db) => listParts(db, tenantId));
+    return { parts };
+  });
+
+  app.patch("/api/v1/parts/:id", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid part id" });
+    }
+    const body = (req.body ?? {}) as { quantity?: unknown; name?: unknown; active?: unknown };
+    const tenantId = req.ctx.tenantId;
+    const part = await withTenant(pool, tenantId, async (db) => {
+      const existing = await getPart(db, tenantId, id);
+      if (!existing) return null;
+      if (typeof body.quantity === "number") {
+        if (!Number.isInteger(body.quantity) || body.quantity < 0) {
+          throw Object.assign(new Error("quantity must be an integer >= 0"), { statusCode: 400 });
+        }
+        return adjustPartQuantity(db, tenantId, id, body.quantity);
+      }
+      if (typeof body.name === "string" && body.name.trim()) {
+        await db.query("UPDATE parts SET name = $3, updated_at = now() WHERE tenant_id = $1 AND id = $2", [tenantId, id, body.name.trim()]);
+      }
+      if (typeof body.active === "boolean") {
+        await db.query("UPDATE parts SET active = $3, updated_at = now() WHERE tenant_id = $1 AND id = $2", [tenantId, id, body.active]);
+      }
+      return getPart(db, tenantId, id);
+    });
+    if (!part) {
+      return reply.status(404).send({ error: "not_found", message: "part not found" });
+    }
+    return { part };
+  });
+
+  app.post("/api/v1/work-orders/:id/parts", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid work order id" });
+    }
+    const body = (req.body ?? {}) as { partId?: unknown; quantity?: unknown };
+    if (typeof body.partId !== "string" || !TenantId.safeParse(body.partId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "valid partId is required" });
+    }
+    const quantity = typeof body.quantity === "number" && Number.isInteger(body.quantity) && body.quantity > 0 ? body.quantity : null;
+    if (quantity === null) {
+      return reply.status(400).send({ error: "bad_request", message: "quantity must be a positive integer" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const partId = body.partId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, id);
+      if (!entity || entity.entityType !== "work_order") return { notFound: true as const };
+      const status = await db.query<{ value: unknown }>(
+        `SELECT value FROM entity_fields WHERE tenant_id = $1 AND entity_id = $2 AND field = 'status'
+         ORDER BY created_at DESC LIMIT 1`,
+        [tenantId, id],
+      );
+      const woStatus = String(status.rows[0]?.value ?? "scheduled");
+      if (woStatus === "completed" || woStatus === "cancelled") return { closed: woStatus };
+      const part = await getPart(db, tenantId, partId);
+      if (!part) return { badPart: true as const };
+      const attached = await attachPartToWorkOrder(db, { tenantId, workOrderId: id, partId, quantity });
+      return { part: attached };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "work order not found" });
+    }
+    if ("badPart" in outcome && outcome.badPart) {
+      return reply.status(400).send({ error: "bad_request", message: "part not found in tenant" });
+    }
+    if ("closed" in outcome && outcome.closed) {
+      return reply.status(409).send({ error: "conflict", message: `work order is ${outcome.closed} and cannot take parts` });
+    }
+    return reply.status(201).send({ part: "part" in outcome ? outcome.part : null });
+  });
+
+  app.get("/api/v1/work-orders/:id/parts", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid work order id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const parts = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, id);
+      if (!entity || entity.entityType !== "work_order") return null;
+      return listWorkOrderParts(db, tenantId, id);
+    });
+    if (!parts) {
+      return reply.status(404).send({ error: "not_found", message: "work order not found" });
+    }
+    return { parts };
+  });
+
+  /* ================= Chatter groups + hashtags ================= */
+
+  app.post("/api/v1/chatter/groups", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { name?: unknown };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) {
+      return reply.status(400).send({ error: "bad_request", message: "name is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const userId = req.ctx.userId;
+    if (!userId || !TenantId.safeParse(userId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "user context required" });
+    }
+    const group = await withTenant(pool, tenantId, (db) =>
+      createChatterGroup(db, { tenantId, name, createdBy: userId }),
+    );
+    return reply.status(201).send({ group });
+  });
+
+  app.get("/api/v1/chatter/groups", async (req, reply) => {
+    const tenantId = req.ctx.tenantId;
+    const userId = req.ctx.userId;
+    if (!userId || !TenantId.safeParse(userId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "user context required" });
+    }
+    const groups = await withTenant(pool, tenantId, (db) =>
+      listChatterGroupsForUser(db, tenantId, userId),
+    );
+    return { groups };
+  });
+
+  app.post("/api/v1/chatter/groups/:id/members", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid group id" });
+    }
+    const body = (req.body ?? {}) as { userId?: unknown };
+    if (typeof body.userId !== "string" || !TenantId.safeParse(body.userId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "valid userId is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const userId = body.userId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const group = await getChatterGroup(db, tenantId, id);
+      if (!group) return { notFound: true as const };
+      const isCreator = group.createdBy === req.ctx.userId;
+      const isAdmin = req.ctx.roles.includes("admin");
+      if (!isCreator && !isAdmin) return { forbidden: true as const };
+      const user = await db.query<{ id: string }>(
+        "SELECT id FROM users WHERE tenant_id = $1 AND id = $2",
+        [tenantId, userId],
+      );
+      if (!user.rows[0]) return { badUser: true as const };
+      await addChatterGroupMember(db, { tenantId, groupId: id, userId });
+      return { added: true as const };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "group not found" });
+    }
+    if ("forbidden" in outcome && outcome.forbidden) {
+      return reply.status(403).send({ error: "forbidden", message: "only the group creator or an admin can add members" });
+    }
+    if ("badUser" in outcome && outcome.badUser) {
+      return reply.status(400).send({ error: "bad_request", message: "user not found in tenant" });
+    }
+    return { added: true };
+  });
+
+  app.get("/api/v1/chatter/hashtags/:tag", async (req, reply) => {
+    const { tag } = req.params as { tag: string };
+    const clean = tag.replace(/^#/, "").toLowerCase();
+    if (!/^[a-z0-9_]+$/.test(clean)) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid hashtag" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const posts = await withTenant(pool, tenantId, (db) => listPostsByTag(db, tenantId, clean, 50));
+    return { tag: clean, posts };
+  });
+
+  /* ================= Portal quote counter-offers ================= */
+
+  app.post("/api/v1/portal/quotes/:id/counter", async (req, reply) => {
+    const identity = await resolvePortalIdentity(req);
+    const tenantId = identity?.tenantId ?? (await resolvePortalTenant(req));
+    if (!tenantId) {
+      return reply.status(404).send({ error: "not_found", message: "unknown workspace" });
+    }
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid quote id" });
+    }
+    const body = (req.body ?? {}) as { email?: unknown; message?: unknown; proposedTotalUsd?: unknown };
+    const email = identity?.email ?? portalEmail(body.email);
+    const message = typeof body.message === "string" ? body.message.trim() : "";
+    if (!email.includes("@") || !message) {
+      return reply.status(400).send({ error: "bad_request", message: "email and message are required" });
+    }
+    const proposedTotalUsd =
+      body.proposedTotalUsd === undefined || body.proposedTotalUsd === null
+        ? null
+        : typeof body.proposedTotalUsd === "number" && Number.isFinite(body.proposedTotalUsd) && body.proposedTotalUsd >= 0
+          ? body.proposedTotalUsd
+          : undefined;
+    if (proposedTotalUsd === undefined) {
+      return reply.status(400).send({ error: "bad_request", message: "proposedTotalUsd must be a non-negative number when provided" });
+    }
+    const counter = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, id);
+      if (!entity || entity.entityType !== "quote") return null;
+      const fields = new Map(
+        (await listCurrentFields(db, tenantId, id)).map((f) => [f.field, f.value]),
+      );
+      if (!(await portalQuoteVisibleTo(db, tenantId, fields, email))) return null;
+      return createQuoteCounter(db, {
+        tenantId,
+        quoteId: id,
+        email,
+        message,
+        proposedTotalUsd,
+      });
+    });
+    if (!counter) {
+      return reply.status(404).send({ error: "not_found", message: "quote not found" });
+    }
+    return reply.status(201).send({ counter });
+  });
+
+  app.get("/api/v1/admin/portal-quote-counters", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const q = req.query as { status?: string; quoteId?: string };
+    const status =
+      q.status === "pending" || q.status === "accepted" || q.status === "rejected" ? q.status : undefined;
+    if (q.status !== undefined && !status) {
+      return reply.status(400).send({ error: "bad_request", message: "status must be pending, accepted, or rejected" });
+    }
+    if (q.quoteId && !TenantId.safeParse(q.quoteId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid quoteId" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const counters = await withTenant(pool, tenantId, (db) =>
+      listQuoteCounters(db, tenantId, status, q.quoteId || null),
+    );
+    return { counters };
+  });
+
+  app.patch("/api/v1/admin/portal-quote-counters/:id", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid counter id" });
+    }
+    const body = (req.body ?? {}) as { decision?: unknown };
+    if (body.decision !== "accept" && body.decision !== "reject") {
+      return reply.status(400).send({ error: "bad_request", message: "decision must be accept or reject" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const decision = body.decision as "accept" | "reject";
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const all = await listQuoteCounters(db, tenantId, "pending", null);
+      const existing = all.find((c) => c.id === id);
+      if (!existing) {
+        const anyStatus = await listQuoteCounters(db, tenantId, undefined, null);
+        return anyStatus.some((c) => c.id === id) ? { conflict: true as const } : { notFound: true as const };
+      }
+      if (decision === "accept" && existing.proposedTotalUsd !== null) {
+        await setField(db, {
+          tenantId,
+          entityId: existing.quoteId,
+          field: "totalUsd",
+          value: existing.proposedTotalUsd,
+          sourceId: `portal-counter:${id}`,
+          confidence: 1,
+          model: "portal/counter-accepted",
+          promptVersion: "v1",
+        });
+      }
+      const decided = await decideQuoteCounter(db, tenantId, id, {
+        status: decision === "accept" ? "accepted" : "rejected",
+        decidedBy: req.ctx.userId,
+      });
+      await recordAudit(db, {
+        tenantId,
+        actorId: req.ctx.userId,
+        action: decision === "accept" ? "quote.counter_accepted" : "quote.counter_rejected",
+        entityType: "quote",
+        entityId: existing.quoteId,
+        details: { counterId: id, proposedTotalUsd: existing.proposedTotalUsd },
+        ip: req.ip ?? null,
+      });
+      return { counter: decided };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "counter-offer not found" });
+    }
+    if ("conflict" in outcome && outcome.conflict) {
+      return reply.status(409).send({ error: "conflict", message: "counter-offer already decided" });
+    }
+    return { counter: "counter" in outcome ? outcome.counter : null };
+  });
+
+  /* ================= Omnichannel queue cases + Einstein narrative ================= */
+
+  app.get("/api/v1/omnichannel/queues/:id/cases", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid queue id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const data = await withTenant(pool, tenantId, async (db) => {
+      const queue = await getCaseQueue(db, tenantId, id);
+      if (!queue) return null;
+      const all = await listEntities(db, tenantId, "case", { order: "desc", limit: 500 });
+      const fieldsByCase = await currentFieldsForType(db, tenantId, "case", ["subject", "status", "priority", "queueId", "ownerId"]);
+      const cases = [];
+      for (const c of all) {
+        const f = fieldsByCase.get(c.id) ?? new Map<string, unknown>();
+        if (f.get("queueId") !== id) continue;
+        cases.push({
+          id: c.id,
+          subject: String(f.get("subject") ?? c.name ?? "Case"),
+          status: String(f.get("status") ?? "new"),
+          priority: String(f.get("priority") ?? "medium"),
+          ownerId: typeof f.get("ownerId") === "string" ? (f.get("ownerId") as string) : null,
+          createdAt: c.createdAt,
+        });
+      }
+      return { queue, cases };
+    });
+    if (!data) {
+      return reply.status(404).send({ error: "not_found", message: "queue not found" });
+    }
+    return data;
+  });
+
+  app.post("/api/v1/einstein/narrative", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { entityType?: unknown; entityId?: unknown };
+    const entityType = body.entityType;
+    const entityId = typeof body.entityId === "string" ? body.entityId : "";
+    if ((entityType !== "deal" && entityType !== "lead") || !TenantId.safeParse(entityId).success) {
+      return reply.status(400).send({ error: "bad_request", message: "entityType (deal|lead) and entityId (uuid) are required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const loaded = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, entityId);
+      if (!entity || entity.entityType !== entityType) return null;
+      const fields = new Map(
+        (await listCurrentFields(db, tenantId, entityId)).map((f) => [f.field, f.value]),
+      );
+      const scores = await latestAiScoresForEntity(db, tenantId, entityType, entityId);
+      return { entity, fields, scores };
+    });
+    if (!loaded) {
+      return reply.status(404).send({ error: "not_found", message: "entity not found" });
+    }
+    const scoreLines = loaded.scores.map((s) => {
+      const factors = (s.factors ?? {}) as { factors?: Array<{ label: string; detail: string; points?: number }> };
+      const top = (factors.factors ?? []).slice(0, 3).map((f) => `${f.label}: ${f.detail}`).join("; ");
+      return `${s.scoreType} ${Math.round(s.score)}/100${top ? ` (${top})` : ""}`;
+    });
+    const templateNarrative =
+      `${loaded.entity.name ?? entityType} — ${scoreLines.length ? scoreLines.join(" · ") : "no AI scores computed yet"}. ` +
+      `Run win-probability / lead-score first if this looks thin.`;
+    const model = process.env.EINSTEIN_MODEL ?? "mock-chat";
+    if (model.startsWith("mock")) {
+      return { narrative: templateNarrative, source: "template" };
+    }
+    try {
+      const res = await gateway.chat({
+        tenantId,
+        fn: "einstein-narrative",
+        model,
+        promptVersion: "v1",
+        messages: [
+          {
+            role: "user",
+            content: [
+              "Write a 2-3 sentence, evidence-based summary for a sales rep. Use only these facts:",
+              `Entity: ${entityType} ${loaded.entity.name ?? entityId}`,
+              `Scores: ${scoreLines.join("; ") || "none"}`,
+              `Fields: ${JSON.stringify(Object.fromEntries([...loaded.fields.entries()].slice(0, 12)))}`,
+            ].join("\n"),
+          },
+        ],
+      });
+      const text = res.text.trim();
+      return { narrative: text || templateNarrative, source: text ? "model" : "template" };
+    } catch {
+      return { narrative: templateNarrative, source: "template" };
+    }
   });
 
   return app;

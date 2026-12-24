@@ -9,6 +9,7 @@ export interface ChatterPostRecord {
   recordId: string;
   content: string;
   attachments: string[];
+  tags: string[];
   createdAt: string;
   editedAt: string | null;
   comments: ChatterCommentRecord[];
@@ -34,6 +35,7 @@ interface PostRow {
   record_id: string;
   content: string;
   attachments: string[];
+  tags: string[];
   created_at: Date;
   edited_at: Date | null;
 }
@@ -49,7 +51,7 @@ interface CommentRow {
 }
 
 const POST_COLUMNS =
-  "p.id, p.tenant_id, p.author_id, u.email AS author_email, p.record_type, p.record_id, p.content, p.attachments, p.created_at, p.edited_at";
+  "p.id, p.tenant_id, p.author_id, u.email AS author_email, p.record_type, p.record_id, p.content, p.attachments, p.tags, p.created_at, p.edited_at";
 const COMMENT_COLUMNS =
   "c.id, c.tenant_id, c.post_id, c.author_id, u.email AS author_email, c.content, c.created_at";
 
@@ -115,6 +117,7 @@ function mapPostBase(row: PostRow): Omit<ChatterPostRecord, "comments" | "mentio
     recordId: row.record_id,
     content: row.content,
     attachments: Array.isArray(row.attachments) ? row.attachments : [],
+    tags: Array.isArray(row.tags) ? row.tags : [],
     createdAt: row.created_at.toISOString(),
     editedAt: row.edited_at ? row.edited_at.toISOString() : null,
   };
@@ -129,14 +132,15 @@ export async function createChatterPost(
     recordId: string;
     content: string;
     attachments?: string[];
+    tags?: string[];
     mentionUserIds?: string[];
   },
 ): Promise<ChatterPostRecord> {
   const res = await db.query<PostRow>(
-    `INSERT INTO chatter_posts (tenant_id, author_id, record_type, record_id, content, attachments)
-     VALUES ($1, $2, $3, $4, $5, $6::jsonb)
-     RETURNING id, tenant_id, author_id, NULL AS author_email, record_type, record_id, content, attachments, created_at, edited_at`,
-    [input.tenantId, input.authorId, input.recordType, input.recordId, input.content, JSON.stringify(input.attachments ?? [])],
+    `INSERT INTO chatter_posts (tenant_id, author_id, record_type, record_id, content, attachments, tags)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
+     RETURNING id, tenant_id, author_id, NULL AS author_email, record_type, record_id, content, attachments, tags, created_at, edited_at`,
+    [input.tenantId, input.authorId, input.recordType, input.recordId, input.content, JSON.stringify(input.attachments ?? []), input.tags ?? []],
   );
   const row = res.rows[0];
   if (!row) throw new Error("createChatterPost: no row returned");
@@ -239,6 +243,139 @@ export async function unfollowRecord(
     [input.tenantId, input.userId, input.recordType, input.recordId],
   );
   return (res.rowCount ?? 0) > 0;
+}
+
+export async function listPostsByTag(
+  db: Queryable,
+  tenantId: string,
+  tag: string,
+  limit = 50,
+): Promise<ChatterPostRecord[]> {
+  const res = await db.query<PostRow>(
+    `SELECT ${POST_COLUMNS} FROM chatter_posts p
+     JOIN users u ON u.id = p.author_id
+     WHERE p.tenant_id = $1 AND $2 = ANY(p.tags)
+     ORDER BY p.created_at DESC LIMIT $3::int`,
+    [tenantId, tag, limit],
+  );
+  return attachCommentsAndMentions(db, tenantId, res.rows.map(mapPostBase));
+}
+
+export interface ChatterGroupRecord {
+  id: string;
+  tenantId: string;
+  name: string;
+  createdBy: string | null;
+  memberIds: string[];
+  createdAt: string;
+}
+
+export async function createChatterGroup(
+  db: Queryable,
+  input: { tenantId: string; name: string; createdBy?: string | null },
+): Promise<ChatterGroupRecord> {
+  const res = await db.query<{ id: string; tenant_id: string; name: string; created_by: string | null; created_at: Date }>(
+    `INSERT INTO chatter_groups (tenant_id, name, created_by)
+     VALUES ($1, $2, $3)
+     RETURNING id, tenant_id, name, created_by, created_at`,
+    [input.tenantId, input.name, input.createdBy ?? null],
+  );
+  const row = res.rows[0];
+  if (!row) throw new Error("createChatterGroup: no row returned");
+  if (input.createdBy) {
+    await db.query(
+      `INSERT INTO chatter_group_members (tenant_id, group_id, user_id)
+       VALUES ($1, $2, $3) ON CONFLICT (tenant_id, group_id, user_id) DO NOTHING`,
+      [input.tenantId, row.id, input.createdBy],
+    );
+  }
+  return {
+    id: row.id,
+    tenantId: row.tenant_id,
+    name: row.name,
+    createdBy: row.created_by,
+    memberIds: input.createdBy ? [input.createdBy] : [],
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+export async function listChatterGroupsForUser(
+  db: Queryable,
+  tenantId: string,
+  userId: string,
+): Promise<ChatterGroupRecord[]> {
+  const res = await db.query<{
+    id: string; tenant_id: string; name: string; created_by: string | null;
+    created_at: Date; member_ids: string[] | null;
+  }>(
+    `SELECT g.id, g.tenant_id, g.name, g.created_by, g.created_at,
+            COALESCE((SELECT array_agg(m.user_id) FROM chatter_group_members m WHERE m.group_id = g.id), '{}') AS member_ids
+     FROM chatter_groups g
+     JOIN chatter_group_members gm ON gm.group_id = g.id AND gm.user_id = $2
+     WHERE g.tenant_id = $1
+     ORDER BY g.created_at DESC`,
+    [tenantId, userId],
+  );
+  return res.rows.map((r) => ({
+    id: r.id,
+    tenantId: r.tenant_id,
+    name: r.name,
+    createdBy: r.created_by,
+    memberIds: r.member_ids ?? [],
+    createdAt: r.created_at.toISOString(),
+  }));
+}
+
+export async function getChatterGroup(
+  db: Queryable,
+  tenantId: string,
+  id: string,
+): Promise<ChatterGroupRecord | null> {
+  const res = await db.query<{ id: string; tenant_id: string; name: string; created_by: string | null; created_at: Date }>(
+    `SELECT id, tenant_id, name, created_by, created_at FROM chatter_groups
+     WHERE tenant_id = $1 AND id = $2`,
+    [tenantId, id],
+  );
+  const row = res.rows[0];
+  if (!row) return null;
+  const members = await db.query<{ user_id: string }>(
+    "SELECT user_id FROM chatter_group_members WHERE tenant_id = $1 AND group_id = $2 ORDER BY created_at ASC",
+    [tenantId, id],
+  );
+  return {
+    id: row.id,
+    tenantId: row.tenant_id,
+    name: row.name,
+    createdBy: row.created_by,
+    memberIds: members.rows.map((m) => m.user_id),
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+export async function addChatterGroupMember(
+  db: Queryable,
+  input: { tenantId: string; groupId: string; userId: string },
+): Promise<void> {
+  await db.query(
+    `INSERT INTO chatter_group_members (tenant_id, group_id, user_id)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (tenant_id, group_id, user_id) DO NOTHING`,
+    [input.tenantId, input.groupId, input.userId],
+  );
+}
+
+export async function isChatterGroupMember(
+  db: Queryable,
+  tenantId: string,
+  groupId: string,
+  userId: string,
+): Promise<boolean> {
+  const res = await db.query<{ id: string }>(
+    `SELECT id FROM chatter_group_members
+     WHERE tenant_id = $1 AND group_id = $2 AND user_id = $3 LIMIT 1`,
+    [tenantId, groupId, userId],
+  );
+  return Boolean(res.rows[0]);
 }
 
 export async function listMentionsForUser(

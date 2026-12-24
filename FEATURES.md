@@ -77,6 +77,14 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | CPQ HTTP routing | Built | Per-tenant external CPQ endpoint from config (falls back to mock when unset); tenant resolved from the quoted deal |
 | Refresh tokens (rotating, reuse-detecting) | Built | Login/signup/SSO issue 30-day refresh tokens (hashed at rest); rotation on use; replay of a rotated token revokes all user tokens; password change/reset revokes all |
 | Field-service work orders | Built | Work-order entity with technician scheduling, double-booking conflict detection (409 with conflicting id), status lifecycle, dispatch-by-day grouping, calendar integration, `#workorders` view |
+| Capture earned autonomy | Built | Per-tenant auto-apply allowlist + confidence threshold (`GET/PUT /api/v1/admin/capture-policy`); applied suggestions carry provenance + audit |
+| Work-order parts inventory | Built | Parts CRUD, attach quantities to work orders, stock deducted on completion (insufficient stock blocks completion) |
+| KB publish approval + ratings | Built | draft→pending_review→published (approvers only from review); helpful ratings with summaries |
+| Chatter groups + hashtags | Built | Groups with membership-gated posting/feed inclusion; hashtag extraction + tag search |
+| Territory hierarchy/quota/transfer | Built | Parent/child territories with subtree rollups, per-period quotas + attainment, account transfer |
+| Omnichannel skill routing + SLA escalation | Built | `skill` assignees matched by queue-type skill tag (least busy wins); admin escalation creates idempotent follow-ups for breached SLAs |
+| Einstein narrative | Built | Evidence-based deal/lead summary from latest scores (model via gateway when configured, template fallback) |
+| Portal quote counter-offers | Built | Customers propose totals/messages; admin accept applies the price, reject closes |
 | Campaign send throttle | Built | Optional per-minute cap per campaign; approval sends up to the rolling-minute allowance and defers the rest (re-approve to continue) |
 | Projects & tasks | Built | Project/task entities with status/priority/assignee/due dates; project detail aggregates task counts |
 | Calendar | Built | Month aggregation across activities, case dues, task dues, and expected deal closes |
@@ -155,7 +163,7 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 
 | Feature | Status | Notes |
 |---|---|---|
-| Migrations harness | Built | 44 migrations |
+| Migrations harness | Built | 46 migrations |
 | Deterministic demo seeding | Built | scripts/seed-uav-tenant.mjs |
 | Structured logging (LOG_LEVEL) | Built | Silent in tests |
 | Process metrics endpoint (/metrics) | Built | Request/error/latency counters per route |

@@ -1,6 +1,6 @@
 import type { Queryable } from "../client.js";
 
-export type KnowledgeStatus = "draft" | "published" | "archived";
+export type KnowledgeStatus = "draft" | "pending_review" | "published" | "archived";
 
 export interface KnowledgeArticleRecord {
   id: string;

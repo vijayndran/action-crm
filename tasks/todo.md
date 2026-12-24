@@ -236,3 +236,13 @@ Ordered by dependency. Each task is one focused session, ≤5 files, with accept
   - Verify: v8 refresh case (rotation, reuse kill-all, logout revoke)
 - [x] O3: Field-service work orders — work_order entity, scheduling with double-booking conflict detection, status lifecycle (scheduled→dispatched→in_progress→completed/cancelled), dispatch-by-day grouping, calendar kind, `#workorders` view
   - Verify: v8 work-order case (conflict 409, transitions, dispatch, calendar)
+
+## Phase P — Deferred completion (migrations 0045–0046)
+- [x] P1: Earned-autonomy capture auto-apply — per-tenant field allowlist + confidence threshold; applied suggestions carry provenance + audit; admin policy endpoints + Settings panel
+- [x] P2: Work-order parts inventory — parts CRUD, attach quantities, stock deducted on completion (insufficient stock blocks)
+- [x] P3: KB publish approval (draft→pending_review→published, approver-gated), version history, ratings, attachments
+- [x] P4: Chatter groups (membership-gated posts/feed) + hashtags (extract/search); mention emails + attachment URLs from Phase K follow-through
+- [x] P5: Territory hierarchy (parent/subtree), per-period quotas + attainment rollups, account transfer
+- [x] P6: Omnichannel skill routing (queue-type skill, least-busy) + SLA escalation actions + queue case lists; Einstein narrative endpoint (gateway model or template fallback)
+- [x] P7: Portal quote counter-offers (submit/decide; accept applies proposed total); CPQ external HTTP routing with mock fallback
+  - Verify: `tests/integration/v9.test.ts`; full parallel suite green (109 tests, worker cap 4 after connection-limit flakes at 8)

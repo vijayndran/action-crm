@@ -817,6 +817,50 @@ ${STYLE}
           signRow.appendChild(signInput);
           signRow.appendChild(signBtn);
           card.appendChild(signRow);
+          var counterRow = document.createElement("div");
+          counterRow.className = "row";
+          var counterMsg = document.createElement("input");
+          counterMsg.type = "text";
+          counterMsg.placeholder = "Counter-offer message";
+          counterMsg.setAttribute("aria-label", "Counter-offer message for " + (q.name || "quote"));
+          var counterTotal = document.createElement("input");
+          counterTotal.type = "number";
+          counterTotal.min = "0";
+          counterTotal.step = "0.01";
+          counterTotal.placeholder = "Proposed total (USD)";
+          counterTotal.setAttribute("aria-label", "Proposed total for " + (q.name || "quote"));
+          var counterBtn = document.createElement("button");
+          counterBtn.type = "button";
+          counterBtn.className = "outline";
+          counterBtn.textContent = "Send counter-offer";
+          counterBtn.addEventListener("click", async function () {
+            var msg = counterMsg.value.trim();
+            if (!msg) return;
+            counterBtn.disabled = true;
+            try {
+              var cres = await fetch("/api/v1/portal/quotes/" + encodeURIComponent(q.id) + "/counter?tenant=" + encodeURIComponent(tenantEl.value.trim()), {
+                method: "POST",
+                headers: authHeaders({ "Content-Type": "application/json" }),
+                body: JSON.stringify({
+                  email: emailEl.value.trim().toLowerCase(),
+                  message: msg,
+                  proposedTotalUsd: counterTotal.value ? Number(counterTotal.value) : undefined,
+                }),
+              });
+              var cdata = await cres.json().catch(function () { return {}; });
+              if (!cres.ok) throw new Error(cdata.message || "Could not send counter-offer");
+              counterBtn.textContent = "Counter sent";
+              counterMsg.disabled = true;
+              counterTotal.disabled = true;
+            } catch (err) {
+              counterBtn.disabled = false;
+              document.getElementById("pq-status").textContent = err.message;
+            }
+          });
+          counterRow.appendChild(counterMsg);
+          counterRow.appendChild(counterTotal);
+          counterRow.appendChild(counterBtn);
+          card.appendChild(counterRow);
         }
         list.appendChild(card);
       });
@@ -2555,6 +2599,7 @@ ${STYLE}
       <button type="button" class="nav-btn" data-view="pipeline">Pipeline</button>
       <button type="button" class="nav-btn" data-view="orders">Orders</button>
       <button type="button" class="nav-btn" data-view="quotes">Quotes</button>
+<button type="button" class="nav-btn" data-view="quote-builder">Quote builder</button>
       <button type="button" class="nav-btn" data-view="calls">Calls</button>
       <button type="button" class="nav-btn" data-view="cases">Cases</button>
       <button type="button" class="nav-btn" data-view="contracts">Contracts</button>
@@ -3421,6 +3466,7 @@ ${STYLE}
         <select id="kb-status-filter" class="sort-select" aria-label="Filter by status">
           <option value="">All statuses</option>
           <option value="draft">Draft</option>
+          <option value="pending_review">Pending review</option>
           <option value="published">Published</option>
           <option value="archived">Archived</option>
         </select>
@@ -3472,10 +3518,15 @@ ${STYLE}
       <div class="record-head"><h2 id="ch-record-title">Record thread</h2></div>
       <div class="brief-body">
         <div class="form-grid">
-          <div><label for="ch-record-type">Record type</label><select id="ch-record-type" class="stage-move"><option value="deal">Deal</option><option value="account">Account</option><option value="case">Case</option><option value="person">Person</option><option value="lead">Lead</option></select></div>
+          <div><label for="ch-record-type">Record type</label><select id="ch-record-type" class="stage-move"><option value="deal">Deal</option><option value="account">Account</option><option value="case">Case</option><option value="person">Person</option><option value="lead">Lead</option><option value="group">Group</option></select></div>
           <div><label for="ch-record-id">Record ID</label><input id="ch-record-id" type="text" placeholder="Paste a record UUID" /></div>
+          <div><label for="ch-group-select">Or pick a group</label><select id="ch-group-select" class="stage-move"><option value="">(my groups)</option></select></div>
+          <div><label for="ch-group-name">New group name</label><input id="ch-group-name" type="text" placeholder="EU launch crew" /></div>
         </div>
-        <div class="actions"><button type="button" class="btn" id="ch-load-btn">Load thread</button></div>
+        <div class="actions">
+          <button type="button" class="btn" id="ch-load-btn">Load thread</button>
+          <button type="button" class="btn" id="ch-create-group-btn">Create group</button>
+        </div>
         <div id="ch-thread"></div>
         <label for="ch-content">Post to this record</label>
         <textarea id="ch-content" rows="3" placeholder="Update the team… (@jane to mention)"></textarea>
@@ -3567,6 +3618,45 @@ ${STYLE}
       <thead><tr><th scope="col">Title</th><th scope="col">Technician</th><th scope="col">Scheduled</th><th scope="col">Priority</th><th scope="col">Status</th></tr></thead>
       <tbody id="wo-rows"></tbody>
     </table>
+    <section class="record-card" aria-labelledby="wo-parts-title">
+      <div class="record-head"><h2 id="wo-parts-title">Parts inventory</h2></div>
+      <div class="brief-body">
+        <div class="form-grid">
+          <div><label for="part-sku">SKU</label><input id="part-sku" type="text" placeholder="PUMP-1" /></div>
+          <div><label for="part-name">Name</label><input id="part-name" type="text" placeholder="Pump seal kit" /></div>
+          <div><label for="part-qty">Quantity on hand</label><input id="part-qty" type="number" min="0" value="0" /></div>
+          <div><label for="part-price">Unit price (USD)</label><input id="part-price" type="number" min="0" step="0.01" value="0" /></div>
+          <div><label for="wo-part-order">Work order ID</label><input id="wo-part-order" type="text" placeholder="Paste a work order UUID" /></div>
+          <div><label for="wo-part-select">Part</label><select id="wo-part-select" class="stage-move"></select></div>
+          <div><label for="wo-part-qty">Qty to attach</label><input id="wo-part-qty" type="number" min="1" value="1" /></div>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn primary" id="part-create-btn">Add part</button>
+          <button type="button" class="btn" id="wo-part-attach-btn">Attach part to work order</button>
+        </div>
+        <table class="fields accounts-table">
+          <caption>Parts stock (deducted when a work order completes)</caption>
+          <thead><tr><th scope="col">SKU</th><th scope="col">Name</th><th scope="col">On hand</th><th scope="col">Unit price</th></tr></thead>
+          <tbody id="part-rows"></tbody>
+        </table>
+      </div>
+    </section>
+  </section>
+  <section class="view" id="view-quote-builder" hidden>
+    <h1 tabindex="-1">Quote builder</h1>
+    <p class="page-sub">Guided selling: pick the account and deal, add catalog lines, apply a discount, and create the draft quote. Discounts over 20% route for approval automatically.</p>
+    <p class="status" id="qb-status" role="status"></p>
+    <div class="form-grid">
+      <div><label for="qb-account">Account</label><select id="qb-account" class="stage-move"></select></div>
+      <div><label for="qb-deal">Deal (optional)</label><select id="qb-deal" class="stage-move"><option value="">None</option></select></div>
+      <div><label for="qb-discount">Discount %</label><input id="qb-discount" type="number" min="0" max="100" step="0.1" value="0" /></div>
+    </div>
+    <div id="qb-lines"></div>
+    <div class="actions">
+      <button type="button" class="btn" id="qb-add-line-btn">Add product line</button>
+      <button type="button" class="btn primary" id="qb-create-btn">Create quote</button>
+    </div>
+    <p class="hint" id="qb-total"></p>
   </section>
   <section class="view" id="view-orders" hidden>
     <header class="page-head">
@@ -5236,6 +5326,14 @@ ${STYLE}
       </div>
       <div class="actions"><button type="button" class="btn primary" id="pack-save-btn">Apply pack</button></div>
       <p class="setting-status" id="pack-status" role="status"></p>
+      <h2>Capture auto-apply (earned autonomy)</h2>
+      <p class="hint" style="margin-bottom:8px">Fields listed here auto-apply on ingest when confidence meets the threshold — everything else still needs human review. Empty list = review everything (the default).</p>
+      <div class="form-grid">
+        <div><label for="cap-fields">Auto-apply fields (comma separated)</label><input id="cap-fields" type="text" placeholder="daysSinceReply, competitorMentioned" /></div>
+        <div><label for="cap-confidence">Minimum confidence (0–1)</label><input id="cap-confidence" type="number" min="0" max="1" step="0.05" value="0.9" /></div>
+      </div>
+      <div class="actions"><button type="button" class="btn primary" id="cap-save-btn">Save capture policy</button></div>
+      <p class="setting-status" id="cap-status" role="status"></p>
       <h2>Territories</h2>
       <p class="hint" style="margin-bottom:8px">Territories auto-assign matching accounts and leads to an owner (first matching territory wins). Criteria are JSON: [{"field":"region","op":"equals","value":"North"}]. Ops: equals, contains, gte, lte — all conditions must match.</p>
       <div class="form-grid">
@@ -5535,8 +5633,8 @@ ${STYLE}
     return wrap;
   }
 
-  var VIEWS = ["home", "dashboard", "accounts", "account", "deal", "simulator", "warroom", "inbox", "cases", "leads", "contracts", "documents", "targets", "quotes", "approvals", "pipeline", "orders", "calls", "campaigns", "campaign", "people", "activity", "audit", "reports", "capture", "forecast", "gamification", "subscriptions", "knowledge", "chatter", "projects", "workorders", "calendar", "help", "settings", "notfound"];
-  var VIEW_TITLES = { home: "Home", dashboard: "Dashboard", accounts: "Accounts", account: "Account record", deal: "Deal detail", simulator: "Deal Desk Simulator", warroom: "Renewal War Room", cases: "Cases", leads: "Leads", contracts: "Contracts", documents: "Documents", targets: "Targets", quotes: "Quotes", inbox: "Action inbox", approvals: "Approvals", pipeline: "Pipeline", people: "People", activity: "Activity", help: "Help", settings: "Settings", orders: "Orders", calls: "Calls", campaigns: "Campaigns", campaign: "Campaign detail", audit: "Audit log", reports: "Reports", capture: "Capture review", forecast: "Forecast & risk", gamification: "Gamification", subscriptions: "Subscriptions", knowledge: "Knowledge base", chatter: "Chatter", projects: "Projects & tasks", workorders: "Work orders", calendar: "Calendar", notfound: "Not found" };
+  var VIEWS = ["home", "dashboard", "accounts", "account", "deal", "simulator", "warroom", "inbox", "cases", "leads", "contracts", "documents", "targets", "quotes", "approvals", "pipeline", "orders", "calls", "campaigns", "campaign", "people", "activity", "audit", "reports", "capture", "forecast", "gamification", "subscriptions", "knowledge", "chatter", "projects", "workorders", "calendar", "quote-builder", "help", "settings", "notfound"];
+  var VIEW_TITLES = { home: "Home", dashboard: "Dashboard", accounts: "Accounts", account: "Account record", deal: "Deal detail", simulator: "Deal Desk Simulator", warroom: "Renewal War Room", cases: "Cases", leads: "Leads", contracts: "Contracts", documents: "Documents", targets: "Targets", quotes: "Quotes", inbox: "Action inbox", approvals: "Approvals", pipeline: "Pipeline", people: "People", activity: "Activity", help: "Help", settings: "Settings", orders: "Orders", calls: "Calls", campaigns: "Campaigns", campaign: "Campaign detail", audit: "Audit log", reports: "Reports", capture: "Capture review", forecast: "Forecast & risk", gamification: "Gamification", subscriptions: "Subscriptions", knowledge: "Knowledge base", chatter: "Chatter", projects: "Projects & tasks", workorders: "Work orders", calendar: "Calendar", "quote-builder": "Quote builder", notfound: "Not found" };
   function showView(name) {
     VIEWS.forEach(function (v) {
       document.getElementById("view-" + v).hidden = v !== name;
@@ -13092,6 +13190,24 @@ ${STYLE}
         td.appendChild(viewBtn);
         td.appendChild(document.createTextNode(" "));
         if (a.status === "draft") {
+          var submitBtn = document.createElement("button");
+          submitBtn.type = "button";
+          submitBtn.className = "btn";
+          submitBtn.textContent = "Submit for review";
+          submitBtn.addEventListener("click", async function () {
+            submitBtn.disabled = true;
+            try {
+              await api("/api/v1/knowledge/articles/" + a.id + "/submit-review", { method: "POST" });
+              loadKnowledge();
+            } catch (err) {
+              submitBtn.disabled = false;
+              window.alert("Could not submit for review: " + err.message);
+            }
+          });
+          td.appendChild(submitBtn);
+          td.appendChild(document.createTextNode(" "));
+        }
+        if (a.status === "draft") {
           var pub = document.createElement("button");
           pub.type = "button";
           pub.className = "btn primary";
@@ -13289,7 +13405,44 @@ ${STYLE}
   async function loadChatter() {
     loadChatterFeed();
     loadChatterThread();
+    try {
+      var groupsData = await api("/api/v1/chatter/groups");
+      var sel = document.getElementById("ch-group-select");
+      sel.innerHTML = "";
+      var noneOpt = document.createElement("option");
+      noneOpt.value = "";
+      noneOpt.textContent = "(my groups)";
+      sel.appendChild(noneOpt);
+      (groupsData.groups || []).forEach(function (g) {
+        var opt = document.createElement("option");
+        opt.value = g.id;
+        opt.textContent = g.name;
+        sel.appendChild(opt);
+      });
+    } catch (e) { /* groups list is best-effort */ }
   }
+  document.getElementById("ch-group-select").addEventListener("change", function () {
+    var gid = document.getElementById("ch-group-select").value;
+    if (!gid) return;
+    document.getElementById("ch-record-type").value = "group";
+    document.getElementById("ch-record-id").value = gid;
+    loadChatterThread();
+  });
+  document.getElementById("ch-create-group-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("ch-status");
+    try {
+      await api("/api/v1/chatter/groups", {
+        method: "POST",
+        body: JSON.stringify({ name: document.getElementById("ch-group-name").value.trim() }),
+      });
+      document.getElementById("ch-group-name").value = "";
+      loadChatter();
+    } catch (err) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Could not create group: " + err.message;
+    }
+  });
   document.getElementById("ch-load-btn").addEventListener("click", loadChatterThread);
   document.getElementById("ch-refresh-btn").addEventListener("click", loadChatterFeed);
   document.getElementById("ch-post-btn").addEventListener("click", async function () {
@@ -13529,7 +13682,29 @@ ${STYLE}
       var metaData = await api("/api/v1/meta/deal-desk");
       if (metaData.pack && metaData.pack.id) packSel.value = metaData.pack.id;
     } catch (e) { /* pack selector is best-effort */ }
+    try {
+      var capData = await api("/api/v1/admin/capture-policy");
+      document.getElementById("cap-fields").value = (capData.autoApplyFields || []).join(", ");
+      document.getElementById("cap-confidence").value = String(capData.minConfidence !== undefined ? capData.minConfidence : 0.9);
+    } catch (e) { /* capture policy is best-effort */ }
   }
+  document.getElementById("cap-save-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("cap-status");
+    try {
+      await api("/api/v1/admin/capture-policy", {
+        method: "PUT",
+        body: JSON.stringify({
+          autoApplyFields: document.getElementById("cap-fields").value.split(",").map(function (f) { return f.trim(); }).filter(Boolean),
+          minConfidence: Number(document.getElementById("cap-confidence").value || 0.9),
+        }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Capture auto-apply policy saved.";
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not save capture policy: " + err.message;
+    }
+  });
   document.getElementById("terr-create-btn").addEventListener("click", async function () {
     var statusEl = document.getElementById("terr-status");
     var criteria = null;
@@ -14194,12 +14369,79 @@ ${STYLE}
         tbody.appendChild(tr);
       });
       statusEl.hidden = true;
+      try {
+        var partsData = await api("/api/v1/parts");
+        var parts = partsData.parts || [];
+        var partsBody = document.getElementById("part-rows");
+        partsBody.innerHTML = "";
+        var partSel = document.getElementById("wo-part-select");
+        partSel.innerHTML = "";
+        if (!parts.length) {
+          var pEmpty = document.createElement("tr");
+          var pEmptyTd = el("td", null, "No parts yet.");
+          pEmptyTd.colSpan = 4;
+          pEmpty.appendChild(pEmptyTd);
+          partsBody.appendChild(pEmpty);
+        }
+        parts.forEach(function (p) {
+          var opt = document.createElement("option");
+          opt.value = p.id;
+          opt.textContent = p.sku + " — " + p.name;
+          partSel.appendChild(opt);
+          var tr = document.createElement("tr");
+          tr.appendChild(el("td", "acct-name", p.sku));
+          tr.appendChild(el("td", null, p.name));
+          tr.appendChild(el("td", null, String(p.quantity)));
+          tr.appendChild(el("td", null, fmtMoney(p.unitPriceUsd || 0)));
+          partsBody.appendChild(tr);
+        });
+      } catch (e) { /* parts list is best-effort */ }
     } catch (err) {
       statusEl.hidden = false;
       statusEl.className = "status error";
       statusEl.textContent = "Could not load work orders. " + err.message;
     }
   }
+  document.getElementById("part-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("wo-status");
+    try {
+      await api("/api/v1/parts", {
+        method: "POST",
+        body: JSON.stringify({
+          sku: document.getElementById("part-sku").value.trim(),
+          name: document.getElementById("part-name").value.trim(),
+          quantity: Number(document.getElementById("part-qty").value || 0),
+          unitPriceUsd: Number(document.getElementById("part-price").value || 0),
+        }),
+      });
+      loadWorkOrders();
+    } catch (err) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Could not add part: " + err.message;
+    }
+  });
+  document.getElementById("wo-part-attach-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("wo-status");
+    var orderId = document.getElementById("wo-part-order").value.trim();
+    try {
+      await api("/api/v1/work-orders/" + encodeURIComponent(orderId) + "/parts", {
+        method: "POST",
+        body: JSON.stringify({
+          partId: document.getElementById("wo-part-select").value,
+          quantity: Number(document.getElementById("wo-part-qty").value || 1),
+        }),
+      });
+      statusEl.hidden = false;
+      statusEl.className = "status";
+      statusEl.textContent = "Part attached to work order.";
+      loadWorkOrders();
+    } catch (err) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Could not attach part: " + err.message;
+    }
+  });
   document.getElementById("wo-create-btn").addEventListener("click", async function () {
     var statusEl = document.getElementById("wo-status");
     var whenRaw = document.getElementById("wo-when").value;
@@ -14221,6 +14463,129 @@ ${STYLE}
       statusEl.hidden = false;
       statusEl.className = "status error";
       statusEl.textContent = "Could not create work order: " + err.message;
+    }
+  });
+
+  // ---- Quote builder (guided selling) ---------------------------------------------
+  var qbProducts = [];
+  function qbAddLineRow() {
+    var wrap = document.createElement("div");
+    wrap.className = "form-grid qb-line";
+    var productBox = document.createElement("div");
+    var label = document.createElement("label");
+    label.textContent = "Product";
+    var sel = document.createElement("select");
+    sel.className = "stage-move qb-product";
+    qbProducts.forEach(function (p) {
+      var opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = (p.name || p.sku) + " — " + fmtMoney(p.unitPriceUsd || 0);
+      sel.appendChild(opt);
+    });
+    productBox.appendChild(label);
+    productBox.appendChild(sel);
+    var qtyBox = document.createElement("div");
+    var qtyLabel = document.createElement("label");
+    qtyLabel.textContent = "Quantity";
+    var qty = document.createElement("input");
+    qty.type = "number";
+    qty.min = "1";
+    qty.value = "1";
+    qty.className = "qb-qty";
+    qtyBox.appendChild(qtyLabel);
+    qtyBox.appendChild(qty);
+    wrap.appendChild(productBox);
+    wrap.appendChild(qtyBox);
+    sel.addEventListener("change", qbRecalcTotal);
+    qty.addEventListener("input", qbRecalcTotal);
+    document.getElementById("qb-lines").appendChild(wrap);
+    qbRecalcTotal();
+  }
+  function qbRecalcTotal() {
+    var total = 0;
+    document.querySelectorAll("#qb-lines .qb-line").forEach(function (row) {
+      var sel = row.querySelector(".qb-product");
+      var qtyEl = row.querySelector(".qb-qty");
+      var product = qbProducts.find(function (p) { return p.id === sel.value; });
+      if (product) total += Number(product.unitPriceUsd || 0) * Number(qtyEl.value || 0);
+    });
+    var pct = Number(document.getElementById("qb-discount").value || 0);
+    var discounted = total * (1 - Math.min(100, Math.max(0, pct)) / 100);
+    document.getElementById("qb-total").textContent = "Subtotal " + fmtMoney(total) + " · after " + pct + "% discount: " + fmtMoney(Math.round(discounted * 100) / 100) + (pct > 20 ? " · over 20% routes for approval" : "");
+  }
+  async function loadQuoteBuilder() {
+    var statusEl = document.getElementById("qb-status");
+    try {
+      var settled = await Promise.all([
+        api("/api/v1/accounts?limit=100"),
+        api("/api/v1/pipeline"),
+        api("/api/v1/products"),
+      ]);
+      qbProducts = settled[2].products || [];
+      var accSel = document.getElementById("qb-account");
+      accSel.innerHTML = "";
+      (settled[0].accounts || []).forEach(function (a) {
+        var opt = document.createElement("option");
+        opt.value = a.id;
+        opt.textContent = a.name || a.id;
+        accSel.appendChild(opt);
+      });
+      var dealSel = document.getElementById("qb-deal");
+      dealSel.innerHTML = "";
+      var noneOpt = document.createElement("option");
+      noneOpt.value = "";
+      noneOpt.textContent = "None";
+      dealSel.appendChild(noneOpt);
+      (settled[1].deals || []).forEach(function (d) {
+        var opt = document.createElement("option");
+        opt.value = d.id;
+        opt.textContent = d.name || d.id;
+        dealSel.appendChild(opt);
+      });
+      document.getElementById("qb-lines").innerHTML = "";
+      qbAddLineRow();
+      statusEl.hidden = true;
+    } catch (err) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Could not load quote builder. " + err.message;
+    }
+  }
+  document.getElementById("qb-add-line-btn").addEventListener("click", qbAddLineRow);
+  document.getElementById("qb-discount").addEventListener("input", qbRecalcTotal);
+  document.getElementById("qb-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("qb-status");
+    var lines = [];
+    document.querySelectorAll("#qb-lines .qb-line").forEach(function (row) {
+      var sel = row.querySelector(".qb-product");
+      var qtyEl = row.querySelector(".qb-qty");
+      var qty = Number(qtyEl.value || 0);
+      if (sel.value && qty > 0) lines.push({ productId: sel.value, qty: qty });
+    });
+    if (!lines.length) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Add at least one product line.";
+      return;
+    }
+    try {
+      await api("/api/v1/quotes", {
+        method: "POST",
+        body: JSON.stringify({
+          accountId: document.getElementById("qb-account").value || undefined,
+          dealId: document.getElementById("qb-deal").value || undefined,
+          lines: lines,
+          discountPct: Number(document.getElementById("qb-discount").value || 0),
+        }),
+      });
+      statusEl.hidden = false;
+      statusEl.className = "status ok";
+      statusEl.textContent = "Draft quote created — review it in Quotes.";
+      window.location.hash = "quotes";
+    } catch (err) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Could not create quote: " + err.message;
     }
   });
 
@@ -14293,6 +14658,7 @@ ${STYLE}
     else if (view === "projects") loadProjects();
     else if (view === "workorders") loadWorkOrders();
     else if (view === "calendar") loadCalendar();
+    else if (view === "quote-builder") loadQuoteBuilder();
     else if (view === "settings") { document.getElementById("admin-settings").hidden = !isAdmin; document.getElementById("migration-settings").hidden = !isAdmin; document.getElementById("integration-settings").hidden = !isAdmin; document.getElementById("plan-settings").hidden = !isAdmin; document.getElementById("collab-settings").hidden = !isAdmin; loadIntegrations(); loadPlanSettings(); loadCollabSettings(); loadStudioGroups(); }
   }
   document.querySelectorAll(".nav-btn").forEach(function (btn) {

@@ -19,6 +19,19 @@ export function parseMentionTokens(content: string): string[] {
   return out;
 }
 
+/** Extract unique hashtags (without '#', lowercased) from content. */
+export function parseHashtags(content: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const match of content.matchAll(/#([A-Za-z0-9_]+)/g)) {
+    const tag = (match[1] ?? "").toLowerCase();
+    if (!tag || seen.has(tag)) continue;
+    seen.add(tag);
+    out.push(tag);
+  }
+  return out;
+}
+
 /** Resolve a mention token to a user id: exact email, else email local-part. */
 export function resolveMentionToken(
   token: string,
