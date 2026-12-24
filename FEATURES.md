@@ -126,7 +126,7 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | B2B SaaS pack | Built | Seats, renewal date, MRR, churn risk, plan tier, ARR; renewal_quote + churn_save actions; discount approval matrix |
 | UAV / field services demo tenant | Built | AeroSpan Drones: 5,000 accounts, 5,543 deals, territories, fleet products |
 | Renewal War Room | Built | Renewal window KPIs, blockers, stakeholder playbook, escalation actions |
-| Other vertical packs (agency, distribution, fintech, healthcare, logistics) | Gap | Planned; framework ready |
+| Vertical packs beyond B2B SaaS | Partial | Agency, Fintech & Insurance, and Field Service packs defined, tested, and tenant-selectable (`PUT /api/v1/admin/pack`); distribution/healthcare/logistics packs not yet defined |
 
 ## 5. Workspace-admin specific (the SaaS customer's admin)
 
