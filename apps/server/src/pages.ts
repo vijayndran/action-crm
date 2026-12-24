@@ -408,6 +408,20 @@ ${STYLE}
     <h3>Tenant header</h3>
     <p id="portal-tenant">Loading&hellip;</p>
   </div>
+  <div class="card">
+    <h3>Customer sign-in</h3>
+    <p id="portal-who">Sign in with the email and password for your contact record. Quotes, documents, and profile then load without re-typing your email.</p>
+    <label for="portal-auth-email">Email</label>
+    <input id="portal-auth-email" type="email" autocomplete="username" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)" />
+    <label for="portal-auth-password">Password</label>
+    <input id="portal-auth-password" type="password" autocomplete="current-password" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)" />
+    <div class="btn-row" style="margin-top:12px">
+      <button type="button" id="portal-login-btn">Sign in</button>
+      <button type="button" class="outline" id="portal-register-btn">Create account</button>
+      <button type="button" class="outline" id="portal-logout-btn" hidden>Sign out</button>
+    </div>
+    <p id="portal-auth-status" role="status"></p>
+  </div>
 </main>
 <script>
   async function loadTenant() {
@@ -425,6 +439,77 @@ ${STYLE}
       document.getElementById("portal-tenant").textContent = "Error loading tenant";
     }
   }
+  function portalTenantParam() {
+    var hdr = window.location.search.match(/[?&]tenant=([^&]+)/);
+    return hdr ? decodeURIComponent(hdr[1]) : (localStorage.getItem("crm.portal.tenant") || "Demo Tenant");
+  }
+  async function portalAuthFetch(path, options) {
+    var opts = options || {};
+    var token = localStorage.getItem("crm.customer.token") || "";
+    var headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {}, token ? { Authorization: "Bearer " + token } : {});
+    var res = await fetch(path, Object.assign({}, opts, { headers: headers }));
+    var data = await res.json().catch(function () { return {}; });
+    if (!res.ok) throw new Error(data.message || "Request failed (" + res.status + ")");
+    return data;
+  }
+  async function refreshPortalWho() {
+    var token = localStorage.getItem("crm.customer.token");
+    var who = document.getElementById("portal-who");
+    var logoutBtn = document.getElementById("portal-logout-btn");
+    if (!token) { logoutBtn.hidden = true; return; }
+    try {
+      var data = await portalAuthFetch("/api/v1/portal/auth/me?tenant=" + encodeURIComponent(portalTenantParam()));
+      who.textContent = "Signed in as " + data.portalUser.email;
+      logoutBtn.hidden = false;
+    } catch (e) {
+      localStorage.removeItem("crm.customer.token");
+      logoutBtn.hidden = true;
+    }
+  }
+  document.getElementById("portal-login-btn").addEventListener("click", async function () {
+    var status = document.getElementById("portal-auth-status");
+    try {
+      localStorage.setItem("crm.portal.tenant", portalTenantParam());
+      var data = await portalAuthFetch("/api/v1/portal/auth/login?tenant=" + encodeURIComponent(portalTenantParam()), {
+        method: "POST",
+        body: JSON.stringify({ email: document.getElementById("portal-auth-email").value.trim(), password: document.getElementById("portal-auth-password").value }),
+      });
+      if (data.mfaRequired) {
+        var code = prompt("Enter your authenticator code:");
+        if (!code) return;
+        data = await portalAuthFetch("/api/v1/portal/auth/mfa?tenant=" + encodeURIComponent(portalTenantParam()), {
+          method: "POST",
+          body: JSON.stringify({ challengeToken: data.challengeToken, code: code.trim() }),
+        });
+      }
+      localStorage.setItem("crm.customer.token", data.token);
+      localStorage.setItem("crm.portal.email", document.getElementById("portal-auth-email").value.trim().toLowerCase());
+      status.textContent = "Signed in.";
+      refreshPortalWho();
+    } catch (err) {
+      status.textContent = err.message;
+    }
+  });
+  document.getElementById("portal-register-btn").addEventListener("click", async function () {
+    var status = document.getElementById("portal-auth-status");
+    try {
+      localStorage.setItem("crm.portal.tenant", portalTenantParam());
+      await portalAuthFetch("/api/v1/portal/auth/register?tenant=" + encodeURIComponent(portalTenantParam()), {
+        method: "POST",
+        body: JSON.stringify({ email: document.getElementById("portal-auth-email").value.trim(), password: document.getElementById("portal-auth-password").value }),
+      });
+      status.textContent = "Account created — sign in above. Check your email to verify it.";
+    } catch (err) {
+      status.textContent = err.message;
+    }
+  });
+  document.getElementById("portal-logout-btn").addEventListener("click", async function () {
+    try { await portalAuthFetch("/api/v1/portal/auth/logout?tenant=" + encodeURIComponent(portalTenantParam()), { method: "POST" }); } catch (e) { /* already gone */ }
+    localStorage.removeItem("crm.customer.token");
+    document.getElementById("portal-who").textContent = "Sign in with the email and password for your contact record. Quotes, documents, and profile then load without re-typing your email.";
+    document.getElementById("portal-logout-btn").hidden = true;
+  });
+  refreshPortalWho();
   loadTenant();
 </script>
 </body>
@@ -635,6 +720,12 @@ ${STYLE}
   var hdr = window.location.search.match(/[?&]tenant=([^&]+)/);
   tenantEl.value = hdr ? decodeURIComponent(hdr[1]) : (localStorage.getItem("crm.portal.tenant") || "");
   emailEl.value = localStorage.getItem("crm.portal.email") || "";
+  function authHeaders(extra) {
+    var headers = extra || {};
+    var t = localStorage.getItem("crm.customer.token");
+    if (t) headers.Authorization = "Bearer " + t;
+    return headers;
+  }
   function pqParams() {
     return "?tenant=" + encodeURIComponent(tenantEl.value.trim()) + "&email=" + encodeURIComponent(emailEl.value.trim().toLowerCase());
   }
@@ -644,7 +735,7 @@ ${STYLE}
     try {
       var res = await fetch("/api/v1/portal/quotes/" + encodeURIComponent(id) + "/respond" + pqParams().replace("?", "?"), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ email: emailEl.value.trim().toLowerCase(), action: action }),
       });
       var data = await res.json().catch(function () { return {}; });
@@ -663,7 +754,7 @@ ${STYLE}
     list.innerHTML = "";
     status.textContent = "Loading…";
     try {
-      var res = await fetch("/api/v1/portal/quotes" + pqParams());
+      var res = await fetch("/api/v1/portal/quotes" + pqParams(), { headers: authHeaders() });
       var data = await res.json().catch(function () { return {}; });
       if (!res.ok) throw new Error(data.message || "Could not load quotes");
       var quotes = data.quotes || [];
@@ -709,7 +800,7 @@ ${STYLE}
             try {
               var sres = await fetch("/api/v1/portal/quotes/" + encodeURIComponent(q.id) + "/sign?tenant=" + encodeURIComponent(tenantEl.value.trim()), {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
+                headers: authHeaders({ "Content-Type": "application/json" }),
                 body: JSON.stringify({ email: emailEl.value.trim().toLowerCase(), typedName: typedName }),
               });
               var sdata = await sres.json().catch(function () { return {}; });
@@ -773,6 +864,12 @@ ${STYLE}
   var hdr = window.location.search.match(/[?&]tenant=([^&]+)/);
   tenantEl.value = hdr ? decodeURIComponent(hdr[1]) : (localStorage.getItem("crm.portal.tenant") || "");
   emailEl.value = localStorage.getItem("crm.portal.email") || "";
+  function authHeaders(extra) {
+    var headers = extra || {};
+    var t = localStorage.getItem("crm.customer.token");
+    if (t) headers.Authorization = "Bearer " + t;
+    return headers;
+  }
   async function loadDocs() {
     localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
     localStorage.setItem("crm.portal.email", emailEl.value.trim().toLowerCase());
@@ -781,7 +878,7 @@ ${STYLE}
     list.innerHTML = "";
     status.textContent = "Loading…";
     try {
-      var res = await fetch("/api/v1/portal/documents?tenant=" + encodeURIComponent(tenantEl.value.trim()) + "&email=" + encodeURIComponent(emailEl.value.trim().toLowerCase()));
+      var res = await fetch("/api/v1/portal/documents?tenant=" + encodeURIComponent(tenantEl.value.trim()) + "&email=" + encodeURIComponent(emailEl.value.trim().toLowerCase()), { headers: authHeaders() });
       var data = await res.json().catch(function () { return {}; });
       if (!res.ok) throw new Error(data.message || "Could not load documents");
       var docs = data.documents || [];
@@ -955,6 +1052,12 @@ ${STYLE}
   function portalQuery() {
     return "?tenant=" + encodeURIComponent(tenantEl.value.trim());
   }
+  function authHeaders(extra) {
+    var headers = extra || {};
+    var t = localStorage.getItem("crm.customer.token");
+    if (t) headers.Authorization = "Bearer " + t;
+    return headers;
+  }
   async function loadProfile() {
     localStorage.setItem("crm.portal.tenant", tenantEl.value.trim());
     localStorage.setItem("crm.portal.email", emailEl.value.trim().toLowerCase());
@@ -963,7 +1066,7 @@ ${STYLE}
     status.className = "status";
     status.textContent = "Loading…";
     try {
-      var res = await fetch("/api/v1/portal/profile" + portalQuery() + "&email=" + encodeURIComponent(emailEl.value.trim().toLowerCase()));
+      var res = await fetch("/api/v1/portal/profile" + portalQuery() + "&email=" + encodeURIComponent(emailEl.value.trim().toLowerCase()), { headers: authHeaders() });
       var data = await res.json().catch(function () { return {}; });
       if (!res.ok) throw new Error(data.message || "Could not load profile");
       var fieldsEl = document.getElementById("pp-fields");
@@ -991,7 +1094,7 @@ ${STYLE}
     try {
       var res = await fetch("/api/v1/portal/profile" + portalQuery(), {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           email: emailEl.value.trim().toLowerCase(),
           field: document.getElementById("pp-field").value,
@@ -2466,6 +2569,8 @@ ${STYLE}
 <button type="button" class="nav-btn" data-view="subscriptions">Subscriptions</button>
 <button type="button" class="nav-btn" data-view="knowledge">Knowledge</button>
 <button type="button" class="nav-btn" data-view="chatter">Chatter</button>
+<button type="button" class="nav-btn" data-view="projects">Projects</button>
+<button type="button" class="nav-btn" data-view="calendar">Calendar</button>
 <button type="button" class="nav-btn" data-view="help">Help</button>
       <button type="button" class="nav-btn" data-view="settings" id="nav-settings" hidden>Settings</button>
     </nav>
@@ -3379,6 +3484,63 @@ ${STYLE}
       <div class="brief-body" id="ch-feed"></div>
     </section>
   </section>
+  <section class="view" id="view-projects" hidden>
+    <h1 tabindex="-1">Projects &amp; tasks</h1>
+    <p class="page-sub">Delivery work grouped into projects, with tasks you can own, prioritize, and close out.</p>
+    <p class="status" id="proj-status" role="status"></p>
+    <section class="record-card" aria-labelledby="proj-create-title">
+      <div class="record-head"><h2 id="proj-create-title">New project</h2></div>
+      <div class="brief-body">
+        <div class="form-grid">
+          <div><label for="proj-name">Name</label><input id="proj-name" type="text" placeholder="Website relaunch" /></div>
+          <div><label for="proj-account">Account</label><select id="proj-account" class="stage-move"><option value="">None</option></select></div>
+          <div><label for="proj-status-select">Status</label><select id="proj-status-select" class="stage-move"><option value="planning">Planning</option><option value="active">Active</option><option value="on_hold">On hold</option></select></div>
+          <div><label for="proj-due">Due date</label><input id="proj-due" type="date" /></div>
+        </div>
+        <div class="actions"><button type="button" class="btn primary" id="proj-create-btn">Create project</button></div>
+      </div>
+    </section>
+    <table class="fields accounts-table">
+      <caption>Projects</caption>
+      <thead><tr><th scope="col">Project</th><th scope="col">Status</th><th scope="col">Tasks done</th><th scope="col">Due</th><th scope="col" class="right">Open</th></tr></thead>
+      <tbody id="proj-rows"></tbody>
+    </table>
+    <div id="proj-detail" class="record-card" hidden>
+      <div class="record-head"><h2 id="proj-detail-title">Project tasks</h2></div>
+      <div class="brief-body">
+        <div class="form-grid">
+          <div><label for="task-title">Task</label><input id="task-title" type="text" placeholder="Draft launch plan" /></div>
+          <div><label for="task-priority">Priority</label><select id="task-priority" class="stage-move"><option value="low">Low</option><option value="medium" selected>Medium</option><option value="high">High</option><option value="urgent">Urgent</option></select></div>
+          <div><label for="task-assignee">Assignee</label><select id="task-assignee" class="stage-move"><option value="">Me</option></select></div>
+          <div><label for="task-due">Due</label><input id="task-due" type="date" /></div>
+        </div>
+        <div class="actions"><button type="button" class="btn primary" id="task-create-btn">Add task</button></div>
+        <table class="fields accounts-table">
+          <caption>Tasks</caption>
+          <thead><tr><th scope="col">Task</th><th scope="col">Priority</th><th scope="col">Due</th><th scope="col">Status</th></tr></thead>
+          <tbody id="task-rows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+  <section class="view" id="view-calendar" hidden>
+    <h1 tabindex="-1">Calendar</h1>
+    <p class="page-sub">Activities, case due dates, tasks, and expected deal closes in one month view.</p>
+    <div class="filter-row">
+      <div class="filter-left">
+        <button type="button" class="btn" id="cal-prev-btn">Previous month</button>
+        <span class="home-caption" id="cal-label"></span>
+        <button type="button" class="btn" id="cal-next-btn">Next month</button>
+        <button type="button" class="btn" id="cal-today-btn">Today</button>
+      </div>
+    </div>
+    <p class="status" id="cal-status" role="status"></p>
+    <table class="fields accounts-table" aria-label="Calendar month">
+      <thead><tr><th scope="col">Mon</th><th scope="col">Tue</th><th scope="col">Wed</th><th scope="col">Thu</th><th scope="col">Fri</th><th scope="col">Sat</th><th scope="col">Sun</th></tr></thead>
+      <tbody id="cal-grid"></tbody>
+    </table>
+    <p class="hint">Activities · Cases · Tasks · Deals — click an item to open its record.</p>
+  </section>
   <section class="view" id="view-orders" hidden>
     <header class="page-head">
       <div class="approvals-head-row">
@@ -3656,6 +3818,8 @@ ${STYLE}
       <textarea id="camp-body"></textarea>
       <label for="camp-emails">Recipients (one email per line)</label>
       <textarea id="camp-emails" style="min-height:90px"></textarea>
+      <label for="camp-rate">Send throttle (emails per minute, blank = unlimited)</label>
+      <input id="camp-rate" type="number" min="1" placeholder="e.g. 60" />
       <div class="actions">
         <button type="button" class="btn primary" id="camp-create-btn">Create campaign</button>
         <button type="button" class="btn" id="camp-save-template">Save as template</button>
@@ -5121,6 +5285,42 @@ ${STYLE}
         <thead><tr><th scope="col">Requester</th><th scope="col">Field</th><th scope="col">Current</th><th scope="col">Requested</th><th scope="col" class="right">Review</th></tr></thead>
         <tbody id="ppc-rows"></tbody>
       </table>
+      <h2>Studio — custom fields</h2>
+      <p class="hint" style="margin-bottom:8px">Define custom fields per record type. Values are stored as <code>custom.&lt;key&gt;</code> with provenance and set via record fields (PATCH /records/:id/fields). Pack fields seeded on pack apply also appear here.</p>
+      <div class="form-grid">
+        <div><label for="studio-entity">Record type</label><select id="studio-entity" class="stage-move"><option value="account">Account</option><option value="deal">Deal</option><option value="person">Person</option><option value="case">Case</option><option value="lead">Lead</option><option value="project">Project</option><option value="task">Task</option><option value="activity">Activity</option><option value="contract">Contract</option><option value="quote">Quote</option></select></div>
+        <div><label for="studio-key">Key (a-z, digits, underscore)</label><input id="studio-key" type="text" placeholder="contract_value" /></div>
+        <div><label for="studio-type">Type</label><select id="studio-type" class="stage-move"><option value="text">Text</option><option value="number">Number</option><option value="date">Date</option><option value="bool">Boolean</option><option value="enum">Enum</option><option value="currency">Currency</option><option value="reference">Reference</option></select></div>
+        <div><label for="studio-options">Enum options (comma separated)</label><input id="studio-options" type="text" placeholder="low, high" /></div>
+      </div>
+      <label class="switch"><input type="checkbox" id="studio-required" role="switch" aria-label="Required field" /> <span class="track"></span> Required</label>
+      <div class="actions"><button type="button" class="btn primary" id="studio-create-btn">Add field</button></div>
+      <p class="setting-status" id="studio-status" role="status"></p>
+      <table class="fields accounts-table">
+        <caption>Custom fields for selected type</caption>
+        <thead><tr><th scope="col">Key</th><th scope="col">Type</th><th scope="col">Required</th><th scope="col" class="right">Action</th></tr></thead>
+        <tbody id="studio-rows"></tbody>
+      </table>
+      <h2>Security groups</h2>
+      <p class="hint" style="margin-bottom:8px">Restrict a record so only group members, its owner, and admins can read its detail. Records without a group stay open to the workspace. Additive shares (Record shares API) are separate.</p>
+      <div class="form-grid">
+        <div><label for="sg-name">Group name</label><input id="sg-name" type="text" placeholder="Finance deals" /></div>
+        <div><label for="sg-member-group">Group</label><select id="sg-member-group" class="stage-move"></select></div>
+        <div><label for="sg-member-user">Member (user)</label><select id="sg-member-user" class="stage-move"></select></div>
+        <div><label for="sg-record-id">Record ID to restrict</label><input id="sg-record-id" type="text" placeholder="Paste a record UUID" /></div>
+        <div><label for="sg-record-group">Restrict to group</label><select id="sg-record-group" class="stage-move"><option value="">None (open)</option></select></div>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn primary" id="sg-create-btn">Create group</button>
+        <button type="button" class="btn" id="sg-add-member-btn">Add member</button>
+        <button type="button" class="btn" id="sg-set-record-btn">Apply restriction</button>
+      </div>
+      <p class="setting-status" id="sg-status" role="status"></p>
+      <table class="fields accounts-table">
+        <caption>Security groups</caption>
+        <thead><tr><th scope="col">Group</th><th scope="col">Members</th><th scope="col" class="right">Action</th></tr></thead>
+        <tbody id="sg-rows"></tbody>
+      </table>
     </section>
   </section>
     </main>
@@ -5265,8 +5465,8 @@ ${STYLE}
     return wrap;
   }
 
-  var VIEWS = ["home", "dashboard", "accounts", "account", "deal", "simulator", "warroom", "inbox", "cases", "leads", "contracts", "documents", "targets", "quotes", "approvals", "pipeline", "orders", "calls", "campaigns", "campaign", "people", "activity", "audit", "reports", "capture", "forecast", "gamification", "subscriptions", "knowledge", "chatter", "help", "settings", "notfound"];
-  var VIEW_TITLES = { home: "Home", dashboard: "Dashboard", accounts: "Accounts", account: "Account record", deal: "Deal detail", simulator: "Deal Desk Simulator", warroom: "Renewal War Room", cases: "Cases", leads: "Leads", contracts: "Contracts", documents: "Documents", targets: "Targets", quotes: "Quotes", inbox: "Action inbox", approvals: "Approvals", pipeline: "Pipeline", people: "People", activity: "Activity", help: "Help", settings: "Settings", orders: "Orders", calls: "Calls", campaigns: "Campaigns", campaign: "Campaign detail", audit: "Audit log", reports: "Reports", capture: "Capture review", forecast: "Forecast & risk", gamification: "Gamification", subscriptions: "Subscriptions", knowledge: "Knowledge base", chatter: "Chatter", notfound: "Not found" };
+  var VIEWS = ["home", "dashboard", "accounts", "account", "deal", "simulator", "warroom", "inbox", "cases", "leads", "contracts", "documents", "targets", "quotes", "approvals", "pipeline", "orders", "calls", "campaigns", "campaign", "people", "activity", "audit", "reports", "capture", "forecast", "gamification", "subscriptions", "knowledge", "chatter", "projects", "calendar", "help", "settings", "notfound"];
+  var VIEW_TITLES = { home: "Home", dashboard: "Dashboard", accounts: "Accounts", account: "Account record", deal: "Deal detail", simulator: "Deal Desk Simulator", warroom: "Renewal War Room", cases: "Cases", leads: "Leads", contracts: "Contracts", documents: "Documents", targets: "Targets", quotes: "Quotes", inbox: "Action inbox", approvals: "Approvals", pipeline: "Pipeline", people: "People", activity: "Activity", help: "Help", settings: "Settings", orders: "Orders", calls: "Calls", campaigns: "Campaigns", campaign: "Campaign detail", audit: "Audit log", reports: "Reports", capture: "Capture review", forecast: "Forecast & risk", gamification: "Gamification", subscriptions: "Subscriptions", knowledge: "Knowledge base", chatter: "Chatter", projects: "Projects & tasks", calendar: "Calendar", notfound: "Not found" };
   function showView(name) {
     VIEWS.forEach(function (v) {
       document.getElementById("view-" + v).hidden = v !== name;
@@ -10434,7 +10634,8 @@ ${STYLE}
       return;
     }
     try {
-      await api("/api/v1/campaigns", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: name, subject: subject, bodyText: bodyText, recipientEmails: emails, channel: document.getElementById("camp-channel").value }) });
+      var rateRaw = document.getElementById("camp-rate").value.trim();
+      await api("/api/v1/campaigns", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: name, subject: subject, bodyText: bodyText, recipientEmails: emails, channel: document.getElementById("camp-channel").value, sendRatePerMinute: rateRaw ? Number(rateRaw) : undefined }) });
       status.className = "status ok";
       status.textContent = "Campaign created — an approver needs to send it.";
       document.getElementById("camp-name").value = "";
@@ -13405,6 +13606,447 @@ ${STYLE}
     }
   });
 
+  // ---- Projects & tasks ---------------------------------------------------------
+  var projOpenId = "";
+  async function loadProjects() {
+    var statusEl = document.getElementById("proj-status");
+    try {
+      var settled = await Promise.all([api("/api/v1/projects"), api("/api/v1/accounts?limit=100")]);
+      var accSel = document.getElementById("proj-account");
+      accSel.innerHTML = "";
+      var noneOpt = document.createElement("option");
+      noneOpt.value = "";
+      noneOpt.textContent = "None";
+      accSel.appendChild(noneOpt);
+      (settled[1].accounts || []).forEach(function (a) {
+        var opt = document.createElement("option");
+        opt.value = a.id;
+        opt.textContent = a.name || a.id;
+        accSel.appendChild(opt);
+      });
+      var tbody = document.getElementById("proj-rows");
+      tbody.innerHTML = "";
+      var projects = settled[0].projects || [];
+      if (!projects.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No projects yet. Create one above.");
+        emptyTd.colSpan = 5;
+        emptyTr.appendChild(emptyTd);
+        tbody.appendChild(emptyTr);
+      }
+      projects.forEach(function (p) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", p.name));
+        tr.appendChild(el("td", null, capitalize(p.status || "planning")));
+        tr.appendChild(el("td", null, (p.doneCount || 0) + " / " + (p.taskCount || 0)));
+        tr.appendChild(el("td", "acct-meta", p.dueDate || "—"));
+        var td = document.createElement("td");
+        td.className = "right";
+        var open = document.createElement("button");
+        open.type = "button";
+        open.className = "btn";
+        open.textContent = "Open";
+        open.addEventListener("click", function () { openProject(p.id, p.name); });
+        td.appendChild(open);
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      });
+      statusEl.hidden = true;
+    } catch (err) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Could not load projects. " + err.message;
+    }
+  }
+  async function openProject(id, name) {
+    projOpenId = id;
+    document.getElementById("proj-detail").hidden = false;
+    document.getElementById("proj-detail-title").textContent = name || "Project tasks";
+    try {
+      var data = await api("/api/v1/projects/" + id);
+      var tbody = document.getElementById("task-rows");
+      tbody.innerHTML = "";
+      var tasks = data.tasks || [];
+      if (!tasks.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No tasks yet — add one above.");
+        emptyTd.colSpan = 4;
+        emptyTr.appendChild(emptyTd);
+        tbody.appendChild(emptyTr);
+      }
+      tasks.forEach(function (t) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", t.title));
+        tr.appendChild(el("td", null, capitalize(t.priority || "medium")));
+        tr.appendChild(el("td", "acct-meta", t.dueAt ? fmtDate(t.dueAt) : "—"));
+        var td = document.createElement("td");
+        var sel = document.createElement("select");
+        sel.className = "stage-move";
+        sel.setAttribute("aria-label", "Status for " + t.title);
+        ["todo", "in_progress", "blocked", "done"].forEach(function (s) {
+          var opt = document.createElement("option");
+          opt.value = s;
+          opt.textContent = s.replace(/_/g, " ");
+          if (s === t.status) opt.selected = true;
+          sel.appendChild(opt);
+        });
+        sel.addEventListener("change", async function () {
+          try {
+            await api("/api/v1/tasks/" + t.id, { method: "PATCH", body: JSON.stringify({ status: sel.value }) });
+            loadProjects();
+            openProject(id, name);
+          } catch (err) {
+            window.alert("Could not update task: " + err.message);
+          }
+        });
+        td.appendChild(sel);
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      window.alert("Could not load project tasks: " + err.message);
+    }
+  }
+  document.getElementById("proj-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("proj-status");
+    try {
+      await api("/api/v1/projects", {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("proj-name").value.trim(),
+          accountId: document.getElementById("proj-account").value || undefined,
+          status: document.getElementById("proj-status-select").value,
+          dueDate: document.getElementById("proj-due").value || undefined,
+        }),
+      });
+      document.getElementById("proj-name").value = "";
+      loadProjects();
+    } catch (err) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Could not create project: " + err.message;
+    }
+  });
+  document.getElementById("task-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("proj-status");
+    if (!projOpenId) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Open a project first.";
+      return;
+    }
+    try {
+      await api("/api/v1/tasks", {
+        method: "POST",
+        body: JSON.stringify({
+          title: document.getElementById("task-title").value.trim(),
+          projectId: projOpenId,
+          priority: document.getElementById("task-priority").value,
+          assigneeId: document.getElementById("task-assignee").value || undefined,
+          dueAt: document.getElementById("task-due").value || undefined,
+        }),
+      });
+      document.getElementById("task-title").value = "";
+      openProject(projOpenId, document.getElementById("proj-detail-title").textContent);
+      loadProjects();
+    } catch (err) {
+      statusEl.hidden = false;
+      statusEl.className = "status error";
+      statusEl.textContent = "Could not create task: " + err.message;
+    }
+  });
+
+  // ---- Calendar -------------------------------------------------------------------
+  var calCursor = null;
+  function calMonthKey(d) {
+    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+  }
+  async function loadCalendar() {
+    if (!calCursor) calCursor = new Date();
+    var statusEl = document.getElementById("cal-status");
+    var month = calMonthKey(calCursor);
+    document.getElementById("cal-label").textContent = calCursor.toLocaleString("en-US", { month: "long", year: "numeric" });
+    var grid = document.getElementById("cal-grid");
+    grid.innerHTML = "";
+    statusEl.className = "status";
+    statusEl.hidden = false;
+    statusEl.textContent = "Loading calendar…";
+    try {
+      var data = await api("/api/v1/calendar?month=" + month);
+      var byDate = {};
+      (data.events || []).forEach(function (ev) {
+        var list = byDate[ev.date] || [];
+        list.push(ev);
+        byDate[ev.date] = list;
+      });
+      var year = calCursor.getFullYear();
+      var mon = calCursor.getMonth();
+      var first = new Date(year, mon, 1);
+      var startOffset = (first.getDay() + 6) % 7;
+      var cursor = new Date(year, mon, 1 - startOffset);
+      for (var week = 0; week < 6; week++) {
+        var tr = document.createElement("tr");
+        for (var dow = 0; dow < 7; dow++) {
+          var cellDate = new Date(cursor);
+          var key = cellDate.getFullYear() + "-" + String(cellDate.getMonth() + 1).padStart(2, "0") + "-" + String(cellDate.getDate()).padStart(2, "0");
+          var td = document.createElement("td");
+          td.style.verticalAlign = "top";
+          td.style.minHeight = "72px";
+          if (cellDate.getMonth() !== mon) td.style.opacity = "0.45";
+          var dayLabel = document.createElement("div");
+          dayLabel.className = "acct-meta";
+          dayLabel.textContent = String(cellDate.getDate());
+          td.appendChild(dayLabel);
+          (byDate[key] || []).forEach(function (ev) {
+            var chip = document.createElement("button");
+            chip.type = "button";
+            chip.className = "deal-link";
+            chip.textContent = ev.kind + ": " + ev.title;
+            chip.style.display = "block";
+            chip.addEventListener("click", function () {
+              if (ev.entityType === "deal") window.location.hash = "deal/" + encodeURIComponent(ev.entityId);
+              else if (ev.entityType === "account") window.location.hash = "account/" + encodeURIComponent(ev.entityId);
+              else if (ev.entityType === "case") window.location.hash = "cases";
+              else if (ev.entityType === "task") window.location.hash = "projects";
+              else window.location.hash = "activity";
+            });
+            td.appendChild(chip);
+          });
+          tr.appendChild(td);
+          cursor.setDate(cursor.getDate() + 1);
+        }
+        grid.appendChild(tr);
+        if (cursor.getMonth() !== mon && week >= 3) break;
+      }
+      statusEl.hidden = true;
+    } catch (err) {
+      statusEl.textContent = "Could not load calendar. " + err.message;
+      statusEl.className = "status error";
+    }
+  }
+  document.getElementById("cal-prev-btn").addEventListener("click", function () {
+    if (!calCursor) calCursor = new Date();
+    calCursor = new Date(calCursor.getFullYear(), calCursor.getMonth() - 1, 1);
+    loadCalendar();
+  });
+  document.getElementById("cal-next-btn").addEventListener("click", function () {
+    if (!calCursor) calCursor = new Date();
+    calCursor = new Date(calCursor.getFullYear(), calCursor.getMonth() + 1, 1);
+    loadCalendar();
+  });
+  document.getElementById("cal-today-btn").addEventListener("click", function () {
+    calCursor = new Date();
+    loadCalendar();
+  });
+
+  // ---- Studio + Security Groups settings -------------------------------------------
+  async function loadStudioGroups() {
+    if (!isAdmin) return;
+    try {
+      var usersData = await api("/api/v1/users");
+      collabUsersByEmail = {};
+      var userOptions = [];
+      (usersData.users || []).forEach(function (u) {
+        collabUsersByEmail[u.email] = u.id;
+        userOptions.push(u);
+      });
+      var memberSel = document.getElementById("sg-member-user");
+      memberSel.innerHTML = "";
+      userOptions.forEach(function (u) {
+        var opt = document.createElement("option");
+        opt.value = u.id;
+        opt.textContent = u.email;
+        memberSel.appendChild(opt);
+      });
+      var taskAssigneeSel = document.getElementById("task-assignee");
+      if (taskAssigneeSel) {
+        taskAssigneeSel.innerHTML = "";
+        var meOpt = document.createElement("option");
+        meOpt.value = "";
+        meOpt.textContent = "Me";
+        taskAssigneeSel.appendChild(meOpt);
+        userOptions.forEach(function (u) {
+          var opt = document.createElement("option");
+          opt.value = u.id;
+          opt.textContent = u.email;
+          taskAssigneeSel.appendChild(opt);
+        });
+      }
+    } catch (e) { /* user selects are best-effort */ }
+    loadStudioFields();
+    loadSecurityGroups();
+  }
+  async function loadStudioFields() {
+    var tbody = document.getElementById("studio-rows");
+    tbody.innerHTML = "";
+    var entityType = document.getElementById("studio-entity").value;
+    try {
+      var data = await api("/api/v1/studio/fields?entityType=" + encodeURIComponent(entityType));
+      var rows = data.fields || [];
+      if (!rows.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No custom fields for this type yet.");
+        emptyTd.colSpan = 4;
+        emptyTr.appendChild(emptyTd);
+        tbody.appendChild(emptyTr);
+      }
+      rows.forEach(function (f) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", f.key));
+        tr.appendChild(el("td", null, f.type));
+        tr.appendChild(el("td", null, f.required ? "Yes" : "No"));
+        var td = document.createElement("td");
+        td.className = "right";
+        var del = document.createElement("button");
+        del.type = "button";
+        del.className = "btn danger";
+        del.textContent = "Delete";
+        del.addEventListener("click", async function () {
+          if (!window.confirm("Delete custom field " + f.key + "?")) return;
+          try {
+            await api("/api/v1/studio/fields/" + f.id, { method: "DELETE" });
+            loadStudioFields();
+          } catch (err) {
+            window.alert("Could not delete field: " + err.message);
+          }
+        });
+        td.appendChild(del);
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      });
+    } catch (e) { /* studio table is best-effort */ }
+  }
+  async function loadSecurityGroups() {
+    var tbody = document.getElementById("sg-rows");
+    tbody.innerHTML = "";
+    var groupSel = document.getElementById("sg-member-group");
+    var recordSel = document.getElementById("sg-record-group");
+    groupSel.innerHTML = "";
+    recordSel.innerHTML = "";
+    var noneOpt = document.createElement("option");
+    noneOpt.value = "";
+    noneOpt.textContent = "None (open)";
+    recordSel.appendChild(noneOpt);
+    try {
+      var data = await api("/api/v1/security-groups");
+      var groups = data.groups || [];
+      if (!groups.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No security groups yet.");
+        emptyTd.colSpan = 3;
+        emptyTr.appendChild(emptyTd);
+        tbody.appendChild(emptyTr);
+      }
+      groups.forEach(function (g) {
+        var opt = document.createElement("option");
+        opt.value = g.id;
+        opt.textContent = g.name;
+        groupSel.appendChild(opt);
+        var opt2 = document.createElement("option");
+        opt2.value = g.id;
+        opt2.textContent = g.name;
+        recordSel.appendChild(opt2);
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", g.name));
+        var memberEmails = (g.memberIds || []).map(function (id) {
+          var found = "";
+          Object.keys(collabUsersByEmail).forEach(function (email) {
+            if (collabUsersByEmail[email] === id) found = email;
+          });
+          return found || id.slice(0, 8) + "…";
+        }).join(", ");
+        tr.appendChild(el("td", "acct-meta", memberEmails || "—"));
+        var td = document.createElement("td");
+        td.className = "right";
+        var del = document.createElement("button");
+        del.type = "button";
+        del.className = "btn danger";
+        del.textContent = "Delete";
+        del.addEventListener("click", async function () {
+          if (!window.confirm("Delete security group " + g.name + "? Records restricted to it become open.")) return;
+          try {
+            await api("/api/v1/security-groups/" + g.id, { method: "DELETE" });
+            loadSecurityGroups();
+          } catch (err) {
+            window.alert("Could not delete group: " + err.message);
+          }
+        });
+        td.appendChild(del);
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      });
+    } catch (e) { /* groups table is best-effort */ }
+  }
+  document.getElementById("studio-entity").addEventListener("change", loadStudioFields);
+  document.getElementById("studio-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("studio-status");
+    var optionsRaw = document.getElementById("studio-options").value.trim();
+    try {
+      await api("/api/v1/studio/fields", {
+        method: "POST",
+        body: JSON.stringify({
+          entityType: document.getElementById("studio-entity").value,
+          key: document.getElementById("studio-key").value.trim(),
+          type: document.getElementById("studio-type").value,
+          required: document.getElementById("studio-required").checked,
+          options: optionsRaw ? optionsRaw.split(",").map(function (o) { return o.trim(); }).filter(Boolean) : [],
+        }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Custom field added.";
+      loadStudioFields();
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not add field: " + err.message;
+    }
+  });
+  document.getElementById("sg-create-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("sg-status");
+    try {
+      await api("/api/v1/security-groups", {
+        method: "POST",
+        body: JSON.stringify({ name: document.getElementById("sg-name").value.trim() }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Security group created.";
+      loadSecurityGroups();
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not create group: " + err.message;
+    }
+  });
+  document.getElementById("sg-add-member-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("sg-status");
+    try {
+      await api("/api/v1/security-groups/" + document.getElementById("sg-member-group").value + "/members", {
+        method: "POST",
+        body: JSON.stringify({ userId: document.getElementById("sg-member-user").value }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Member added.";
+      loadSecurityGroups();
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not add member: " + err.message;
+    }
+  });
+  document.getElementById("sg-set-record-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("sg-status");
+    var recordId = document.getElementById("sg-record-id").value.trim();
+    var groupId = document.getElementById("sg-record-group").value || null;
+    try {
+      await api("/api/v1/records/" + encodeURIComponent(recordId) + "/security-group", {
+        method: "POST",
+        body: JSON.stringify({ groupId: groupId }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = groupId ? "Record restricted to the group." : "Record restriction cleared.";
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not set restriction: " + err.message;
+    }
+  });
+
   function route() {
     var hash = (window.location.hash || "").replace(/^#/, "");
     if (hash.charAt(0) === "/") hash = hash.slice(1);
@@ -13471,7 +14113,9 @@ ${STYLE}
     else if (view === "subscriptions") loadSubscriptions();
     else if (view === "knowledge") loadKnowledge();
     else if (view === "chatter") loadChatter();
-    else if (view === "settings") { document.getElementById("admin-settings").hidden = !isAdmin; document.getElementById("migration-settings").hidden = !isAdmin; document.getElementById("integration-settings").hidden = !isAdmin; document.getElementById("plan-settings").hidden = !isAdmin; document.getElementById("collab-settings").hidden = !isAdmin; loadIntegrations(); loadPlanSettings(); loadCollabSettings(); }
+    else if (view === "projects") loadProjects();
+    else if (view === "calendar") loadCalendar();
+    else if (view === "settings") { document.getElementById("admin-settings").hidden = !isAdmin; document.getElementById("migration-settings").hidden = !isAdmin; document.getElementById("integration-settings").hidden = !isAdmin; document.getElementById("plan-settings").hidden = !isAdmin; document.getElementById("collab-settings").hidden = !isAdmin; loadIntegrations(); loadPlanSettings(); loadCollabSettings(); loadStudioGroups(); }
   }
   document.querySelectorAll(".nav-btn").forEach(function (btn) {
     btn.addEventListener("click", function () {

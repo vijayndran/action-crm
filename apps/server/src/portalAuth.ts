@@ -3,15 +3,17 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 /** Portal (vendor/partner) token helpers: HS256 JWTs, separate from internal
  * user sessions (different secret namespace + server-side session rows). */
 
+export type PortalKind = "vendor" | "partner" | "portal";
+
 export interface PortalTokenClaims {
   sub: string;
   tenantId: string;
-  kind: "vendor" | "partner";
+  kind: PortalKind;
   exp: number;
   iat: number;
 }
 
-export function portalTokenSecret(kind: "vendor" | "partner"): string {
+export function portalTokenSecret(kind: PortalKind): string {
   const base = process.env.JWT_SECRET ?? "dev-secret-change-me";
   return `${base}:${kind}-portal`;
 }
@@ -21,7 +23,7 @@ function b64url(input: Buffer | string): string {
 }
 
 export function signPortalToken(
-  claims: { sub: string; tenantId: string; kind: "vendor" | "partner" },
+  claims: { sub: string; tenantId: string; kind: PortalKind },
   ttlSeconds = 8 * 3600,
   nowSeconds = Math.floor(Date.now() / 1000),
 ): string {
@@ -43,7 +45,7 @@ export function signPortalToken(
 
 export function verifyPortalToken(
   token: string,
-  kind: "vendor" | "partner",
+  kind: PortalKind,
   nowSeconds = Math.floor(Date.now() / 1000),
 ): PortalTokenClaims | null {
   const parts = token.split(".");
@@ -72,7 +74,7 @@ export function hashPortalToken(token: string): string {
 /** Short-lived challenge token issued after password auth when TOTP MFA is
  * enabled; exchanged for a full session token via the /mfa endpoint. */
 export function signPortalMfaToken(
-  claims: { sub: string; tenantId: string; kind: "vendor" | "partner" },
+  claims: { sub: string; tenantId: string; kind: PortalKind },
   ttlSeconds = 300,
   nowSeconds = Math.floor(Date.now() / 1000),
 ): string {
@@ -94,7 +96,7 @@ export function signPortalMfaToken(
 
 export function verifyPortalMfaToken(
   token: string,
-  kind: "vendor" | "partner",
+  kind: PortalKind,
   nowSeconds = Math.floor(Date.now() / 1000),
 ): PortalTokenClaims | null {
   const parts = token.split(".");

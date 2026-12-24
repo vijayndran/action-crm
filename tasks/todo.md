@@ -220,3 +220,12 @@ Ordered by dependency. Each task is one focused session, ≤5 files, with accept
   - Verify: v6 portal/shares/sync/CPQ cases
 - [x] M6: SAML 2.0 SP — metadata/login/ACS via @node-saml/node-saml, signed RelayState tenant binding, signature enforced with IdP cert (unsigned dev mode flagged), find-or-create via shared SSO provisioning
   - Verify: v6 SAML case against a properly signed mock response (xml-crypto test IdP)
+
+## Phase N — SuiteCRM parity gaps (migration 0043)
+- [x] N1: Campaign send throttle — per-campaign sends/minute cap enforced in the approval send loop (rolling window over executed actions); excess recipients defer to the next approval
+- [x] N2: Projects & tasks — new entity types, CRUD + linkage counts, `#projects` view
+- [x] N3: Calendar — `/api/v1/calendar?month=` aggregating activities/cases/tasks/deals; `#calendar` month grid
+- [x] N4: Studio — custom-field-def CRUD (admin) + generic record custom-field PATCH with def validation; Settings builder panel
+- [x] N5: Security groups — groups/members, record restriction stamp, enforcement on account/deal/case detail reads (members/owner/admins only)
+- [x] N6: Customer portal auth — portal_users/sessions linked to person records; register/login/logout/me + reset/verify/MFA via shared portal-security loop; session-aware portal APIs with email-match fallback; portal landing auth card
+  - Verify: `tests/integration/v7.test.ts` (all six gaps); full parallel suite green

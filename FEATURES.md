@@ -75,6 +75,12 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 | Portal quote signing + document control | Built | Typed-name signatures recorded per quote; document download logging, expiry filtering/enforcement (410) |
 | Record shares + inbound sync | Built | Additive per-record user shares (CRUD + shared-with-me); key-authenticated inbound upsert by external source/id (`CRM_SYNC_KEY`, tenant via portal param) |
 | CPQ HTTP routing | Built | Per-tenant external CPQ endpoint from config (falls back to mock when unset); tenant resolved from the quoted deal |
+| Campaign send throttle | Built | Optional per-minute cap per campaign; approval sends up to the rolling-minute allowance and defers the rest (re-approve to continue) |
+| Projects & tasks | Built | Project/task entities with status/priority/assignee/due dates; project detail aggregates task counts |
+| Calendar | Built | Month aggregation across activities, case dues, task dues, and expected deal closes |
+| Studio (custom field builder) | Built | Field-def CRUD per record type (admin), values set via `PATCH /records/:id/fields` with provenance |
+| Security groups (restrictive ACL) | Built | Groups + members; grouped records readable only by members/owner/admins on detail endpoints |
+| Customer portal auth | Built | Contact-linked accounts with verification, reset, TOTP MFA, sessions; session-scoped portal APIs with legacy email-match fallback |
 | CSV import: contacts, accounts, deals | Built | Header auto-mapping for Salesforce, HubSpot, Dynamics, Pipedrive, Zoho, Freshsales exports; dry-run; dedupe; import provenance |
 | Per-tenant policy settings (renewal watch days, churn-save) | Built | Persisted and read by the inbox engine |
 | Per-tenant localization (LIoN) | Built | 10 ASEAN country profiles; locale-aware number/date/time formatting; USD remains the stored unit |
@@ -147,7 +153,7 @@ Status legend: **Built** (implemented and verified), **Partial** (works, known l
 
 | Feature | Status | Notes |
 |---|---|---|
-| Migrations harness | Built | 42 migrations |
+| Migrations harness | Built | 43 migrations |
 | Deterministic demo seeding | Built | scripts/seed-uav-tenant.mjs |
 | Structured logging (LOG_LEVEL) | Built | Silent in tests |
 | Process metrics endpoint (/metrics) | Built | Request/error/latency counters per route |

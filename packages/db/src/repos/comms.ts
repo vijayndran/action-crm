@@ -206,6 +206,7 @@ export interface CampaignRecord {
   bodyText: string;
   channel: string | null;
   createdBy: string | null;
+  sendRatePerMinute: number | null;
   recipientCount: number;
   executedCount: number;
   createdAt: string;
@@ -220,6 +221,7 @@ interface CampaignRow {
   body_text: string;
   channel: string | null;
   created_by: string | null;
+  send_rate_per_minute: number | null;
   created_at: Date;
 }
 
@@ -233,13 +235,14 @@ function mapCampaign(row: CampaignRow, counts?: { total: number; executed: numbe
     bodyText: row.body_text,
     channel: row.channel,
     createdBy: row.created_by,
+    sendRatePerMinute: row.send_rate_per_minute,
     recipientCount: counts?.total ?? 0,
     executedCount: counts?.executed ?? 0,
     createdAt: row.created_at.toISOString(),
   };
 }
 
-const CAMPAIGN_COLUMNS = "id, tenant_id, name, status, subject, body_text, channel, created_by, created_at";
+const CAMPAIGN_COLUMNS = "id, tenant_id, name, status, subject, body_text, channel, created_by, send_rate_per_minute, created_at";
 
 export async function createCampaign(
   db: Queryable,
@@ -250,13 +253,14 @@ export async function createCampaign(
     bodyText: string;
     channel?: string | null;
     createdBy?: string | null;
+    sendRatePerMinute?: number | null;
   },
 ): Promise<CampaignRecord> {
   const res = await db.query<CampaignRow>(
-    `INSERT INTO campaigns (tenant_id, name, subject, body_text, channel, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6)
+    `INSERT INTO campaigns (tenant_id, name, subject, body_text, channel, created_by, send_rate_per_minute)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
      RETURNING ${CAMPAIGN_COLUMNS}`,
-    [input.tenantId, input.name, input.subject, input.bodyText, input.channel ?? null, input.createdBy ?? null],
+    [input.tenantId, input.name, input.subject, input.bodyText, input.channel ?? null, input.createdBy ?? null, input.sendRatePerMinute ?? null],
   );
   const row = res.rows[0];
   if (!row) throw new Error("createCampaign: no row returned");
