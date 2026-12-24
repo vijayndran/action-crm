@@ -1,7 +1,7 @@
 # Capability Map: Action CRM Engine
 
 Status: approved
-Version: V1 (core) + V2 extensions (built, migrations 0027–0047)
+Version: V1 (core) + V2 extensions (built, migrations 0027–0048)
 
 The engine is one horizontal loop - *capture -> living record -> next-best-action -> execute with approval -> learn* - decomposed into independently testable modules. Module ids are stable and never renamed mid-initiative.
 

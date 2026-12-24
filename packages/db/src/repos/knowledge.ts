@@ -248,11 +248,21 @@ export async function rateArticle(
   userId: string,
   helpful: boolean,
 ): Promise<void> {
+  const existing = await db.query<{ id: string }>(
+    "SELECT id FROM kb_ratings WHERE tenant_id = $1 AND article_id = $2 AND user_id = $3",
+    [tenantId, articleId, userId],
+  );
+  if (existing.rows[0]) {
+    await db.query("UPDATE kb_ratings SET helpful = $2, created_at = now() WHERE id = $1 AND tenant_id = $3", [
+      existing.rows[0].id,
+      helpful,
+      tenantId,
+    ]);
+    return;
+  }
   await db.query(
     `INSERT INTO kb_ratings (tenant_id, article_id, user_id, helpful)
-     VALUES ($1, $2, $3, $4)
-     ON CONFLICT (tenant_id, article_id, user_id)
-     DO UPDATE SET helpful = EXCLUDED.helpful, created_at = now()`,
+     VALUES ($1, $2, $3, $4)`,
     [tenantId, articleId, userId, helpful],
   );
 }
@@ -281,6 +291,36 @@ export async function incrementArticleView(
   await db.query(
     "UPDATE knowledge_articles SET view_count = view_count + 1 WHERE tenant_id = $1 AND id = $2",
     [tenantId, articleId],
+  );
+}
+
+/** Rate as a customer-portal user (or legacy email key when unauthenticated). */
+export async function rateArticlePortal(
+  db: Queryable,
+  tenantId: string,
+  articleId: string,
+  rating: { portalUserId?: string | null; raterKey?: string | null; helpful: boolean },
+): Promise<void> {
+  const existing = rating.portalUserId
+    ? await db.query<{ id: string }>(
+        "SELECT id FROM kb_ratings WHERE tenant_id = $1 AND article_id = $2 AND portal_user_id = $3",
+        [tenantId, articleId, rating.portalUserId],
+      )
+    : await db.query<{ id: string }>(
+        "SELECT id FROM kb_ratings WHERE tenant_id = $1 AND article_id = $2 AND rater_key = $3",
+        [tenantId, articleId, rating.raterKey],
+      );
+  if (existing.rows[0]) {
+    await db.query(
+      "UPDATE kb_ratings SET helpful = $2, created_at = now() WHERE id = $1 AND tenant_id = $3",
+      [existing.rows[0].id, rating.helpful, tenantId],
+    );
+    return;
+  }
+  await db.query(
+    `INSERT INTO kb_ratings (tenant_id, article_id, user_id, portal_user_id, rater_key, helpful)
+     VALUES ($1, $2, NULL, $3, $4, $5)`,
+    [tenantId, articleId, rating.portalUserId ?? null, rating.raterKey ?? null, rating.helpful],
   );
 }
 

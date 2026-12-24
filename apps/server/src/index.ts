@@ -155,6 +155,11 @@ import {
   attachPartToWorkOrder,
   listWorkOrderParts,
   deductWorkOrderParts,
+  rateArticlePortal,
+  createDocumentFolder,
+  listDocumentFolders,
+  getDocumentFolder,
+  deleteDocumentFolder,
   createChatterGroup,
   listChatterGroupsForUser,
   getChatterGroup,
@@ -339,6 +344,7 @@ import { buildAuthorizeUrl, rolesFromClaims, signSsoState, ssoConfigFromEnv, ver
 import { signPortalMfaToken, verifyPortalMfaToken } from "./portalAuth.js";
 import { buildSamlClient, samlConfigFromEnv } from "./saml.js";
 import { RoutingCpqProvider } from "./cpqProvider.js";
+import { optimizeRoute } from "./fieldService.js";
 import Fastify from "fastify";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 
@@ -2742,6 +2748,14 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       if (description) await setField(db, field("description", description));
       return entity;
     });
+    try {
+      await withTenant(pool, tenantId, async (db) => {
+        await autoAssignTerritory(db, tenantId, lead.id);
+        await computeLeadScore(db, tenantId, lead.id);
+      });
+    } catch (err) {
+      req.log.error(err);
+    }
     if (email) {
       try {
         await sendExternalEmail(
@@ -5055,6 +5069,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       await autoAssignTerritory(db, tenantId, entity.id);
       return entity;
     });
+    try {
+      await withTenant(pool, tenantId, (db) => computeLeadScore(db, tenantId, lead.id));
+    } catch (err) {
+      req.log.error(err);
+    }
     return reply.status(201).send({ lead });
   });
 
@@ -5355,15 +5374,16 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
   app.get("/api/v1/documents", async (req) => {
     const tenantId = req.ctx.tenantId;
-    const q = req.query as { limit?: string; offset?: string; kind?: string; q?: string };
+    const q = req.query as { limit?: string; offset?: string; kind?: string; q?: string; folderId?: string };
     const limit = Math.min(200, Math.max(1, Number(q.limit ?? 50) || 50));
     const offset = Math.max(0, Number(q.offset ?? 0) || 0);
     const kindFilter = typeof q.kind === "string" && DOCUMENT_KINDS.includes(q.kind) ? q.kind : undefined;
+    const folderFilter = q.folderId && TenantId.safeParse(q.folderId).success ? q.folderId : undefined;
     const search = typeof q.q === "string" && q.q.trim() ? q.q.trim().toLowerCase() : undefined;
     return withTenant(pool, tenantId, async (db) => {
       const [all, fields, accounts] = await Promise.all([
         listEntities(db, tenantId, "document", { order: "desc" }),
-        currentFieldsForType(db, tenantId, "document", ["kind", "accountId", "dealId", "status", "url", "notes"]),
+        currentFieldsForType(db, tenantId, "document", ["kind", "accountId", "dealId", "status", "url", "notes", "folderId"]),
         listEntities(db, tenantId, "account"),
       ]);
       const accountNames = new Map(accounts.map((a) => [a.id, a.name]));
@@ -5372,6 +5392,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         const f = fields.get(doc.id) ?? new Map<string, unknown>();
         const kind = String(f.get("kind") ?? "other");
         if (kindFilter && kind !== kindFilter) continue;
+        if (folderFilter && f.get("folderId") !== folderFilter) continue;
         const accountId = typeof f.get("accountId") === "string" ? (f.get("accountId") as string) : null;
         const accountName = accountId ? (accountNames.get(accountId) ?? null) : null;
         const title = doc.name ?? "Document";
@@ -5385,6 +5406,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           accountName,
           dealId: typeof f.get("dealId") === "string" ? f.get("dealId") : null,
           url: typeof f.get("url") === "string" ? f.get("url") : null,
+          folderId: typeof f.get("folderId") === "string" ? f.get("folderId") : null,
           notes: typeof f.get("notes") === "string" ? f.get("notes") : null,
           createdAt: doc.createdAt,
         });
@@ -8459,6 +8481,78 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     return processDueDigests(req.ctx.tenantId);
   });
 
+  /**
+   * Workflow escalation chains: when a scheduled-rule action is still
+   * proposed after the rule's escalation delay, create the escalation
+   * action (once per source action, idempotent).
+   */
+  async function processWorkflowEscalations(onlyTenantId?: string): Promise<{ created: number; skipped: number }> {
+    const rulesRes = onlyTenantId
+      ? await adminPool.query<{
+          id: string; tenant_id: string; escalation_delay_hours: number;
+          escalation_action_type: string; escalation_user_id: string | null;
+        }>(
+          `SELECT id, tenant_id, escalation_delay_hours, escalation_action_type, escalation_user_id
+           FROM workflow_rules
+           WHERE tenant_id = $1 AND enabled = true AND escalation_delay_hours IS NOT NULL`,
+          [onlyTenantId],
+        )
+      : await adminPool.query<{
+          id: string; tenant_id: string; escalation_delay_hours: number;
+          escalation_action_type: string; escalation_user_id: string | null;
+        }>(
+          `SELECT id, tenant_id, escalation_delay_hours, escalation_action_type, escalation_user_id
+           FROM workflow_rules
+           WHERE enabled = true AND escalation_delay_hours IS NOT NULL`,
+        );
+    let created = 0;
+    let skipped = 0;
+    for (const rule of rulesRes.rows) {
+      const outcome = await withTenant(pool, rule.tenant_id, async (db) => {
+        const staleRes = await db.query<{ id: string; target_entity_id: string | null }>(
+          `SELECT id, target_entity_id FROM actions
+           WHERE tenant_id = $1 AND status = 'proposed'
+             AND payload->>'workflowRuleId' = $2
+             AND created_at < now() - ($3::int * interval '1 hour')`,
+          [rule.tenant_id, rule.id, rule.escalation_delay_hours],
+        );
+        let createdHere = 0;
+        let skippedHere = 0;
+        for (const source of staleRes.rows) {
+          const key = `wf-escalate:${source.id}`;
+          const existing = await getActionByIdempotencyKey(db, rule.tenant_id, key);
+          if (existing) {
+            skippedHere += 1;
+            continue;
+          }
+          await createAction(db, {
+            tenantId: rule.tenant_id,
+            type: rule.escalation_action_type,
+            targetEntityId: source.target_entity_id,
+            payload: {
+              sourceActionId: source.id,
+              workflowRuleId: rule.id,
+              escalateToUserId: rule.escalation_user_id,
+              source: "workflow-escalation",
+            },
+            idempotencyKey: key,
+            reversible: true,
+          });
+          createdHere += 1;
+        }
+        return { createdHere, skippedHere };
+      });
+      created += outcome.createdHere;
+      skipped += outcome.skippedHere;
+    }
+    return { created, skipped };
+  }
+
+  app.post("/api/v1/workflows/process-escalations", async (req) => {
+    requireAdmin(req.ctx);
+    return processWorkflowEscalations(req.ctx.tenantId);
+  });
+
   // Optional background worker (ENABLE_WORKER=true): refreshes the inbox for
   // every tenant off the request path through the pg-boss event bus.
   if (process.env.ENABLE_WORKER === "true") {
@@ -8487,6 +8581,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
             await processDueDigests();
           } catch (err) {
             console.error("digest processing failed:", err);
+          }
+          try {
+            await processWorkflowEscalations();
+          } catch (err) {
+            console.error("workflow escalation processing failed:", err);
           }
         };
         await publishRefresh();
@@ -12578,12 +12677,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       const found = await getArticle(db, tenantId, id);
       if (!found || found.status !== "published") return null;
       await incrementArticleView(db, tenantId, id);
-      return { ...found, viewCount: found.viewCount + 1 };
+      const summary = await articleRatingSummary(db, tenantId, id);
+      return { article: { ...found, viewCount: found.viewCount + 1 }, rating: summary ?? { helpful: 0, notHelpful: 0 } };
     });
     if (!article) {
       return reply.status(404).send({ error: "not_found", message: "article not found" });
     }
-    return { article };
+    return article;
   });
 
   /* ================= Vertical pack selection ================= */
@@ -15496,6 +15596,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       scheduledEnd: typeof fields.get("scheduledEnd") === "string" ? (fields.get("scheduledEnd") as string) : null,
       durationHours: typeof fields.get("durationHours") === "number" ? (fields.get("durationHours") as number) : null,
       address: typeof fields.get("address") === "string" ? (fields.get("address") as string) : null,
+      addressLat: typeof fields.get("addressLat") === "number" ? (fields.get("addressLat") as number) : null,
+      addressLng: typeof fields.get("addressLng") === "number" ? (fields.get("addressLng") as number) : null,
       description: typeof fields.get("description") === "string" ? (fields.get("description") as string) : null,
       createdAt: entity.createdAt,
     };
@@ -15542,7 +15644,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     const tenantId = req.ctx.tenantId;
     const data = await withTenant(pool, tenantId, async (db) => {
       const all = await listEntities(db, tenantId, "work_order", { order: "asc", limit: 500 });
-      const fieldsByWo = await currentFieldsForType(db, tenantId, "work_order", ["scheduledAt", "technicianId", "status"]);
+      const fieldsByWo = await currentFieldsForType(db, tenantId, "work_order", ["scheduledAt", "technicianId", "status", "addressLat", "addressLng"]);
       const usersRes = await db.query<{ id: string; email: string }>(
         "SELECT id, email FROM users WHERE tenant_id = $1",
         [tenantId],
@@ -15566,11 +15668,23 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       }
       return {
         date,
-        technicians: [...byTech.entries()].map(([technicianId, orders]) => ({
-          technicianId,
-          email: emails.get(technicianId) ?? technicianId,
-          orders,
-        })),
+        technicians: [...byTech.entries()].map(([technicianId, orders]) => {
+          const route = optimizeRoute(
+            orders.map((o) => ({
+              id: o.id,
+              lat: typeof (o as unknown as Record<string, unknown>).addressLat === "number" ? ((o as unknown as Record<string, unknown>).addressLat as number) : null,
+              lng: typeof (o as unknown as Record<string, unknown>).addressLng === "number" ? ((o as unknown as Record<string, unknown>).addressLng as number) : null,
+              scheduledAt: o.scheduledAt,
+            })),
+          );
+          const byId = new Map(orders.map((o) => [o.id, o]));
+          return {
+            technicianId,
+            email: emails.get(technicianId) ?? technicianId,
+            route,
+            orders: route.map((id) => byId.get(id)).filter(Boolean) as typeof orders,
+          };
+        }),
         unassigned,
       };
     });
@@ -15641,6 +15755,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       if (scheduledAt) await setField(db, { ...base, field: "scheduledAt", value: new Date(scheduledAt).toISOString() });
       if (scheduledEnd) await setField(db, { ...base, field: "scheduledEnd", value: scheduledEnd });
       if (typeof body.address === "string" && body.address.trim()) await setField(db, { ...base, field: "address", value: body.address.trim() });
+      if (typeof (body as { addressLat?: unknown }).addressLat === "number") await setField(db, { ...base, field: "addressLat", value: (body as { addressLat: number }).addressLat });
+      if (typeof (body as { addressLng?: unknown }).addressLng === "number") await setField(db, { ...base, field: "addressLng", value: (body as { addressLng: number }).addressLng });
       if (typeof body.description === "string" && body.description.trim()) await setField(db, { ...base, field: "description", value: body.description.trim() });
       return { workOrder: await workOrderOut(db, tenantId, entity) };
     });
@@ -15699,7 +15815,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     if (!TenantId.safeParse(id).success) {
       return reply.status(400).send({ error: "bad_request", message: "invalid work order id" });
     }
-    const body = (req.body ?? {}) as { status?: unknown; priority?: unknown; address?: unknown; description?: unknown; title?: unknown };
+    const body = (req.body ?? {}) as { status?: unknown; priority?: unknown; address?: unknown; description?: unknown; title?: unknown; addressLat?: unknown; addressLng?: unknown };
     const tenantId = req.ctx.tenantId;
     const outcome = await withTenant(pool, tenantId, async (db) => {
       const entity = await getEntity(db, tenantId, id);
@@ -15727,6 +15843,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       if (typeof body.address === "string") updates.push(["address", body.address]);
       if (typeof body.description === "string") updates.push(["description", body.description]);
       if (typeof body.title === "string" && body.title.trim()) updates.push(["title", body.title.trim()]);
+      if (typeof body.addressLat === "number" && Number.isFinite(body.addressLat)) updates.push(["addressLat", body.addressLat]);
+      if (typeof body.addressLng === "number" && Number.isFinite(body.addressLng)) updates.push(["addressLng", body.addressLng]);
       if (!updates.length) return { empty: true as const };
       const statusUpdate = updates.find(([k]) => k === "status");
       if (statusUpdate && statusUpdate[1] === "completed") {
@@ -15915,10 +16033,15 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     return reply.status(201).send({ part });
   });
 
-  app.get("/api/v1/parts", async (req) => {
+  app.get("/api/v1/parts", async (req, reply) => {
+    const q = req.query as { lowStock?: string };
     const tenantId = req.ctx.tenantId;
-    const parts = await withTenant(pool, tenantId, (db) => listParts(db, tenantId));
-    return { parts };
+    const all = await withTenant(pool, tenantId, (db) => listParts(db, tenantId));
+    const threshold = q.lowStock === undefined ? null : Number(q.lowStock);
+    if (threshold !== null && (!Number.isInteger(threshold) || threshold < 0)) {
+      return reply.status(400).send({ error: "bad_request", message: "lowStock must be a non-negative integer" });
+    }
+    return { parts: threshold === null ? all : all.filter((p) => p.quantity <= threshold) };
   });
 
   app.patch("/api/v1/parts/:id", async (req, reply) => {
@@ -16365,6 +16488,269 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       return reply.status(404).send({ error: "not_found", message: "document not found" });
     }
     return data;
+  });
+
+  /* ================= Workflow templates + KB analytics + portal ratings + doc folders + parts purchasing ================= */
+
+  const WORKFLOW_TEMPLATES = [
+    { id: "renewal-60d", name: "Renewal in 60 days", field: "renewalDate", op: "within_days", value: "60", actionType: "renewal_quote", reason: "Renewal window is open", entityType: "deal", schedule: "daily" },
+    { id: "stale-deal-14d", name: "Stale deal (14d no reply)", field: "daysSinceReply", op: "gte", value: "14", actionType: "follow_up", reason: "No reply in 14+ days", entityType: "deal", schedule: "daily" },
+    { id: "churn-high", name: "High churn risk", field: "churnRisk", op: "equals", value: "high", actionType: "churn_save", reason: "High churn risk flagged", entityType: "deal", schedule: "none" },
+    { id: "case-due-soon", name: "Case due within 3 days", field: "dueAt", op: "within_days", value: "3", actionType: "follow_up", reason: "Case due soon", entityType: "case", schedule: "daily" },
+    { id: "no-champion-proposal", name: "Proposal without champion", field: "hasChampion", op: "missing", value: null, actionType: "multi_thread", reason: "No champion identified at proposal stage", entityType: "deal", schedule: "weekly" },
+  ] as const;
+
+  app.get("/api/v1/workflows/templates", async () => {
+    return { templates: WORKFLOW_TEMPLATES };
+  });
+
+  app.post("/api/v1/workflows/from-template", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const body = (req.body ?? {}) as { templateId?: unknown; escalationDelayHours?: unknown; escalationUserId?: unknown };
+    const template = WORKFLOW_TEMPLATES.find((t) => t.id === body.templateId);
+    if (!template) {
+      return reply.status(400).send({ error: "bad_request", message: `unknown template: ${String(body.templateId ?? "")}` });
+    }
+    const delay =
+      body.escalationDelayHours === undefined || body.escalationDelayHours === null
+        ? null
+        : typeof body.escalationDelayHours === "number" && Number.isInteger(body.escalationDelayHours) && body.escalationDelayHours > 0
+          ? body.escalationDelayHours
+          : undefined;
+    if (delay === undefined) {
+      return reply.status(400).send({ error: "bad_request", message: "escalationDelayHours must be a positive integer when provided" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const rule = await withTenant(pool, tenantId, async (db) => {
+      const res = await db.query<{ id: string }>(
+        `INSERT INTO workflow_rules
+           (tenant_id, name, field, op, value, action_type, reason, entity_type, schedule, escalation_delay_hours, escalation_user_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         RETURNING id`,
+        [
+          tenantId,
+          template.name,
+          template.field,
+          template.op,
+          template.value,
+          template.actionType,
+          template.reason,
+          template.entityType,
+          template.schedule,
+          delay,
+          typeof body.escalationUserId === "string" && body.escalationUserId ? body.escalationUserId : null,
+        ],
+      );
+      await db.query("DELETE FROM inbox_suggestions WHERE tenant_id = $1", [tenantId]);
+      return {
+        id: res.rows[0]?.id ?? null,
+        templateId: template.id,
+        name: template.name,
+        field: template.field,
+        op: template.op,
+        value: template.value,
+        actionType: template.actionType,
+        reason: template.reason,
+        entityType: template.entityType,
+        schedule: template.schedule,
+      };
+    });
+    return reply.status(201).send({ rule });
+  });
+
+  app.post("/api/v1/portal/knowledge/:id/ratings", async (req, reply) => {
+    const identity = await resolvePortalIdentity(req);
+    const tenantId = identity?.tenantId ?? (await resolvePortalTenant(req));
+    if (!tenantId) {
+      return reply.status(404).send({ error: "not_found", message: "unknown workspace" });
+    }
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid article id" });
+    }
+    const body = (req.body ?? {}) as { helpful?: unknown; email?: unknown };
+    if (typeof body.helpful !== "boolean") {
+      return reply.status(400).send({ error: "bad_request", message: "helpful (boolean) is required" });
+    }
+    const email = identity?.email ?? portalEmail(body.email);
+    if (!email.includes("@")) {
+      return reply.status(400).send({ error: "bad_request", message: "email is required (or sign in)" });
+    }
+    const summary = await withTenant(pool, tenantId, async (db) => {
+      const article = await getArticle(db, tenantId, id);
+      if (!article || article.status !== "published") return null;
+      let portalUserId: string | null = null;
+      if (identity) {
+        const row = await findPortalSecurityByEmail(db, tenantId, email);
+        portalUserId = row?.id ?? null;
+      }
+      await rateArticlePortal(db, tenantId, id, {
+        portalUserId,
+        raterKey: portalUserId ? null : email,
+        helpful: body.helpful as boolean,
+      });
+      return articleRatingSummary(db, tenantId, id);
+    });
+    if (!summary) {
+      return reply.status(404).send({ error: "not_found", message: "article not found" });
+    }
+    return { summary };
+  });
+
+  app.get("/api/v1/knowledge/analytics", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const data = await withTenant(pool, tenantId, async (db) => {
+      const totals = await db.query<{ articles: string; views: string }>(
+        "SELECT count(*)::text AS articles, COALESCE(sum(view_count),0)::text AS views FROM knowledge_articles WHERE tenant_id = $1",
+        [tenantId],
+      );
+      const top = await db.query<{ id: string; title: string; view_count: number; status: string }>(
+        `SELECT id, title, view_count, status FROM knowledge_articles
+         WHERE tenant_id = $1 ORDER BY view_count DESC LIMIT 5`,
+        [tenantId],
+      );
+      const ratings = await db.query<{ helpful: string; not_helpful: string }>(
+        `SELECT
+           count(*) FILTER (WHERE helpful)::text AS helpful,
+           count(*) FILTER (WHERE NOT helpful)::text AS not_helpful
+         FROM kb_ratings WHERE tenant_id = $1`,
+        [tenantId],
+      );
+      return {
+        totalArticles: Number(totals.rows[0]?.articles ?? 0),
+        totalViews: Number(totals.rows[0]?.views ?? 0),
+        topArticles: top.rows.map((r) => ({ id: r.id, title: r.title, viewCount: r.view_count, status: r.status })),
+        ratings: {
+          helpful: Number(ratings.rows[0]?.helpful ?? 0),
+          notHelpful: Number(ratings.rows[0]?.not_helpful ?? 0),
+        },
+      };
+    });
+    return data;
+  });
+
+  app.post("/api/v1/documents/folders", async (req, reply) => {
+    requireWriter(req.ctx);
+    const body = (req.body ?? {}) as { name?: unknown; parentId?: unknown };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) {
+      return reply.status(400).send({ error: "bad_request", message: "name is required" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const folder = await withTenant(pool, tenantId, async (db) => {
+      let parentId: string | null = null;
+      if (typeof body.parentId === "string" && body.parentId) {
+        if (!TenantId.safeParse(body.parentId).success) {
+          throw Object.assign(new Error("valid parentId is required when provided"), { statusCode: 400 });
+        }
+        const parent = await getDocumentFolder(db, tenantId, body.parentId);
+        if (!parent) throw Object.assign(new Error("parent folder not found"), { statusCode: 400 });
+        parentId = body.parentId;
+      }
+      return createDocumentFolder(db, { tenantId, name, parentId });
+    });
+    if (!folder) {
+      return reply.status(409).send({ error: "conflict", message: `folder already exists: ${name}` });
+    }
+    return reply.status(201).send({ folder });
+  });
+
+  app.get("/api/v1/documents/folders", async (req) => {
+    const tenantId = req.ctx.tenantId;
+    const folders = await withTenant(pool, tenantId, (db) => listDocumentFolders(db, tenantId));
+    return { folders };
+  });
+
+  app.delete("/api/v1/documents/folders/:id", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid folder id" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const deleted = await withTenant(pool, tenantId, (db) => deleteDocumentFolder(db, tenantId, id));
+    if (!deleted) {
+      return reply.status(404).send({ error: "not_found", message: "folder not found" });
+    }
+    return { deleted: true };
+  });
+
+  app.post("/api/v1/documents/:id/folder", async (req, reply) => {
+    requireWriter(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid document id" });
+    }
+    const body = (req.body ?? {}) as { folderId?: unknown };
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const entity = await getEntity(db, tenantId, id);
+      if (!entity || entity.entityType !== "document") return { notFound: true as const };
+      const folderId = body.folderId;
+      if (folderId !== null && (typeof folderId !== "string" || !TenantId.safeParse(folderId).success)) {
+        return { badFolder: true as const };
+      }
+      if (typeof folderId === "string") {
+        const folder = await getDocumentFolder(db, tenantId, folderId);
+        if (!folder) return { badFolder: true as const };
+      }
+      await setField(db, {
+        tenantId,
+        entityId: id,
+        field: "folderId",
+        value: folderId,
+        sourceId: `ui:${id}`,
+        confidence: 1,
+        model: "ui/update",
+        promptVersion: "v1",
+      });
+      return { documentId: id, folderId };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "document not found" });
+    }
+    if ("badFolder" in outcome && outcome.badFolder) {
+      return reply.status(400).send({ error: "bad_request", message: "folder not found" });
+    }
+    return outcome;
+  });
+
+  app.post("/api/v1/parts/:id/purchase", async (req, reply) => {
+    requireAdmin(req.ctx);
+    const { id } = req.params as { id: string };
+    if (!TenantId.safeParse(id).success) {
+      return reply.status(400).send({ error: "bad_request", message: "invalid part id" });
+    }
+    const body = (req.body ?? {}) as { quantity?: unknown; supplierEmail?: unknown };
+    const quantity = typeof body.quantity === "number" && Number.isInteger(body.quantity) && body.quantity > 0 ? body.quantity : null;
+    if (quantity === null) {
+      return reply.status(400).send({ error: "bad_request", message: "quantity must be a positive integer" });
+    }
+    const tenantId = req.ctx.tenantId;
+    const outcome = await withTenant(pool, tenantId, async (db) => {
+      const part = await getPart(db, tenantId, id);
+      if (!part) return { notFound: true as const };
+      const updated = await adjustPartQuantity(db, tenantId, id, part.quantity + quantity);
+      await recordAudit(db, {
+        tenantId,
+        actorId: req.ctx.userId,
+        action: "parts.purchased",
+        entityType: "part",
+        entityId: id,
+        details: {
+          sku: part.sku,
+          quantity,
+          supplierEmail: typeof body.supplierEmail === "string" ? body.supplierEmail : null,
+          newQuantity: updated?.quantity ?? null,
+        },
+        ip: req.ip ?? null,
+      });
+      return { part: updated };
+    });
+    if ("notFound" in outcome && outcome.notFound) {
+      return reply.status(404).send({ error: "not_found", message: "part not found" });
+    }
+    return { part: "part" in outcome ? outcome.part : null };
   });
 
   return app;

@@ -253,3 +253,11 @@ Ordered by dependency. Each task is one focused session, ≤5 files, with accept
 - [x] Q3: KB view analytics - portal reads increment `view_count`, surfaced in the internal Knowledge table
 - [x] Q4: Document version history - per-field lineage endpoint + History panel in the Documents view
   - Verify: `tests/integration/v10.test.ts` (mock mail capture); full parallel suite green (114 tests)
+
+## Phase R - Completion batch (migrations 0048 + 0046 follow-up)
+- [x] R1: Portal lead scoring + territory assignment on submission (portal + internal leads both scored)
+- [x] R2: Portal KB ratings for customers (session or email-keyed, deduped) + KB analytics endpoint
+- [x] R3: Alert escalation chains (delayed follow-up actions from scheduled rules, worker + manual trigger) + workflow rule templates; omnichannel supervisor queue view in Settings
+- [x] R4: Document folders (CRUD, assign, list filter, Documents view filter + create)
+- [x] R5: Dispatch route sequencing (nearest-neighbour over stop coordinates, scheduled-order fallback) + parts purchasing (stock receipt) and low-stock filter
+  - Verify: `tests/integration/v11.test.ts`; full parallel suite green (119 tests; internal KB rating upsert adapted to partial unique indexes)

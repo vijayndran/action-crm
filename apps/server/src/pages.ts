@@ -1002,6 +1002,47 @@ ${STYLE}
       var pre = document.createElement("pre");
       pre.textContent = data.article.content;
       card.appendChild(pre);
+      if (data.rating) {
+        var ratingLine = document.createElement("p");
+        ratingLine.textContent = "Helpful: " + data.rating.helpful + " · Not helpful: " + data.rating.notHelpful;
+        card.appendChild(ratingLine);
+      }
+      var rateRow = document.createElement("div");
+      rateRow.className = "row";
+      var upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.className = "outline";
+      upBtn.textContent = "Helpful";
+      var downBtn = document.createElement("button");
+      downBtn.type = "button";
+      downBtn.className = "outline";
+      downBtn.textContent = "Not helpful";
+      async function rate(helpful, btn) {
+        btn.disabled = true;
+        try {
+          var storedEmail = localStorage.getItem("crm.portal.email") || "";
+          var email = storedEmail || window.prompt("Your email (to record your rating):") || "";
+          if (!email) { btn.disabled = false; return; }
+          localStorage.setItem("crm.portal.email", email);
+          var authT = localStorage.getItem("crm.customer.token");
+          var rres = await fetch("/api/v1/portal/knowledge/" + encodeURIComponent(id) + "/ratings?tenant=" + encodeURIComponent(tenantEl.value.trim()), {
+            method: "POST",
+            headers: Object.assign({ "Content-Type": "application/json" }, authT ? { Authorization: "Bearer " + authT } : {}),
+            body: JSON.stringify({ helpful: helpful, email: email }),
+          });
+          var rdata = await rres.json().catch(function () { return {}; });
+          if (!rres.ok) throw new Error(rdata.message || "Could not record rating");
+          btn.textContent = "Thanks!";
+        } catch (err) {
+          btn.disabled = false;
+          document.getElementById("pk-status").textContent = err.message;
+        }
+      }
+      upBtn.addEventListener("click", function () { rate(true, upBtn); });
+      downBtn.addEventListener("click", function () { rate(false, downBtn); });
+      rateRow.appendChild(upBtn);
+      rateRow.appendChild(downBtn);
+      card.appendChild(rateRow);
     } catch (err) {
       document.getElementById("pk-status").textContent = err.message;
     }
@@ -3460,6 +3501,7 @@ ${STYLE}
     <h1 tabindex="-1">Knowledge base</h1>
     <p class="page-sub">Internal articles and guides. Publish an article to make it visible in the customer portal Help Center.</p>
     <p class="status" id="kb-status" role="status"></p>
+    <p class="hint" id="kb-analytics"></p>
     <div class="filter-row">
       <div class="filter-left">
         <input id="kb-q" type="text" placeholder="Search title and content…" aria-label="Search articles" style="min-width:220px" />
@@ -4378,9 +4420,18 @@ ${STYLE}
       <input id="documents-search" class="toolbar-search" type="search" placeholder="Search title or account…" aria-label="Search documents" />
     </div>
     <p class="status" id="documents-status" role="status">Loading documents…</p>
+    <div class="filter-row">
+      <div class="filter-left">
+        <label class="home-caption" for="doc-folder-filter">Folder:
+          <select id="doc-folder-filter" class="sort-select" aria-label="Filter by folder"><option value="">All folders</option></select>
+        </label>
+        <input id="doc-folder-name" type="text" placeholder="New folder name" aria-label="New folder name" style="min-width:160px" />
+        <button type="button" class="btn" id="doc-folder-create-btn">Create folder</button>
+      </div>
+    </div>
     <table class="fields accounts-table">
       <caption>Documents ledger</caption>
-      <thead><tr><th scope="col">Document</th><th scope="col">Account</th><th scope="col">Kind</th><th scope="col">Link</th><th scope="col">Status</th><th scope="col">History</th></tr></thead>
+      <thead><tr><th scope="col">Document</th><th scope="col">Account</th><th scope="col">Kind</th><th scope="col">Link</th><th scope="col">Status</th><th scope="col">Folder</th><th scope="col">History</th></tr></thead>
       <tbody id="documents-tbody"></tbody>
     </table>
     <div id="doc-history" class="record-card" hidden>
@@ -5201,6 +5252,11 @@ ${STYLE}
         <div><label for="wf-reason">Reason shown to the rep</label><input id="wf-reason" type="text" placeholder="Renewal window is open" /></div>
       </div>
       <div class="actions"><button type="button" class="btn primary" id="wf-create-btn">Add rule</button></div>
+      <div class="form-grid">
+        <div><label for="wf-template">Start from a template</label><select id="wf-template" class="stage-move"></select></div>
+        <div><label for="wf-template-delay">Escalation delay (hours, optional)</label><input id="wf-template-delay" type="number" min="1" placeholder="24" /></div>
+      </div>
+      <div class="actions"><button type="button" class="btn" id="wf-template-apply-btn">Apply template</button></div>
       <p class="setting-status" id="wf-status" role="status"></p>
       <table class="fields accounts-table">
         <caption>Workflow rules</caption>
@@ -5406,6 +5462,16 @@ ${STYLE}
         <caption>Case SLA</caption>
         <thead><tr><th scope="col">Case</th><th scope="col">Status</th><th scope="col">First response due</th><th scope="col">Resolution due</th><th scope="col">Breach</th></tr></thead>
         <tbody id="sla-rows"></tbody>
+      </table>
+      <p class="setting-title">Supervisor queue view</p>
+      <div class="form-grid">
+        <div><label for="sup-queue">Queue</label><select id="sup-queue" class="stage-move"></select></div>
+      </div>
+      <div class="actions"><button type="button" class="btn" id="sup-load-btn">Load queue cases</button></div>
+      <table class="fields accounts-table">
+        <caption>Open queue cases</caption>
+        <thead><tr><th scope="col">Case</th><th scope="col">Status</th><th scope="col">Priority</th><th scope="col">Owner</th></tr></thead>
+        <tbody id="sup-rows"></tbody>
       </table>
       <h2>Portal profile changes</h2>
       <p class="hint" style="margin-bottom:8px">Update requests submitted from the customer portal. Approving applies the field to the contact record with provenance.</p>
@@ -11712,7 +11778,8 @@ ${STYLE}
       try {
         var path = cfg.endpoint + "?limit=100&offset=0"
           + (state.filter ? "&" + cfg.filterParam + "=" + encodeURIComponent(state.filter) : "")
-          + (state.q ? "&q=" + encodeURIComponent(state.q) : "");
+          + (state.q ? "&q=" + encodeURIComponent(state.q) : "")
+          + (cfg.extraQuery ? cfg.extraQuery() : "");
         var data = await api(path);
         var items = data[cfg.rowsKey] || [];
         status.hidden = items.length > 0;
@@ -11836,6 +11903,10 @@ ${STYLE}
     statusId: "documents-status", tbodyId: "documents-tbody", tabsId: "document-tabs", searchId: "documents-search",
     newBtnId: "document-new-btn", formId: "document-create-form", cancelId: "document-create-cancel", createId: "document-create-btn",
     createStatusId: "document-create-status", accountSelectId: "document-account",
+    extraQuery: function () {
+      var sel = document.getElementById("doc-folder-filter");
+      return sel && sel.value ? "&folderId=" + encodeURIComponent(sel.value) : "";
+    },
     requiredMessage: "Add a document title first.", createdMessage: "Document created.",
     collect: function () {
       var title = document.getElementById("document-title").value.trim();
@@ -11870,12 +11941,38 @@ ${STYLE}
       historyBtn.className = "btn";
       historyBtn.textContent = "History";
       historyBtn.addEventListener("click", function () { loadDocHistory(item.id, item.title); });
+      var folderSel = document.createElement("select");
+      folderSel.className = "stage-move";
+      folderSel.setAttribute("aria-label", "Folder for " + item.title);
+      var folderNone = document.createElement("option");
+      folderNone.value = "";
+      folderNone.textContent = "(none)";
+      folderSel.appendChild(folderNone);
+      (docFoldersCache || []).forEach(function (f) {
+        var opt = document.createElement("option");
+        opt.value = f.id;
+        opt.textContent = f.name;
+        if (f.id === item.folderId) opt.selected = true;
+        folderSel.appendChild(opt);
+      });
+      folderSel.addEventListener("change", async function () {
+        try {
+          await api("/api/v1/documents/" + item.id + "/folder", {
+            method: "POST",
+            body: JSON.stringify({ folderId: folderSel.value || null }),
+          });
+          documentModule.load();
+        } catch (err) {
+          window.alert("Could not move document: " + err.message);
+        }
+      });
       return [
         item.title,
         item.accountName,
         capitalize(statusLabel(item.kind)),
         linkTd,
         statusControl("/api/v1/documents", item, ["draft", "final", "archived"]),
+        folderSel,
         historyBtn,
       ];
     },
@@ -12025,6 +12122,7 @@ ${STYLE}
     }
   });
   loadWorkflows();
+  loadWorkflowTemplates();
 
   // ---- Quotes -------------------------------------------------------------------
   var QUOTE_TRANSITIONS = {
@@ -13259,6 +13357,14 @@ ${STYLE}
       statusEl.textContent = "Could not load articles. " + err.message;
       statusEl.className = "status error";
     }
+    try {
+      var analytics = await api("/api/v1/knowledge/analytics");
+      var top = (analytics.topArticles || [])[0];
+      document.getElementById("kb-analytics").textContent =
+        analytics.totalViews + " total views across " + analytics.totalArticles + " articles" +
+        (top ? " · most viewed: " + top.title + " (" + top.viewCount + ")" : "") +
+        " · ratings: " + ((analytics.ratings || {}).helpful || 0) + " helpful";
+    } catch (e) { /* analytics line is best-effort */ }
   }
   document.getElementById("kb-search-btn").addEventListener("click", loadKnowledge);
   document.getElementById("kb-q").addEventListener("keydown", function (event) {
@@ -13577,11 +13683,17 @@ ${STYLE}
       queueBody.innerHTML = "";
       var ruleQueueSel = document.getElementById("rule-queue");
       ruleQueueSel.innerHTML = "";
+      var supQueueSel = document.getElementById("sup-queue");
+      supQueueSel.innerHTML = "";
       (queuesData.queues || []).forEach(function (qq) {
         var opt = document.createElement("option");
         opt.value = qq.id;
         opt.textContent = qq.name;
         ruleQueueSel.appendChild(opt);
+        var supOpt = document.createElement("option");
+        supOpt.value = qq.id;
+        supOpt.textContent = qq.name;
+        supQueueSel.appendChild(supOpt);
         var tr = document.createElement("tr");
         tr.appendChild(el("td", "acct-name", qq.name));
         tr.appendChild(el("td", null, qq.type));
@@ -14636,6 +14748,106 @@ ${STYLE}
     }
   }
 
+  // ---- Document folders ------------------------------------------------------------
+  var docFoldersCache = [];
+  async function loadDocFolders() {
+    try {
+      var data = await api("/api/v1/documents/folders");
+      docFoldersCache = data.folders || [];
+      var sel = document.getElementById("doc-folder-filter");
+      var current = sel.value || "";
+      sel.innerHTML = "";
+      var allOpt = document.createElement("option");
+      allOpt.value = "";
+      allOpt.textContent = "All folders";
+      sel.appendChild(allOpt);
+      docFoldersCache.forEach(function (f) {
+        var opt = document.createElement("option");
+        opt.value = f.id;
+        opt.textContent = f.name;
+        sel.appendChild(opt);
+      });
+      sel.value = current;
+    } catch (e) { /* folders are best-effort */ }
+  }
+  document.getElementById("doc-folder-filter").addEventListener("change", function () {
+    documentModule.load();
+  });
+  document.getElementById("doc-folder-create-btn").addEventListener("click", async function () {
+    var name = document.getElementById("doc-folder-name").value.trim();
+    if (!name) return;
+    try {
+      await api("/api/v1/documents/folders", { method: "POST", body: JSON.stringify({ name: name }) });
+      document.getElementById("doc-folder-name").value = "";
+      loadDocFolders();
+      documentModule.load();
+    } catch (err) {
+      window.alert("Could not create folder: " + err.message);
+    }
+  });
+
+  // ---- Workflow templates + supervisor queue ----------------------------------------
+  async function loadWorkflowTemplates() {
+    try {
+      var data = await api("/api/v1/workflows/templates");
+      var sel = document.getElementById("wf-template");
+      sel.innerHTML = "";
+      (data.templates || []).forEach(function (t) {
+        var opt = document.createElement("option");
+        opt.value = t.id;
+        opt.textContent = t.name;
+        sel.appendChild(opt);
+      });
+    } catch (e) { /* templates are best-effort */ }
+  }
+  document.getElementById("wf-template-apply-btn").addEventListener("click", async function () {
+    var statusEl = document.getElementById("wf-status");
+    try {
+      var delayRaw = document.getElementById("wf-template-delay").value.trim();
+      await api("/api/v1/workflows/from-template", {
+        method: "POST",
+        body: JSON.stringify({
+          templateId: document.getElementById("wf-template").value,
+          escalationDelayHours: delayRaw ? Number(delayRaw) : undefined,
+        }),
+      });
+      statusEl.className = "setting-status ok";
+      statusEl.textContent = "Template rule added — it applies on the next inbox refresh.";
+      loadWorkflows();
+    } catch (err) {
+      statusEl.className = "setting-status error";
+      statusEl.textContent = "Could not apply template: " + err.message;
+    }
+  });
+  document.getElementById("sup-load-btn").addEventListener("click", async function () {
+    var tbody = document.getElementById("sup-rows");
+    tbody.innerHTML = "";
+    var queueId = document.getElementById("sup-queue").value;
+    if (!queueId) return;
+    try {
+      var data = await api("/api/v1/omnichannel/queues/" + queueId + "/cases");
+      var cases = data.cases || [];
+      if (!cases.length) {
+        var emptyTr = document.createElement("tr");
+        var emptyTd = el("td", null, "No cases in this queue.");
+        emptyTd.colSpan = 4;
+        emptyTr.appendChild(emptyTd);
+        tbody.appendChild(emptyTr);
+        return;
+      }
+      cases.forEach(function (c) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", "acct-name", c.subject));
+        tr.appendChild(el("td", null, c.status));
+        tr.appendChild(el("td", null, capitalize(c.priority || "medium")));
+        tr.appendChild(el("td", "acct-meta", c.ownerId ? "assigned" : "unassigned"));
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      tbody.appendChild(el("tr", null, null)).appendChild(el("td", "error-text", "Could not load queue cases: " + err.message));
+    }
+  });
+
   function route() {
     var hash = (window.location.hash || "").replace(/^#/, "");
     if (hash.charAt(0) === "/") hash = hash.slice(1);
@@ -14687,7 +14899,7 @@ ${STYLE}
     else if (view === "cases") loadCases();
     else if (view === "leads") loadLeads();
     else if (view === "contracts") contractModule.load();
-    else if (view === "documents") documentModule.load();
+    else if (view === "documents") { loadDocFolders(); documentModule.load(); }
     else if (view === "targets") targetModule.load();
     else if (view === "quotes") loadQuotes();
     else if (view === "campaigns") loadCampaigns();
