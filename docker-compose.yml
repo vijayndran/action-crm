@@ -27,6 +27,7 @@ services:
       JWT_SECRET: ${JWT_SECRET:-dev-only-change-me}
       PORT: 3000
       NODE_ENV: production
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:3000}
     ports:
       - "3000:3000"
     depends_on:

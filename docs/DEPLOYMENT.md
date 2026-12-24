@@ -23,6 +23,7 @@ Set these on every environment (see `.env.example`):
 | `PORT` | No | Default 3000 |
 | `AUTH_DEV_HEADERS` | No | Off by default in production; never enable there |
 | `EMAIL_API_URL` / `EMAIL_API_KEY` / `EMAIL_FROM` | For real email | Without it, sends log to the console |
+| `PUBLIC_BASE_URL` | No | Base URL embedded in unsubscribe links (default `http://localhost:<PORT>`) |
 | `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` | No | Default 600 requests / 60s per tenant+IP |
 | `ENABLE_WORKER` | No | Turns on the pg-boss worker (inbox refresh every 5 min) |
 | `LOG_LEVEL` | No | Structured logging level (`info` default, disabled in tests) |

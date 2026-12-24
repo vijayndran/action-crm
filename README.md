@@ -7,6 +7,8 @@ An approval-first CRM engine: records build themselves from captured email, cale
 - **Glass-box records** - every AI-written value is explainable (`explain(field)`): source, confidence, model, prompt version, and superseded lineage.
 - **Approval-first actions** - fail-closed policy engine (roles, $100k quote / 20% discount thresholds), approval gates with review confirmation, idempotent execution, rollback, and an append-only audit ledger.
 - **Action inbox** - ranked next-best-action suggestions with reasons, AI-drafted replies personalized to the contact, review-before-send, and content guardrails (PII, prompt injection).
+- **Workflow + campaigns** - rule-based workflows (entity scoping, operators, daily/weekly schedules with idempotent action creation), email campaigns with templates, opt-outs, and signed unsubscribe links.
+- **Portal** - public lead/contact submission (`/portal`) with tenant-resolved intake.
 - **Vertical packs** - B2B SaaS, Agency & Professional Services, Fintech & Insurance Broker, Field Service & Assets - schema fields, action libraries, discount matrices, and declarative suggestion rules as data, not forks.
 - **ASEAN localization (LIoN)** - per-tenant country profiles (10 ASEAN countries) for number, date, and time formatting.
 - **Multi-tenant Postgres** with forced row-level security; every query tenant-scoped by default.
@@ -47,7 +49,7 @@ pnpm install
 pnpm build
 
 # 3. Migrate
-#    (reads DATABASE_URL; see .env.example)
+pnpm --filter @engine/db migrate   # reads DATABASE_URL; see .env.example
 
 # 4. Demo data (AeroSpan Drones tenant, deterministic and re-runnable)
 node scripts/seed-uav-tenant.mjs
@@ -71,6 +73,7 @@ Copy `.env.example` and set:
 | `AUTH_DEV_HEADERS` | Identity-header fallback; off by default in production |
 | `LOGIN_LOCKOUT_ENABLED` | Brute-force lockout (also togglable by admins) |
 | `EMAIL_API_URL` / `EMAIL_API_KEY` / `EMAIL_FROM` | Outbound email provider (dev console sender when unset) |
+| `PUBLIC_BASE_URL` | Base URL used in unsubscribe links (default `http://localhost:<PORT>`) |
 | `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` | API rate limiting (default 600/min per tenant+IP) |
 | `ENABLE_WORKER` | Background worker for inbox refresh (pg-boss) |
 | `LOG_LEVEL` | Structured log level |
