@@ -18,9 +18,9 @@ const ADMIN_URL = process.env.DATABASE_URL ?? "";
 const APP_URL = process.env.APP_DATABASE_URL ?? "";
 const shouldRun = ADMIN_URL.length > 0 && APP_URL.length > 0;
 
-const TID = "e1111111-1111-4111-8111-111111111111";
-const OID = "e2222222-2222-4222-8222-222222222222";
-const DEAL_UAT = "c4444444-4444-4444-8444-444444444444";
+const TID = "71111111-1111-4111-8111-111111111111";
+const OID = "72222222-2222-4222-8222-222222222222";
+const DEAL_UAT = "c7444444-4444-4444-8444-444444444444";
 
 // CRM surface: create flows, record linking, notifications, reports.
 describe.skipIf(!shouldRun)("CRM surface API (integration)", () => {
@@ -64,9 +64,24 @@ describe.skipIf(!shouldRun)("CRM surface API (integration)", () => {
       new URL("../uat/seed-uat.sql", import.meta.url),
       "utf8",
     );
-    await adminPool.query(seedSql);
+    const scopedSeedSql = seedSql
+      .replaceAll("e1111111-1111-4111-8111-111111111111", TID)
+      .replaceAll("e2222222-2222-4222-8222-222222222222", OID)
+      .replaceAll("c1111111-1111-4111-8111-111111111111", "c7111111-1111-4111-8111-111111111111")
+      .replaceAll("c2222222-2222-4222-8222-222222222222", "c7222222-2222-4222-8222-222222222222")
+      .replaceAll("c3333333-3333-4333-8333-333333333333", "c7333333-3333-4333-8333-333333333333")
+      .replaceAll("c4444444-4444-4444-8444-444444444444", "c7444444-4444-4444-8444-444444444444")
+  .replaceAll("a@uat.test", "a@uat7.test")
+  .replaceAll("admin@uat.test", "admin@uat7.test")
+  .replaceAll("approver@uat.test", "approver@uat7.test")
+  .replaceAll("jane@uat.test", "jane@uat7.test")
+  .replaceAll("ops@uat.test", "ops@uat7.test")
+  .replaceAll("seller@other.test", "seller@other7.test")
+  .replaceAll("seller@uat.test", "seller@uat7.test")
+  .replaceAll("viewer@uat.test", "viewer@uat7.test");
+    await adminPool.query(scopedSeedSql);
 
-    await ensureUser("seller@uat.test", "seller-pw", ["seller"], TID);
+    await ensureUser("seller@uat7.test", "seller-pw", ["seller"], TID);
 
     await withTenant(appPool, TID, async (db) => {
       const activity = await createEntity(db, {
@@ -99,7 +114,7 @@ describe.skipIf(!shouldRun)("CRM surface API (integration)", () => {
     const login = await app.inject({
       method: "POST",
       url: "/api/v1/auth/login",
-      payload: { email: "seller@uat.test", password: "seller-pw" },
+      payload: { email: "seller@uat7.test", password: "seller-pw" },
     });
     expect(login.statusCode).toBe(200);
     sellerToken = (login.json() as { token: string }).token;

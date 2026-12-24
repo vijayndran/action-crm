@@ -16,8 +16,8 @@ const ADMIN_URL = process.env.DATABASE_URL ?? "";
 const APP_URL = process.env.APP_DATABASE_URL ?? "";
 const shouldRun = ADMIN_URL.length > 0 && APP_URL.length > 0;
 
-const TID = "e1111111-1111-4111-8111-111111111111";
-const OID = "e2222222-2222-4222-8222-222222222222";
+const TID = "31111111-1111-4111-8111-111111111111";
+const OID = "32222222-2222-4222-8222-222222222222";
 
 // Dashboard applets: catalog, per-user layout persistence, role gating, usage.
 describe.skipIf(!shouldRun)("dashboard applets (integration)", () => {
@@ -73,11 +73,26 @@ describe.skipIf(!shouldRun)("dashboard applets (integration)", () => {
       new URL("../uat/seed-uat.sql", import.meta.url),
       "utf8",
     );
-    await adminPool.query(seedSql);
+    const scopedSeedSql = seedSql
+      .replaceAll("e1111111-1111-4111-8111-111111111111", TID)
+      .replaceAll("e2222222-2222-4222-8222-222222222222", OID)
+      .replaceAll("c1111111-1111-4111-8111-111111111111", "c3111111-1111-4111-8111-111111111111")
+      .replaceAll("c2222222-2222-4222-8222-222222222222", "c3222222-2222-4222-8222-222222222222")
+      .replaceAll("c3333333-3333-4333-8333-333333333333", "c3333333-3333-4333-8333-333333333333")
+      .replaceAll("c4444444-4444-4444-8444-444444444444", "c3444444-4444-4444-8444-444444444444")
+  .replaceAll("a@uat.test", "a@uat3.test")
+  .replaceAll("admin@uat.test", "admin@uat3.test")
+  .replaceAll("approver@uat.test", "approver@uat3.test")
+  .replaceAll("jane@uat.test", "jane@uat3.test")
+  .replaceAll("ops@uat.test", "ops@uat3.test")
+  .replaceAll("seller@other.test", "seller@other3.test")
+  .replaceAll("seller@uat.test", "seller@uat3.test")
+  .replaceAll("viewer@uat.test", "viewer@uat3.test");
+    await adminPool.query(scopedSeedSql);
 
-    await ensureUser("seller@uat.test", "seller-pw", ["seller"], TID);
-    await ensureUser("admin@uat.test", "admin-pw", ["admin"], TID);
-    await ensureUser("seller@other.test", "other-pw", ["seller"], OID);
+    await ensureUser("seller@uat3.test", "seller-pw", ["seller"], TID);
+    await ensureUser("admin@uat3.test", "admin-pw", ["admin"], TID);
+    await ensureUser("seller@other3.test", "other-pw", ["seller"], OID);
 
     // One model-call row so usage has data.
     await withTenant(appPool, TID, (db) =>
@@ -89,9 +104,9 @@ describe.skipIf(!shouldRun)("dashboard applets (integration)", () => {
     );
 
     app = buildApp({ pool: appPool, adminPool });
-    sellerToken = await login("seller@uat.test", "seller-pw");
-    adminToken = await login("admin@uat.test", "admin-pw");
-    otherToken = await login("seller@other.test", "other-pw");
+    sellerToken = await login("seller@uat3.test", "seller-pw");
+    adminToken = await login("admin@uat3.test", "admin-pw");
+    otherToken = await login("seller@other3.test", "other-pw");
   }, 60_000);
 
   afterAll(async () => {

@@ -15,9 +15,9 @@ const ADMIN_URL = process.env.DATABASE_URL ?? "";
 const APP_URL = process.env.APP_DATABASE_URL ?? "";
 const shouldRun = ADMIN_URL.length > 0 && APP_URL.length > 0;
 
-const TID = "e1111111-1111-4111-8111-111111111111";
-const OID = "e2222222-2222-4222-8222-222222222222";
-const ACCT_UAT = "c1111111-1111-4111-8111-111111111111";
+const TID = "41111111-1111-4111-8111-111111111111";
+const OID = "42222222-2222-4222-8222-222222222222";
+const ACCT_UAT = "c4111111-1111-4111-8111-111111111111";
 
 // Fulfillment lite: shipments on paid orders, lifecycle transitions.
 describe.skipIf(!shouldRun)("fulfillment (integration)", () => {
@@ -62,22 +62,37 @@ describe.skipIf(!shouldRun)("fulfillment (integration)", () => {
       new URL("../uat/seed-uat.sql", import.meta.url),
       "utf8",
     );
-    await adminPool.query(seedSql);
+    const scopedSeedSql = seedSql
+      .replaceAll("e1111111-1111-4111-8111-111111111111", TID)
+      .replaceAll("e2222222-2222-4222-8222-222222222222", OID)
+      .replaceAll("c1111111-1111-4111-8111-111111111111", "c4111111-1111-4111-8111-111111111111")
+      .replaceAll("c2222222-2222-4222-8222-222222222222", "c4222222-2222-4222-8222-222222222222")
+      .replaceAll("c3333333-3333-4333-8333-333333333333", "c4333333-3333-4333-8333-333333333333")
+      .replaceAll("c4444444-4444-4444-8444-444444444444", "c4444444-4444-4444-8444-444444444444")
+  .replaceAll("a@uat.test", "a@uat4.test")
+  .replaceAll("admin@uat.test", "admin@uat4.test")
+  .replaceAll("approver@uat.test", "approver@uat4.test")
+  .replaceAll("jane@uat.test", "jane@uat4.test")
+  .replaceAll("ops@uat.test", "ops@uat4.test")
+  .replaceAll("seller@other.test", "seller@other4.test")
+  .replaceAll("seller@uat.test", "seller@uat4.test")
+  .replaceAll("viewer@uat.test", "viewer@uat4.test");
+    await adminPool.query(scopedSeedSql);
 
-    await ensureUser("seller@uat.test", "seller-pw", ["seller"], TID);
-    await ensureUser("viewer@uat.test", "viewer-pw", ["viewer"], TID);
+    await ensureUser("seller@uat4.test", "seller-pw", ["seller"], TID);
+    await ensureUser("viewer@uat4.test", "viewer-pw", ["viewer"], TID);
 
     app = buildApp({ pool: appPool, adminPool });
     const loginSeller = await app.inject({
       method: "POST",
       url: "/api/v1/auth/login",
-      payload: { email: "seller@uat.test", password: "seller-pw" },
+      payload: { email: "seller@uat4.test", password: "seller-pw" },
     });
     sellerToken = (loginSeller.json() as { token: string }).token;
     const loginViewer = await app.inject({
       method: "POST",
       url: "/api/v1/auth/login",
-      payload: { email: "viewer@uat.test", password: "viewer-pw" },
+      payload: { email: "viewer@uat4.test", password: "viewer-pw" },
     });
     viewerToken = (loginViewer.json() as { token: string }).token;
   }, 60_000);

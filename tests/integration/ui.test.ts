@@ -17,10 +17,10 @@ const ADMIN_URL = process.env.DATABASE_URL ?? "";
 const APP_URL = process.env.APP_DATABASE_URL ?? "";
 const shouldRun = ADMIN_URL.length > 0 && APP_URL.length > 0;
 
-const TID = "e1111111-1111-4111-8111-111111111111";
-const OID = "e2222222-2222-4222-8222-222222222222";
-const ACCT_UAT = "c1111111-1111-4111-8111-111111111111";
-const DEAL_UAT = "c4444444-4444-4444-8444-444444444444";
+const TID = "81111111-1111-4111-8111-111111111111";
+const OID = "82222222-2222-4222-8222-222222222222";
+const ACCT_UAT = "c8111111-1111-4111-8111-111111111111";
+const DEAL_UAT = "c8444444-4444-4444-8444-444444444444";
 
 // UI API surface: record+provenance, inbox, drafts, actions, approvals, pipeline.
 describe.skipIf(!shouldRun)("UI API (integration)", () => {
@@ -77,12 +77,27 @@ describe.skipIf(!shouldRun)("UI API (integration)", () => {
       new URL("../uat/seed-uat.sql", import.meta.url),
       "utf8",
     );
-    await adminPool.query(seedSql);
+    const scopedSeedSql = seedSql
+      .replaceAll("e1111111-1111-4111-8111-111111111111", TID)
+      .replaceAll("e2222222-2222-4222-8222-222222222222", OID)
+      .replaceAll("c1111111-1111-4111-8111-111111111111", "c8111111-1111-4111-8111-111111111111")
+      .replaceAll("c2222222-2222-4222-8222-222222222222", "c8222222-2222-4222-8222-222222222222")
+      .replaceAll("c3333333-3333-4333-8333-333333333333", "c8333333-3333-4333-8333-333333333333")
+      .replaceAll("c4444444-4444-4444-8444-444444444444", "c8444444-4444-4444-8444-444444444444")
+  .replaceAll("a@uat.test", "a@uat8.test")
+  .replaceAll("admin@uat.test", "admin@uat8.test")
+  .replaceAll("approver@uat.test", "approver@uat8.test")
+  .replaceAll("jane@uat.test", "jane@uat8.test")
+  .replaceAll("ops@uat.test", "ops@uat8.test")
+  .replaceAll("seller@other.test", "seller@other8.test")
+  .replaceAll("seller@uat.test", "seller@uat8.test")
+  .replaceAll("viewer@uat.test", "viewer@uat8.test");
+    await adminPool.query(scopedSeedSql);
 
-    await ensureUser("seller@uat.test", "seller-pw", ["seller"], TID);
-    await ensureUser("approver@uat.test", "approver-pw", ["approver"], TID);
-    await ensureUser("viewer@uat.test", "viewer-pw", ["viewer"], TID);
-    await ensureUser("seller@other.test", "other-pw", ["seller"], OID);
+    await ensureUser("seller@uat8.test", "seller-pw", ["seller"], TID);
+    await ensureUser("approver@uat8.test", "approver-pw", ["approver"], TID);
+    await ensureUser("viewer@uat8.test", "viewer-pw", ["viewer"], TID);
+    await ensureUser("seller@other8.test", "other-pw", ["seller"], OID);
 
     // Rich deal context so the inbox produces multiple ranked suggestions.
     await withTenant(appPool, TID, async (db) => {
@@ -91,7 +106,7 @@ describe.skipIf(!shouldRun)("UI API (integration)", () => {
         ["competitorMentioned", true],
         ["hasChampion", false],
         ["quoteSent", false],
-        ["contactEmail", "jane@uat.test"],
+        ["contactEmail", "jane@uat8.test"],
       ] as const) {
         await setField(db, {
           tenantId: TID,
@@ -107,10 +122,10 @@ describe.skipIf(!shouldRun)("UI API (integration)", () => {
     });
 
     app = buildApp({ pool: appPool, adminPool });
-    sellerToken = await login("seller@uat.test", "seller-pw");
-    approverToken = await login("approver@uat.test", "approver-pw");
-    viewerToken = await login("viewer@uat.test", "viewer-pw");
-    otherToken = await login("seller@other.test", "other-pw");
+    sellerToken = await login("seller@uat8.test", "seller-pw");
+    approverToken = await login("approver@uat8.test", "approver-pw");
+    viewerToken = await login("viewer@uat8.test", "viewer-pw");
+    otherToken = await login("seller@other8.test", "other-pw");
   }, 60_000);
 
   afterAll(async () => {
@@ -184,7 +199,7 @@ describe.skipIf(!shouldRun)("UI API (integration)", () => {
       payload: {
         type: "send_email",
         targetEntityId: DEAL_UAT,
-        payload: { to: "jane@uat.test", subject: "Hi", bodyText: "Hello there" },
+        payload: { to: "jane@uat8.test", subject: "Hi", bodyText: "Hello there" },
       },
     });
     expect(created.statusCode).toBe(201);
